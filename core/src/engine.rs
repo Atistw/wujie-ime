@@ -4,6 +4,8 @@
 use crate::colloquial::{self, Colloquial, ColloquialTable};
 use crate::learn::{context_key, is_single, digit_of, last_chars, english_of, english_or_space, is_han, is_space_unit, fine_key, mid_key, local_day, newword_score, next_key, record_key, Learner, Level, Record, EN_PREFIX, NEXT_PREFIX, SENTINEL, NEWWORD, NEWWORD_BREAK, NEWWORD_DIGITS, NEWWORD_MAX, NEWWORD_MIN, NEWWORD_SHADOW, PUNCT_PREFIX};
 use crate::learn_store::{LearnStore, Opened, StoreError, JOURNAL_MAX};
+use crate::liu::LiuTable;
+use crate::liu_composer::LiuComposer;
 use crate::predict::{
     abbr_cuts, predict_capped, predict_digits_capped, predict_english_capped, reading_matches_in, unit_of_syllable, DigitWords,
     Mode, Unit,
@@ -1530,6 +1532,7 @@ pub struct Engine {
     space_english: bool,
     /// Key scheme (`set_key_scheme`): 0 the rules of docs/spec/keys-and-composition.md §4.1 (default), 1 the `m` rows. A candidate window keeps the one it opened with (`Cands::ms`).
     key_scheme: u8,
+    liu: Option<LiuComposer>,
     /// Vertical 3-column expand (`set_vertical_expand`, default false): latched at window open (`Cands::win_expand`).
     vertical_expand: bool,
     /// Punctuation layout (`set_punct_layout`): 0 Apple Zhuyin's (default), 1 McBopomofo's, 2 libchewing's (used only under key scheme 2).
@@ -2912,6 +2915,7 @@ impl Engine {
             space_hold: false,
             space_english: false,
             key_scheme: 0,
+            liu: None,
             vertical_expand: false,
             punct_layout: 0,
             sym_menu: None,
@@ -4096,12 +4100,31 @@ impl Engine {
         self.handled()
     }
 
+    /// Install a Liu code table without switching keyboard schemes.
+    pub fn set_liu_table(&mut self, table: Arc<LiuTable>) {
+        self.liu = Some(LiuComposer::new(table));
+    }
+
     /// The key scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows; default 0): 0 the rules as they are, 1 the Microsoft Zhuyin habits of the Windows text service, 2 the rules of
-    /// scheme 0 with libchewing's symbol menu, `Shift+Space` full-width state and (with `set_punct_layout(2)`) punctuation keys (§4.1.2). Any other value changes nothing
-    /// and gives `Ok(None)` (the C ABI's 2). A candidate window already open keeps the scheme it opened with; with a window open or nothing shown the snapshot equals the output before the call.
+    /// scheme 0 with libchewing's symbol menu, `Shift+Space` full-width state and (with `set_punct_layout(2)`) punctuation keys (§4.1.2), 3 Liu with an installed or readable code table.
+    /// Unsupported values or a missing Liu table change nothing and give `Ok(None)` (the C ABI's 2). A Zhuyin candidate window already open keeps the scheme it opened with.
     pub fn set_key_scheme(&mut self, scheme: u32) -> Result<Option<Output>, EngineError> {
-        if scheme > 2 {
+        if scheme > 3 {
             return Ok(None);
+        }
+        if scheme == 3 && self.liu.is_none() {
+            let Some(dir) = &self.data_dir else {
+                return Ok(None);
+            };
+            let Ok(text) = std::fs::read_to_string(dir.join("liu").join("liu.cin")) else {
+                return Ok(None);
+            };
+            self.set_liu_table(Arc::new(LiuTable::parse(&text)));
+        }
+        if let (3, Some(liu)) = (self.key_scheme, &mut self.liu) {
+            if scheme != 3 {
+                liu.clear();
+            }
         }
         self.setting_changed();
         // The leader and the tone-key hold exist under scheme 1 only (`dispatch_key` asserts it): both go with any switch away from it.
@@ -4110,6 +4133,9 @@ impl Engine {
             self.backtick_leader = false;
         }
         self.key_scheme = scheme as u8;
+        if let (3, Some(liu)) = (scheme, &self.liu) {
+            return Ok(Some(liu.output(true, String::new())));
+        }
         self.handled().map(Some)
     }
 
@@ -5850,6 +5876,17 @@ impl Engine {
     }
 
     pub fn key(&mut self, k: Key) -> Result<Output, EngineError> {
+        if let (3, Some(liu)) = (self.key_scheme, &mut self.liu) {
+            let model = &self.tinylm;
+            let score = |ctx: &str, cand: &str| {
+                model.as_ref()
+                    .and_then(|m| m.ll_many(&[(ctx, cand)]).ok())
+                    .and_then(|ll| ll.first().copied())
+                    .unwrap_or(f64::NAN)
+            };
+            let step = liu.key(&k, &self.left_full, score);
+            return Ok(liu.output(step.handled, step.commit));
+        }
         let r = {
             crate::ph!(KEY);
             self.key_timed(k)
@@ -10468,6 +10505,12 @@ impl Engine {
     /// the window closed, the V3 prediction row's (entered or not). `Ok(None)` when there is neither or `index` is
     /// outside that output (state unchanged).
     pub fn pick(&mut self, index: usize) -> Result<Option<Output>, EngineError> {
+        if self.key_scheme == 3 {
+            return Ok(self.liu.as_mut().and_then(|liu| {
+                let commit = liu.pick(index)?;
+                Some(liu.output(true, commit))
+            }));
+        }
         if self.layout == Layout::Pinyin {
             return Ok(self.pinyin_click(index));
         }
@@ -11598,6 +11641,68 @@ impl Engine {
             self.cursor = end.min(self.syls.len());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod liu_engine_tests {
+    use super::*;
+
+    fn engine() -> Engine {
+        Engine::with_lexicon(Arc::new(Lexicon::parse("ㄅㄚ 爸 -1.0\n").unwrap()), Layout::Standard)
+    }
+
+    fn install_table(e: &mut Engine) {
+        e.set_liu_table(Arc::new(LiuTable::parse("%chardef begin\na 對\na 夕\nab 晶\n%chardef end\n")));
+    }
+
+    #[test]
+    fn scheme_three_requires_a_table() {
+        let mut e = engine();
+        assert!(e.set_key_scheme(3).unwrap().is_none());
+        assert_eq!(e.key_scheme, 0);
+        install_table(&mut e);
+        assert!(e.set_key_scheme(3).unwrap().is_some());
+        assert_eq!(e.key_scheme, 3);
+    }
+
+    #[test]
+    fn scheme_three_exposes_candidates_and_routes_picks() {
+        let mut e = engine();
+        install_table(&mut e);
+        e.set_key_scheme(3).unwrap();
+        let o = e.key(Key::ch('a', 0)).unwrap();
+        assert!(o.handled && o.commit.is_empty());
+        assert_eq!(o.preedit, "a");
+        assert_eq!(o.cursor_utf16, 1);
+        assert_eq!(o.candidates, ["對", "夕"]);
+        assert_eq!(o.selected, Some(0));
+        assert_eq!(o.total, 2);
+        assert_eq!((o.first, o.columns, o.vertical), (0, 0, 0));
+        assert_eq!((o.english_run_utf16_start, o.english_run_utf16_len), (0, 0));
+        assert_eq!((o.active_span_utf16_start, o.active_span_utf16_len), (0, 0));
+        assert!(e.pick(2).unwrap().is_none());
+        let o = e.pick(1).unwrap().unwrap();
+        assert!(o.handled && o.preedit.is_empty() && o.candidates.is_empty());
+        assert_eq!(o.commit, "夕");
+        assert_eq!(o.selected, None);
+        assert_eq!(o.total, 0);
+        assert!(!e.key(Key::new(KeyKind::Space)).unwrap().handled);
+    }
+
+    #[test]
+    fn leaving_scheme_three_clears_liu_and_restores_zhuyin_routing() {
+        let mut e = engine();
+        install_table(&mut e);
+        e.set_key_scheme(3).unwrap();
+        assert_eq!(e.key(Key::ch('a', 0)).unwrap().preedit, "a");
+        e.set_key_scheme(0).unwrap();
+        let o = e.key(Key::ch('a', 0)).unwrap();
+        assert!(o == engine().key(Key::ch('a', 0)).unwrap());
+        assert!(!o.candidates.iter().any(|cand| cand == "對"));
+        e.set_key_scheme(3).unwrap();
+        let o = e.key(Key::new(KeyKind::Space)).unwrap();
+        assert!(!o.handled && o.preedit.is_empty() && o.candidates.is_empty());
     }
 }
 
