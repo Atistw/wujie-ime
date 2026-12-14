@@ -181,6 +181,12 @@ pub fn record_settings_reload(config_gen: u64, key_scheme: u8, rerank: bool, w1_
     lock().push_other(format!("t={ms} event=settings_reload gen={config_gen} scheme={key_scheme} rerank={} packs={w1_packs} rebuild_ok={}", u8::from(rerank), u8::from(rebuild_ok)));
 }
 
+/// Records a Liu activation failure without exposing the table path or contents.
+pub fn record_liu_table_missing() {
+    let ms = uptime_ms();
+    lock().push_other(format!("t={ms} event=liu_table_missing"));
+}
+
 /// Records a host-observed `T_SET_ASCII` toggle event (never records `interrupted` or typed text).
 pub fn record_ascii(tag: &str) {
     let clean = sanitize_basename(tag);

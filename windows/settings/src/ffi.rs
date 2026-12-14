@@ -95,6 +95,7 @@ fn write_host_fields(o: &mut ObjWriter<'_>, host_cfg: Option<ClientConfig>, diag
 #[cfg_attr(not(windows), allow(dead_code))]
 fn write_settings_fields(o: &mut ObjWriter<'_>, s: &Settings, shuangpin_custom: Option<Option<&str>>) {
     o.kv_u8("key_scheme", s.key_scheme);
+    o.kv_bool("liu_mode", s.liu_mode);
     o.kv_u8("layout", s.layout);
     o.kv_u8("punct_layout", s.punct_layout);
     o.kv_bool("half_punct", s.half_punct);
@@ -846,7 +847,7 @@ mod tests {
     use super::*;
     use shanjie_win_proto::settings::{
         VAL_ABBREVIATION, VAL_BROWSER_FIRST_SYLLABLE, VAL_CANDIDATE_FORWARD, VAL_CANDIDATE_SIZE, VAL_CANDIDATE_VERTICAL, VAL_CJK_SPACING, VAL_DEMOTE_SENSITIVE, VAL_DIAG_LOG, VAL_ENGLISH,
-        VAL_ENGLISH_KEY_ORDER, VAL_ENGLISH_OVERWRITE, VAL_ENGLISH_RAW_PREEDIT, VAL_ENGLISH_REVERSAL_GUARD, VAL_FUZZY_FLAGS, VAL_HALF_PUNCT, VAL_HALF_PUNCT_MASK, VAL_KEY_SCHEME, VAL_LAYOUT, VAL_PACK_ACG, VAL_PACK_BEAUTY,
+        VAL_ENGLISH_KEY_ORDER, VAL_ENGLISH_OVERWRITE, VAL_ENGLISH_RAW_PREEDIT, VAL_ENGLISH_REVERSAL_GUARD, VAL_FUZZY_FLAGS, VAL_HALF_PUNCT, VAL_HALF_PUNCT_MASK, VAL_KEY_SCHEME, VAL_LAYOUT, VAL_LIU_MODE, VAL_PACK_ACG, VAL_PACK_BEAUTY,
         VAL_PACK_IT, VAL_PACK_LEGAL, VAL_PACK_MEDICAL, VAL_PACK_MEME, VAL_PACK_QUOTES, VAL_PACK_ASTRO, VAL_PREDICTION, VAL_PROFILE_MODE, VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_SHIFT_SIDE, VAL_SHIFT_TOGGLE, VAL_TONE3_SANDHI,
         VAL_SHUANGPIN_CUSTOM_GEN, VAL_SHUANGPIN_CUSTOM_NAME, VAL_SHUANGPIN_SCHEME,
     };
@@ -882,7 +883,7 @@ mod tests {
         let running = vec!["notepad.exe".to_owned(), "wt.exe".to_owned()];
 
         let json = build_state_json(&s, None, &upd, host_cfg, false, Some("2026-10-22"), &models, &running, "alt_shift");
-        assert!(json.contains(r#""key_scheme":1,"layout":0,"punct_layout":0"#));
+        assert!(json.contains(r#""key_scheme":1,"liu_mode":false,"layout":0,"punct_layout":0"#));
         assert!(json.contains(r#""half_punct_default_mask":6330879"#));
         assert!(json.contains(r#""app_profiles":[{"name":"code.exe","mode":1},{"name":"notepad.exe","mode":0}]"#));
         assert!(json.contains(r#""candidate_forward":false,"prediction":true"#));
@@ -943,9 +944,22 @@ mod tests {
     }
 
     #[test]
-    fn dword_allowlist_accepts_all_34_settings_keys_and_rejects_unknown_or_update_keys() {
-        let all_35 = [
+    fn liu_mode_settings_round_trip() {
+        for (value, want) in [(0, false), (1, true), (7, false)] {
+            let stored = helpers::validate_settings_dword(VAL_LIU_MODE, value);
+            assert_eq!(stored, Some(u32::from(want)));
+            let s = Settings::from_lookup(|name| if name == VAL_LIU_MODE { stored } else { None }, []);
+            let mut json = JsonWriter::new();
+            json.obj(|o| write_settings_fields(o, &s, None));
+            assert!(json.into_string().contains(&format!("\"liu_mode\":{want}")));
+        }
+    }
+
+    #[test]
+    fn dword_allowlist_accepts_settings_keys_and_rejects_unknown_or_update_keys() {
+        let all = [
             VAL_KEY_SCHEME,
+            VAL_LIU_MODE,
             VAL_LAYOUT,
             VAL_PUNCT_LAYOUT,
             VAL_HALF_PUNCT,
@@ -981,8 +995,8 @@ mod tests {
             VAL_DIAG_LOG,
             VAL_SHUANGPIN_SCHEME,
         ];
-        assert_eq!(all_35.len(), 35);
-        for key in all_35 {
+        assert_eq!(all.len(), 36);
+        for key in all {
             assert!(helpers::validate_settings_dword(key, 1).is_some(), "{key} must be allowlisted");
         }
         assert_eq!(helpers::validate_settings_dword(VAL_PACK_MEDICAL, 0), Some(0));

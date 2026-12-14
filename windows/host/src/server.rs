@@ -418,7 +418,7 @@ pub fn run(launch: Launch) -> ! {
         }
         LockOutcome::AlreadyHeld | LockOutcome::Failed => (None, None),
     };
-    engine::install_with_learning(e, &initial.settings, learning_dir);
+    engine::install_with_learning_in_dir(e, &initial.settings, learning_dir, Some(&dir));
     let _ = engine::set_update_avail(initial_update_avail);
     timing::record(timing::EV_LOAD, t0, t1);
     spawn_prefetch_models(dir.clone(), initial.settings.profile_mode);

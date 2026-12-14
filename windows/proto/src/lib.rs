@@ -202,7 +202,7 @@ pub fn pipe_name(user_sid: &str, session: u32) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ClientConfig {
     pub config_gen: u64,
-    /// 0 Mac / 1 Microsoft Zhuyin.
+    /// 0 Mac / 1 Microsoft Zhuyin / 3 Liu.
     pub key_scheme: u8,
     /// 0 Standard / 1 ETen / 2 Flypy / 3 Pinyin.
     pub layout: u8,
@@ -618,7 +618,7 @@ impl<'a> Dec<'a> {
     }
     fn config(&mut self) -> Option<ClientConfig> {
         let config_gen = self.u64()?;
-        let key_scheme = self.u8().filter(|&v| v <= 1)?;
+        let key_scheme = self.u8().filter(|&v| matches!(v, 0 | 1 | 3))?;
         let layout = self.u8().filter(|&v| v <= 3)?;
         let punct_layout = self.u8().filter(|&v| v <= 1)?;
         let half_punct_mask = self.u32().filter(|&v| v <= settings::HALF_PUNCT_ALL_MASK)?;
@@ -1238,6 +1238,15 @@ mod tests {
             assert!(MenuAction::from_u8(bad).is_none(), "invalid MenuAction {bad}");
             let fm = encode_client(200, &ClientMsg::MenuAction { action: bad }).unwrap();
             assert!(decode_client(&fm).is_none(), "unknown MenuAction {bad} must be rejected at decode");
+        }
+    }
+
+    #[test]
+    fn client_config_round_trips_liu_scheme() {
+        let config = ClientConfig { key_scheme: 3, ..cfg() };
+        for msg in [ServerMsg::Config(config), ServerMsg::Welcome { build_hash: 1, config }] {
+            let frame = encode_server(1, &msg).unwrap();
+            assert!(decode_server(&frame) == Some((1, msg)));
         }
     }
 

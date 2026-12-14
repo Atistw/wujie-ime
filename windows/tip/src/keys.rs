@@ -156,7 +156,8 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 /// `window_keys_match_the_core`.
 /// Without one, exactly the keys the core handles with an empty composition under `cfg` (`key_scheme`, `layout`, `punct_layout`,
 /// `half_punct_mask`, `english`, `abbreviation`, from this connection's `Welcome` / `T_CONFIG`; this module never reads the registry):
-/// - plain (`modifiers == 0`) character keys:
+/// - `key_scheme == 3` (Liu): only plain `a`–`z`, `,`, `.`, `'`, `[` and `]`.
+/// - Otherwise, plain (`modifiers == 0`) character keys:
 ///   - `layout ∈ {2, 3}` (Flypy / Pinyin): `'a'..='z'` and punctuation (`key_scheme == 0`: `, . ; / \` `[` `]` `` ` `` `'`; `key_scheme == 1`: `, . ; /`)
 ///     are eaten while `'0'..='9'`, `'-'`, `'='`, and (in scheme 1) `MS_PLAIN_PUNCT` pass through;
 ///   - `key_scheme == 0` (Mac, Zhuyin): every mapped key on Standard (`layout == 0`), and every mapped key EXCEPT `'5'` and `'6'` on ETen (`layout == 1`, where
@@ -171,10 +172,7 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 /// Everything else the core passes through (rules 1 and 22): Space, Shift+letter when `!shift_en_run_on`, Caps Lock on, other modifiers. Those must be
 /// refused here: in an IMM32 host a key `OnTestKeyDown` claims is lost when `OnKeyDown` then lets it go (docs/spec/windows-tip.md §5.4).
 pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> bool {
-    if k.modifiers & MOD_CAPS != 0 {
-        return false;
-    }
-    if k.kind == KIND_KEYPAD && k.modifiers & MOD_CONTROL != 0 {
+    if cfg.key_scheme != 3 && (k.modifiers & MOD_CAPS != 0 || (k.kind == KIND_KEYPAD && k.modifiers & MOD_CONTROL != 0)) {
         return false;
     }
     if composing || window {
@@ -186,6 +184,9 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
     let Some(ch) = char::from_u32(k.ch) else {
         return false;
     };
+    if cfg.key_scheme == 3 {
+        return k.modifiers == 0 && (ch.is_ascii_lowercase() || matches!(ch, ',' | '.' | '\'' | '[' | ']'));
+    }
     let ms = cfg.key_scheme == 1;
     let eten = cfg.layout == 1;
     let flypy_or_pinyin = matches!(cfg.layout, 2 | 3);
@@ -471,6 +472,35 @@ mod tests {
 
     fn cfg(key_scheme: u8) -> ClientConfig {
         ClientConfig { key_scheme, ..ClientConfig::default() }
+    }
+
+    #[test]
+    fn liu_idle_only_intercepts_unmodified_roots() {
+        let cfg = cfg(3);
+        for vk in (0x41..=0x5A).chain([0xBC, 0xBE, 0xDE, 0xDB, 0xDD]) {
+            let root = key(vk, plain());
+            assert!(may_eat(&cfg, false, false, root));
+            for modifiers in [MOD_SHIFT, MOD_CONTROL, MOD_SHIFT | MOD_CONTROL, MOD_CAPS] {
+                assert!(!may_eat(&cfg, false, false, Key { modifiers, ..root }));
+            }
+            assert!(may_eat_either(root), "Liu root must connect before the config is known");
+        }
+        for k in [key(0x31, plain()), key(0x20, plain()), key(0xBA, plain()), Key { kind: KIND_CHAR, ch: u32::MAX, modifiers: 0 }] {
+            assert!(!may_eat(&cfg, false, false, k));
+        }
+    }
+
+    #[test]
+    fn liu_active_composition_or_window_keeps_routing_keys() {
+        let cfg = cfg(3);
+        for vk in [0x31, 0x20, 0x08, 0x1B, 0x0D] {
+            assert!(may_eat(&cfg, true, false, key(vk, plain())));
+            assert!(may_eat(&cfg, false, true, key(vk, plain())));
+        }
+        for k in [key(0x43, Mods { ctrl: true, ..plain() }), key(0x41, Mods { caps: true, ..plain() }), key(0x61, Mods { ctrl: true, ..plain() })] {
+            assert!(may_eat(&cfg, true, false, k));
+            assert!(may_eat(&cfg, false, true, k));
+        }
     }
 
     #[test]

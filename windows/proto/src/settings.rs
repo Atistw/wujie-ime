@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 // General page
 pub const VAL_KEY_SCHEME: &str = "KeyScheme";
+pub const VAL_LIU_MODE: &str = "LiuMode";
 pub const VAL_LAYOUT: &str = "Layout";
 pub const VAL_PUNCT_LAYOUT: &str = "PunctLayout";
 pub const VAL_HALF_PUNCT: &str = "HalfPunct";
@@ -143,6 +144,8 @@ pub struct Settings {
     // General
     /// 0 Mac / 1 Microsoft Zhuyin (default 1).
     pub key_scheme: u8,
+    /// Request Liu instead of the configured Zhuyin key scheme (default off).
+    pub liu_mode: bool,
     /// 0 Standard / 1 ETen / 2 Flypy / 3 Pinyin (default 0).
     pub layout: u8,
     /// 0 Apple / 1 McBopomofo (default 0; W1 stored-only in engine).
@@ -208,6 +211,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             key_scheme: 1,
+            liu_mode: false,
             layout: 0,
             punct_layout: 0,
             half_punct: false,
@@ -363,6 +367,7 @@ impl Settings {
         }
         Self {
             key_scheme: clamp_enum(get(VAL_KEY_SCHEME), 1, def.key_scheme),
+            liu_mode: clamp_bool(get(VAL_LIU_MODE), def.liu_mode),
             layout: clamp_enum(get(VAL_LAYOUT), 3, def.layout),
             punct_layout: clamp_enum(get(VAL_PUNCT_LAYOUT), 1, def.punct_layout),
             half_punct: clamp_bool(get(VAL_HALF_PUNCT), def.half_punct),
@@ -485,6 +490,20 @@ impl Settings {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn liu_mode_is_opt_in_and_preserves_key_scheme() {
+        for (raw, enabled) in [(None, false), (Some(0), false), (Some(1), true), (Some(7), false)] {
+            let settings = Settings::from_lookup(|name| match name {
+                VAL_LIU_MODE => raw,
+                VAL_KEY_SCHEME => Some(0),
+                _ => None,
+            }, []);
+            assert_eq!(settings.liu_mode, enabled);
+            assert_eq!(settings.key_scheme, 0);
+            assert_eq!(settings.to_client_config(1, 0, 0).key_scheme, 0, "only the host knows the live scheme");
+        }
+    }
 
     #[test]
     fn defaults_match_contract() {
