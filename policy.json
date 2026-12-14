@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "project_id": "bopomola-liu",
+  "data_sensitivity": "code-only",
+  "specs_dir": "specs",
+  "changes_dir": "changes",
+  "code_roots": [
+    "core/src"
+  ],
+  "shared_modules": [
+    "core/src/tinylm.rs"
+  ],
+  "scan_rules": {
+    "duplicate_helper": true,
+    "sql_string_concat": true,
+    "readonly_columns": [],
+    "sensitive_fields": [],
+    "export_file_prefixes": [
+      "render_",
+      "oapi_",
+      "export_",
+      "serve_"
+    ]
+  },
+  "sanitization": {
+    "strip_customer_names": true,
+    "strip_free_text_fields": [],
+    "allowed_ticket_fields": [
+      "rule_code",
+      "file",
+      "line",
+      "count"
+    ]
+  },
+  "export_guard": {
+    "protected_roots": [],
+    "deny_terms": [],
+    "trusted_models": [
+      "openai-codex/gpt-6.2-sol",
+      "openai-codex/gpt-6.1-terra",
+      "openai-codex/gpt-6-luna",
+      "anthropic/claude"
+    ]
+  },
+  "test_argv": [
+    "cargo",
+    "test",
+    "-p",
+    "core",
+    "--lib",
+    "liu"
+  ]
+}
