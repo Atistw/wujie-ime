@@ -653,7 +653,7 @@ mod tests {
 
     /// WIN-W1 §3.1: burst writes to HKCU within < 50 ms coalesce into a single reload callback after the 200 ms debounce window.
     #[test]
-    fn hkcu_burst_writes_coalesce_into_one_debounced_reload() {
+    fn hkcu_burst_writes_including_liu_coalesce_into_one_debounced_reload() {
         let pid = std::process::id();
         let hkcu = open_hkcu(KEY_READ | KEY_WRITE).expect("RegOpenCurrentUser");
         let rel = format!(r"Software\shanjie-w1-test-debounce-{pid}");
@@ -689,10 +689,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Write 11 distinct DWORD values in a rapid burst (< 50 ms total), covering all 8 pack keys.
+        // Write 12 distinct DWORD values in a rapid burst (< 50 ms total), covering all 8 pack keys.
         let burst_start = Instant::now();
-        let writes: [(&str, u32); 11] = [
-            (settings::VAL_KEY_SCHEME, 0),
+        let writes = [
+            (settings::VAL_KEY_SCHEME, 0u32),
+            (settings::VAL_LIU_MODE, 1),
             (settings::VAL_RERANK_LEVEL, 2),
             (settings::VAL_DEMOTE_SENSITIVE, 0),
             (settings::VAL_PACK_ACG, 0),
@@ -732,9 +733,10 @@ mod tests {
         }
 
         let got = applies.lock().unwrap();
-        assert_eq!(got.len(), 1, "11 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
+        assert_eq!(got.len(), 1, "12 burst writes within <50 ms must coalesce into exactly 1 reload after 200 ms debounce");
         let last = &got[0];
         assert_eq!(last.key_scheme, 0);
+        assert!(last.liu_mode);
         assert_eq!(last.rerank_level, 2);
         assert!(!last.demote_sensitive);
         assert!(!last.pack_acg && last.pack_quotes && !last.pack_it && !last.pack_meme && !last.pack_beauty && last.pack_medical && last.pack_legal && last.pack_astro);

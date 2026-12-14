@@ -722,7 +722,7 @@ pub(crate) fn decide_test_key_down(
         return if composing { TestKeyDecision::PassKeepKind } else { TestKeyDecision::PassUpdateKind };
     };
     let eat = if composing {
-        may_eat(&ClientConfig::default(), true, window, k)
+        may_eat(&live_cfg.unwrap_or_default(), true, window, k)
     } else {
         match live_cfg {
             Some(cfg) => may_eat(&cfg, false, false, k),
