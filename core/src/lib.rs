@@ -31,6 +31,7 @@ pub mod learn;
 pub mod learn_store;
 pub mod lexbin;
 pub mod liu;
+pub mod liu_composer;
 pub mod lm;
 pub mod lmidx;
 pub mod mixed;
