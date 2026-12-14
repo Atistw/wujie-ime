@@ -47,7 +47,14 @@
     "test",
     "-p",
     "core",
+    "-p",
+    "shanjie-win-proto",
+    "-p",
+    "shanjie-tip",
+    "-p",
+    "shanjie-host",
     "--lib",
+    "--bins",
     "liu"
   ]
 }
