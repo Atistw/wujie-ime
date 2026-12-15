@@ -129,13 +129,13 @@ class SettingsActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "善解嘸蝦米輸入法"
+            text = "嘸界輸入法"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#1A1C1E"))
         }
         val subtitle = TextView(this).apply {
-            text = "零網路權限・支援藍牙鍵盤・聯想詞庫・簡繁切換・語音輸入"
+            text = "基於善解輸入法（BopoMola, Apache-2.0）衍生\n支援藍牙鍵盤・聯想詞庫・中英／簡繁切換・語音輸入"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.parseColor("#5F6368"))
             setPadding(0, dp(4), 0, dp(16))
@@ -279,7 +279,7 @@ class SettingsActivity : Activity() {
         voiceCard.addView(playStoreVoiceButton, buttonParams())
         root.addView(voiceCard, cardParams())
 
-        val enableBtn = makeButton("1. 前往系統啟用善解嘸蝦米輸入法", primary = false) {
+        val enableBtn = makeButton("1. 前往系統啟用嘸界輸入法", primary = false) {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
         }
         root.addView(enableBtn, buttonParams())
@@ -300,7 +300,7 @@ class SettingsActivity : Activity() {
         root.addView(testLabel)
 
         testInput = EditText(this).apply {
-            hint = "點這裡開始試打善解嘸蝦米…"
+            hint = "點這裡開始試打嘸界輸入法…"
             minLines = 3
             setBackgroundColor(Color.WHITE)
             setPadding(dp(12), dp(12), dp(12), dp(12))

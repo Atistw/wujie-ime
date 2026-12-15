@@ -24,18 +24,18 @@
 
     <application
         android:allowBackup="false"
-        android:label="善解嘸蝦米">
+        android:label="嘸界輸入法">
 
         <activity
             android:name=".SettingsActivity"
             android:exported="true"
-            android:label="善解嘸蝦米">
+            android:label="嘸界輸入法">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
             <intent-filter>
-                <action android:name="com.shanjie.ime.ACTION_IMPORT_LIU" />
+                <action android:name="io.github.atistw.wujie.ime.ACTION_IMPORT_LIU" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
@@ -51,7 +51,7 @@
         <service
             android:name=".ShanjieImeService"
             android:exported="true"
-            android:label="善解嘸蝦米"
+            android:label="嘸界輸入法"
             android:permission="android.permission.BIND_INPUT_METHOD">
             <intent-filter>
                 <action android:name="android.view.InputMethod" />

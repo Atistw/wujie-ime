@@ -218,7 +218,7 @@ class VoiceInputManager(
             }
             is VoiceRoute.RequestMicPermission -> {
                 VoiceResultBus.lastDiagnostic = "尚未開啟麥克風權限，嘗試開啟授權視窗"
-                onStatusMessage("需開啟麥克風權限（若未彈窗請進善解嘸蝦米設定授權）")
+                onStatusMessage("需開啟麥克風權限（若未彈窗請進嘸界輸入法設定授權）")
                 launchProxy(VoiceInputProxyActivity.MODE_REQUEST_MIC, simplified)
             }
             is VoiceRoute.SwitchVoiceIme -> {
@@ -427,7 +427,7 @@ class VoiceInputManager(
                         recordTrace("改開系統語音視窗")
                         launchProxy(VoiceInputProxyActivity.MODE_RECOGNIZE_INTENT, simplified)
                     } else {
-                        reportNotice("$reason，請進善解嘸蝦米設定頁查看語音診斷")
+                        reportNotice("$reason，請進嘸界輸入法設定頁查看語音診斷")
                     }
                 }
             }
@@ -436,7 +436,7 @@ class VoiceInputManager(
                 onStatusMessage("背景引擎無回應，改開系統語音視窗…")
                 launchProxy(VoiceInputProxyActivity.MODE_RECOGNIZE_INTENT, simplified)
             }
-            else -> reportNotice("$reason，請至善解嘸蝦米設定頁查看語音診斷")
+            else -> reportNotice("$reason，請至嘸界輸入法設定頁查看語音診斷")
         }
     }
 
@@ -451,12 +451,12 @@ class VoiceInputManager(
             context.startActivity(intent)
         }.onFailure { err ->
             Log.e(TAG, "Failed to launch VoiceInputProxyActivity", err)
-            reportNotice("無法開啟語音視窗，請進善解嘸蝦米設定頁授權並測試")
+            reportNotice("無法開啟語音視窗，請進嘸界輸入法設定頁授權並測試")
         }
     }
 
     private fun showUnavailableHint() {
-        reportNotice("未偵測到語音引擎，請進善解嘸蝦米設定頁安裝「Google 語音服務」")
+        reportNotice("未偵測到語音引擎，請進嘸界輸入法設定頁安裝「Google 語音服務」")
     }
 
     private fun releaseRecognizer() {

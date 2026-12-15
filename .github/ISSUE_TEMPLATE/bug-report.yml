@@ -5,12 +5,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        一篇 issue 只回報**一個**問題。請先看過 `CONTRIBUTING.md`、既有 issue 與 [更新紀錄](https://bopomola.dev/updates) 。
+        一篇 issue 只回報**一個**問題。本專案為「嘸界輸入法（善解輸入法之非官方衍生版）」，請勿將本專案問題回報至上游善解倉庫。
   - type: dropdown
     id: os
     attributes:
       label: 作業系統
       options:
+        - Android
         - macOS
         - Windows
     validations:
@@ -25,7 +26,7 @@ body:
   - type: input
     id: shanjie-version
     attributes:
-      label: 善解版本與安裝方式
+      label: 嘸界輸入法版本與安裝方式
       description: 例如「v1.0.0，macOS 安裝程式選『這台 Mac』(/Library/Input Methods)」、「v1.0.0，Homebrew」或「v1.0.0，Windows x64 MSI」。
     validations:
       required: true
@@ -43,7 +44,7 @@ body:
       description: 請條列實際操作步驟與實際按鍵，讓我們能在同樣條件下重現。
       placeholder: |
         1. 打開 ...
-        2. 切換到善解輸入法
+        2. 切換到嘸界輸入法
         3. 輸入 ...
     validations:
       required: true

@@ -21,7 +21,7 @@ class VoiceInputResolverTest {
     @Test
     fun skipsSelfPackage() {
         val services = listOf(
-            VoiceServiceCandidate("com.shanjie.ime", "com.shanjie.ime.Fake"),
+            VoiceServiceCandidate("io.github.atistw.wujie.ime", "io.github.atistw.wujie.ime.Fake"),
             VoiceServiceCandidate("com.lenovo.voice", "com.lenovo.voice.Svc"),
         )
         val picked = VoiceInputResolver.pickPreferredService(services)

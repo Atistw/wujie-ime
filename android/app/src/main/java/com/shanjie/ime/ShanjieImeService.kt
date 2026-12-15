@@ -24,7 +24,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     companion object {
         private const val TAG = "ShanjieIme"
         const val BUNDLE_VERSION = "and-002-v1"
-        const val ACTION_OPEN_IMPORT_SETTINGS = "com.shanjie.ime.ACTION_IMPORT_LIU"
+        const val ACTION_OPEN_IMPORT_SETTINGS = "io.github.atistw.wujie.ime.ACTION_IMPORT_LIU"
         const val PREFS_NAME = "shanjie_ime_prefs"
         private const val PREF_SIMPLIFIED = "simplified_output"
         const val PREF_VOICE_USE_INTENT = "voice_use_system_intent"
@@ -548,7 +548,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         if (intent.resolveActivity(packageManager) != null) {
             startActivity(intent)
         } else {
-            Toast.makeText(this, "請於善解嘸蝦米設定頁匯入 liu.cin", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "請於嘸界輸入法設定頁匯入 liu.cin", Toast.LENGTH_SHORT).show()
         }
     }
 

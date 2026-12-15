@@ -5,12 +5,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        一篇 issue 只討論**一個**主題。提交前請先看過 `docs/spec/`、[路線圖](https://bopomola.dev/roadmap) 與既有 issue，確認這不是已知取捨或已有設計。
+        一篇 issue 只討論**一個**主題。本專案為「嘸界輸入法（非官方衍生版）」，提出前請先確認既有 issue。
   - type: dropdown
     id: platform
     attributes:
       label: 適用平台
       options:
+        - Android
         - macOS
         - Windows
         - 跨平台（核心／詞庫／規格）
@@ -19,8 +20,8 @@ body:
   - type: input
     id: env
     attributes:
-      label: 目前使用環境與善解版本
-      description: 例如「macOS 27.2.1，善解 v1.0.0」或「Windows 11 25H2，善解 v1.0.0」。
+      label: 目前使用環境與嘸界輸入法版本
+      description: 例如「Android 14（Lenovo Y500），嘸界輸入法 v0.1.0」或「Windows 11，v0.1.0」。
     validations:
       required: true
   - type: textarea

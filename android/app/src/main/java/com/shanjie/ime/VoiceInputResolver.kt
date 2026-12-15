@@ -33,7 +33,7 @@ object VoiceInputResolver {
 
     fun orderServices(
         services: List<VoiceServiceCandidate>,
-        selfPackage: String = "com.shanjie.ime",
+        selfPackage: String = "io.github.atistw.wujie.ime",
     ): List<VoiceServiceCandidate> {
         return services
             .filter {
@@ -51,7 +51,7 @@ object VoiceInputResolver {
 
     fun pickPreferredService(
         services: List<VoiceServiceCandidate>,
-        selfPackage: String = "com.shanjie.ime",
+        selfPackage: String = "io.github.atistw.wujie.ime",
     ): VoiceServiceCandidate? = orderServices(services, selfPackage).firstOrNull()
 
     fun resolveRoute(
@@ -59,7 +59,7 @@ object VoiceInputResolver {
         hasMicPermission: Boolean,
         voiceImes: List<VoiceImeCandidate>,
         hasRecognizeIntent: Boolean,
-        selfPackage: String = "com.shanjie.ime",
+        selfPackage: String = "io.github.atistw.wujie.ime",
         hasDefaultRecognizer: Boolean = false,
         hasOnDeviceRecognizer: Boolean = false,
         preferRecognizeIntent: Boolean = false,

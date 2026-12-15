@@ -1,0 +1,20 @@
+嘸界輸入法（Wujie IME）
+Copyright (c) 2026 Atis
+
+本專案為「善解輸入法（BopoMola）」之衍生作品，依 Apache License 2.0 授權修改與發佈：
+- 上游原專案：BopoMola (善解輸入法) by Nanako0129
+- 上游專案網址：https://github.com/Nanako0129/BopoMola
+- 上游授權條款：Apache License, Version 2.0（見根目錄 LICENSE）
+
+主要衍生修改項目（依 Apache License 2.0 第 4 條 b 款標示）：
+1. 擴充自備碼表（.cin）之嘸蝦米（Boshiamy）輸入模式與整句重排整合。
+2. 新增 Android 輸入法實作（android/）與 JNI 橋接，包含：
+   - 藍牙／實體鍵盤精簡候選列與中英切換快捷鍵（Shift+Space / Ctrl+Space）
+   - 聯想詞預測與使用者自訂詞庫匯入／編輯
+   - 候選列右側「中／英」、「繁／简」、剪貼簿「貼上」與「語音」輸入功能
+   - 跨機型系統語音視窗直連與診斷頁面
+   - 針對平板手勢列調整底部安全留白與 123／逗號鍵位調整
+3. 更換產品品牌名稱為「嘸界輸入法（Wujie IME）」與獨立 Android 套件識別碼（io.github.atistw.wujie.ime），不沿用原專案商標或品牌名稱（符合 Apache License 2.0 第 6 條）。
+
+本專案為非官方衍生版本，不代表上游原作者立場。
+所有隨附詞庫、語言模型與第三方資料之原始授權與著作權聲明皆完整保留於 LICENSE 與 LICENSES/ 目錄。

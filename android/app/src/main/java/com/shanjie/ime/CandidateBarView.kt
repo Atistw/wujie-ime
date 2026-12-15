@@ -239,7 +239,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
 
         if (!state.engineReady) {
             bannerView.visibility = View.VISIBLE
-            bannerView.text = "善解引擎載入中…"
+            bannerView.text = "嘸界引擎載入中…"
             bannerView.isClickable = false
             preeditView.visibility = View.GONE
             scrollView.visibility = View.GONE
