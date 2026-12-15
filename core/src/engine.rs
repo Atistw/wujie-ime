@@ -5906,9 +5906,15 @@ impl Engine {
                 }
                 bonuses
             };
-            let step = liu.key_batch_with_english(&k, &self.left_full, score_batch, self.english, |w| {
-                self.auto_table.as_ref().is_some_and(|t| t.has(w))
-            });
+            let step = liu.key_full(
+                &k,
+                &self.left_full,
+                score_batch,
+                self.english,
+                |w| self.auto_table.as_ref().is_some_and(|t| t.has(w)),
+                |w| lex.has_word(w),
+                |p| lex.words_with_prefix(p, 64),
+            );
             return Ok(liu.output(step.handled, step.commit));
         }
         let r = {
@@ -11722,6 +11728,102 @@ mod liu_engine_tests {
         install_table(&mut e);
         e.set_key_scheme(3).unwrap();
         e
+    }
+
+    fn tolerance_lexicon() -> Lexicon {
+        Lexicon::parse(concat!(
+            "ㄧㄣˇ 引 -1.0\n",
+            "ㄧㄣˇ-ㄑㄧㄥˊ 引擎 -1.0\n",
+            "ㄧㄣˇ-ㄉㄠˇ 引導 -1.0\n",
+            "ㄑㄧˊ-ㄊㄚ 其他 -1.0\n",
+        )).unwrap().with_layer_parts(&[(concat!(
+            "ㄧㄣˇ-ㄅㄠˋ\t引爆\t-1.0\ttest\n",
+            "ㄑㄧˊ-ㄇㄛˋ\t期末\t-1.0\ttest\n",
+        ), crate::OverlayLayer::PackOther)]).unwrap()
+    }
+
+    fn tolerance_engine(rows: &str) -> Engine {
+        let mut e = Engine::with_lexicon(Arc::new(tolerance_lexicon()), Layout::Standard);
+        e.set_liu_table(Arc::new(LiuTable::parse(&format!("%chardef begin\n{rows}%chardef end\n"))));
+        e.set_key_scheme(3).unwrap();
+        e
+    }
+
+    fn type_liu(e: &mut Engine, code: &str) -> Output {
+        code.chars().map(|ch| e.key(Key::ch(ch, 0)).unwrap()).last().unwrap()
+    }
+
+    #[test]
+    fn liu_lexicon_prefix_merges_core_and_pack_without_duplicates() {
+        let lex = tolerance_lexicon();
+        assert_eq!(lex.words_with_prefix("引", 10), ["引導", "引擎", "引爆"]);
+        assert_eq!(lex.words_with_prefix("引", 2), ["引導", "引擎"]);
+        for (prefix, limit) in [("", 10), ("引", 0), ("引擎", 10), ("不存在", 10)] {
+            assert!(lex.words_with_prefix(prefix, limit).is_empty());
+        }
+        let core = Lexicon::parse("ㄧㄣˇ-ㄑㄧㄥˊ 引擎 -1.0\n").unwrap();
+        assert_eq!(core.words_with_prefix("引", 10), ["引擎"]);
+    }
+
+    #[test]
+    fn liu_unknown_code_offers_neighbor_but_single_key_does_not() {
+        let mut e = tolerance_engine("ab 晶\nx 晰\n");
+        let o = type_liu(&mut e, "av");
+        assert_eq!(o.preedit, "av");
+        assert_eq!(o.candidates, ["晶"]);
+        assert_eq!(e.key(Key::new(KeyKind::Space)).unwrap().commit, "晶");
+        assert!(type_liu(&mut e, "z").candidates.is_empty());
+    }
+
+    #[test]
+    fn liu_known_english_beats_a_matching_neighbor() {
+        let mut e = tolerance_engine("thw 字\n");
+        e.auto_table = Some(Arc::new(AutoTable::parse("T\t100\nN\t4\nA\t1\nE\tthe\t30\n").unwrap()));
+        assert_eq!(type_liu(&mut e, "the").candidates, ["字"]);
+        assert!(e.set_english(true).unwrap().candidates.is_empty());
+        assert_eq!(e.key(Key::new(KeyKind::Space)).unwrap().commit, "the");
+        assert!(type_liu(&mut e, "the").candidates.is_empty());
+        assert_eq!(e.key(Key::new(KeyKind::Space)).unwrap().commit, "the");
+    }
+
+    #[test]
+    fn liu_confusable_hint_keeps_space_and_can_be_chosen_by_digit() {
+        let mut e = tolerance_engine("ch 擊\nwm 未\n");
+        for (key, want) in [(Key::new(KeyKind::Space), "擊"), (Key::ch('2', 0), "擎")] {
+            e.set_left_context("引");
+            let o = type_liu(&mut e, "ch");
+            assert_eq!(o.candidates, ["擊", "擎"]);
+            assert_eq!(o.selected, Some(0));
+            assert_eq!(e.key(key).unwrap().commit, want);
+        }
+        e.set_left_context("期");
+        assert_eq!(type_liu(&mut e, "wm").candidates, ["未", "末"]); // Pack-only word.
+    }
+
+    #[test]
+    fn liu_confusable_hint_is_blocked_by_an_existing_word() {
+        let mut e = tolerance_engine("ch 擊\nch 導\n");
+        e.set_left_context("引");
+        assert_eq!(type_liu(&mut e, "ch").candidates, ["擊", "導"]);
+    }
+
+    #[test]
+    fn liu_confusable_hint_does_not_cross_punctuation() {
+        let mut e = tolerance_engine("ch 擊\n");
+        e.set_left_context("引。");
+        assert_eq!(type_liu(&mut e, "ch").candidates, ["擊"]);
+    }
+
+    #[test]
+    fn liu_pick_keeps_confusable_hint_when_english_is_disabled() {
+        let mut e = tolerance_engine("ch 擊\n");
+        e.auto_table = Some(Arc::new(AutoTable::parse("T\t100\nN\t4\nA\t1\nE\tch\t30\n").unwrap()));
+        e.set_english(true).unwrap();
+        e.set_left_context("引");
+        assert_eq!(type_liu(&mut e, "ch").candidates, ["擊", "擎", "ch"]);
+        e.english = false;
+        assert!(e.pick(2).unwrap().is_none());
+        assert_eq!(e.pick(1).unwrap().unwrap().commit, "擎");
     }
 
     #[test]

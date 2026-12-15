@@ -2159,6 +2159,38 @@ impl Lexicon {
     pub fn has_word(&self, word: &str) -> bool {
         self.winner(word).is_some()
     }
+    /// Distinct words strictly extending `prefix`, in UTF-8 byte order.
+    pub fn words_with_prefix(&self, prefix: &str, max_results: usize) -> Vec<String> {
+        if prefix.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
+        let core = &self.core;
+        let core_word = |i| core.word(core.by_word_at(i) as usize);
+        let start = partition(core.n_words(), |i| core_word(i) <= prefix);
+        let mut base = (start..core.n_words()).map(core_word)
+            .take_while(|w| w.starts_with(prefix)).peekable();
+        let layer = self.layer.as_ref().map_or(&[][..], |l| l.by_word.as_slice());
+        let start = layer.partition_point(|&p| self.word(p as usize) <= prefix);
+        let mut extra = layer[start..].iter().map(|&p| self.word(p as usize))
+            .take_while(|w| w.starts_with(prefix)).peekable();
+
+        let mut results = Vec::new();
+        while results.len() < max_results {
+            let word = match (base.peek().copied(), extra.peek().copied()) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(w), None) | (None, Some(w)) => w,
+                (None, None) => break,
+            };
+            if base.peek() == Some(&word) {
+                base.next();
+            }
+            if extra.peek() == Some(&word) {
+                extra.next();
+            }
+            results.push(word.to_owned());
+        }
+        results
+    }
     /// Whether the word exists only in the layer, not in the core.
     pub fn has_pack_word(&self, word: &str) -> bool {
         self.core.word_index(word).is_err() && self.winner(word).is_some()
