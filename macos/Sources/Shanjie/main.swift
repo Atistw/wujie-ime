@@ -401,6 +401,24 @@ final class DefaultsShuangpinStore: ShuangpinStore {
     }
 }
 
+@MainActor
+final class DefaultsLiuStore: LiuStore {
+    var liuMode: Bool? {
+        get { UserDefaults.standard.object(forKey: "liuMode") as? Bool }
+        set {
+            if let value = newValue { UserDefaults.standard.set(value, forKey: "liuMode") }
+            else { UserDefaults.standard.removeObject(forKey: "liuMode") }
+        }
+    }
+    var liuTableName: String? {
+        get { UserDefaults.standard.object(forKey: "liuTableName") as? String }
+        set {
+            if let value = newValue { UserDefaults.standard.set(value, forKey: "liuTableName") }
+            else { UserDefaults.standard.removeObject(forKey: "liuTableName") }
+        }
+    }
+}
+
 /// The update settings and the last check (docs/spec/install-and-update.md §2.2, §3.3, §3.7, §3.8, §7.2–§7.4): keys `updateAutoCheck` (Bool, absent
 /// means on), `updateLastCheck` (Date), `updateStatus` (a dictionary of strings, see `UpdateStore`) and `updateNotify` (Bool, absent
 /// means on) in the same domain.
@@ -460,7 +478,8 @@ func runServer() -> Never {
         predictionAsyncStore: DefaultsPredictionAsyncStore(), predRunner: QueuePredRunner(),
         // docs/spec/privacy.md §6: the imported scheme file in the container, next to (not inside) the learning folder.
         shuangpinStore: DefaultsShuangpinStore(), shuangpinFileStore: Shell.shuangpinSchemesURL().map { DiskShuangpinFileStore(directory: $0) },
-        simplifiedOutputStore: DefaultsSimplifiedOutputStore())
+        simplifiedOutputStore: DefaultsSimplifiedOutputStore(),
+        liuStore: DefaultsLiuStore(), liuFileStore: Shell.liuTablesURL().map { DiskLiuFileStore(directory: $0) })
     // docs/spec/install-and-update.md §2.2, §3.7, §7.2–§7.4: the state always exists (the 關於 page shows the version); Sparkle starts only inside the .app.
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     let updates = Updates(store: DefaultsUpdateStore(), version: version)

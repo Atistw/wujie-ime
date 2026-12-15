@@ -917,6 +917,13 @@ public final class Shell {
     public var shuangpinCustomName: String? {
         hasCustomShuangpin ? ShuangpinNameSanitizer.sanitize(shuangpinStore.shuangpinCustomName) : nil
     }
+    private let liuStore: LiuStore
+    private let liuFileStore: LiuFileStore?
+    public private(set) var liuModeOn = false
+    public private(set) var hasLiuTable = false
+    public var liuTableName: String? {
+        hasLiuTable ? ShuangpinNameSanitizer.sanitize(liuStore.liuTableName) : nil
+    }
     /// docs/spec/macos-shell.md §13: the in-memory diagnostic log of the Shift toggle.
     public let diag: DiagLog
     /// docs/spec/macos-shell.md §13.1 (`flags`): the system's running count of `flagsChanged` events in this login session
@@ -1328,11 +1335,16 @@ public final class Shell {
                 predRunner: PredRunner = QueuePredRunner(),
                 shuangpinStore: ShuangpinStore = MemoryShuangpinStore(),
                 shuangpinFileStore: ShuangpinFileStore? = nil,
-                simplifiedOutputStore: SimplifiedOutputStore = MemorySimplifiedOutputStore()) {
+                simplifiedOutputStore: SimplifiedOutputStore = MemorySimplifiedOutputStore(),
+                liuStore: LiuStore = MemoryLiuStore(),
+                liuFileStore: LiuFileStore? = nil) {
         self.resources = resources
         self.shuangpinStore = shuangpinStore
         self.shuangpinFileStore = shuangpinFileStore
         shuangpinScheme = shuangpinStore.shuangpinScheme.flatMap(ShuangpinScheme.init(rawValue:)) ?? .microsoft
+        self.liuStore = liuStore
+        self.liuFileStore = liuFileStore
+        liuModeOn = liuStore.liuMode ?? false
         self.simplifiedOutputStore = simplifiedOutputStore
         simplifiedOutputOn = simplifiedOutputStore.simplifiedOutput ?? false
         self.predictionAsyncStore = predictionAsyncStore
@@ -2234,6 +2246,7 @@ public final class Shell {
         // The Double Pinyin scheme (docs/spec/keys-and-composition.md §2.3): only a layout 2 engine gets it, and only the custom scheme reads the
         // disk, so a pack swap of a built-in scheme or of another layout does no file I/O here.
         if mode == .flypy { applyStoredShuangpin(to: e) }
+        applyStoredLiu(to: e)
         engine = e
     }
 
@@ -2361,6 +2374,90 @@ public final class Shell {
             if let o2 = owner { o2.failShuangpin(c) } else { dropOnFailure(r) }
             return false
         }
+    }
+
+    // MARK: Liu (Boshiamy) mode
+
+    private func applyStoredLiu(to e: CoreEngine) {
+        if let data = liuFileStore?.load(), e.setLiuTable(data) == 0 {
+            hasLiuTable = true
+            if liuModeOn {
+                if case .failed(let c) = e.setKeyScheme(3) {
+                    Log.shell.error("shanjie_engine_set_key_scheme(3) failed, code \(c)")
+                    liuModeOn = false
+                }
+            }
+        } else {
+            hasLiuTable = false
+            if liuModeOn {
+                liuModeOn = false
+            }
+        }
+    }
+
+    func applyLiuMode(_ on: Bool) {
+        defer { changed() }
+        guard on else {
+            liuModeOn = false
+            liuStore.liuMode = false
+            if let engine { finishShuangpinSwitch(engine.setKeyScheme(0)) }
+            return
+        }
+        guard let data = liuFileStore?.load() else {
+            hasLiuTable = false
+            liuModeOn = false
+            liuStore.liuMode = false
+            return
+        }
+        if let engine {
+            guard engine.setLiuTable(data) == 0, finishShuangpinSwitch(engine.setKeyScheme(3)) else {
+                liuModeOn = false
+                return
+            }
+        } else if CoreEngine.validateLiuTable(data) != 0 {
+            hasLiuTable = false
+            liuModeOn = false
+            return
+        }
+        hasLiuTable = true
+        liuModeOn = true
+        liuStore.liuMode = true
+    }
+
+    func importLiuTable(_ data: LiuTableData, name: String) -> LiuImportFailure? {
+        defer { changed() }
+        guard let fileStore = liuFileStore, fileStore.save(data) else {
+            Log.shell.error("Liu table: saving failed")
+            return .save
+        }
+        if let engine {
+            guard engine.setLiuTable(data) == 0 else {
+                _ = fileStore.delete()
+                hasLiuTable = false
+                liuModeOn = false
+                liuStore.liuMode = false
+                liuStore.liuTableName = nil
+                return .invalid
+            }
+            if liuModeOn {
+                finishShuangpinSwitch(engine.setKeyScheme(3))
+            }
+        }
+        liuStore.liuTableName = ShuangpinNameSanitizer.sanitize(name)
+        hasLiuTable = true
+        return nil
+    }
+
+    func clearLiuTable() -> Bool {
+        defer { changed() }
+        let deleted = liuFileStore?.delete() ?? true
+        if !deleted { Log.shell.error("Liu table: deleting failed") }
+        liuStore.liuTableName = nil
+        liuStore.liuMode = false
+        liuModeOn = false
+        if let engine { finishShuangpinSwitch(engine.setKeyScheme(0)) }
+        hasLiuTable = !deleted && liuFileStore?.load() != nil
+        return deleted
     }
 
     /// Test hooks: whether a rerank job waits for the runner, and whether a prediction job is queued behind the running one.

@@ -14,7 +14,8 @@
 # Needs gh with a token (GH_TOKEN in Actions). The repository is $GITHUB_REPOSITORY, which Actions sets.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-get() { gh release download "$1" --repo "$GITHUB_REPOSITORY" -D data/lm "${@:2}"; }
+MODEL_REPO="${SHANJIE_MODEL_REPO:-Nanako0129/BopoMola}"
+get() { gh release download "$1" --repo "$MODEL_REPO" -D data/lm "${@:2}"; }
 get sj-lm-7-9.7m -p bigram.sjlm
 get sj-wc-6-512c -p classes.sjc
 get sj-kn-2-397k -p kn.sjkn

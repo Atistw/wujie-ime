@@ -420,6 +420,25 @@ final class CoreEngine {
         return Self.take(code, out)
     }
 
+    /// Liu (Boshiamy) `.cin` table cap and stateless validator (`SHANJIE_LIU_TABLE_MAX_BYTES` in shanjie.h).
+    nonisolated static let liuTableMaxBytes = Int(SHANJIE_LIU_TABLE_MAX_BYTES)
+
+    nonisolated static func validateLiuTable(_ data: LiuTableData) -> Int32 {
+        if data.bytes.isEmpty { return 2 }
+        return data.bytes.withUnsafeBufferPointer { shanjie_liu_validate($0.baseAddress, $0.count) }
+    }
+
+    /// `shanjie_engine_set_liu_table`: installs a validated Liu table without changing `key_scheme`.
+    func setLiuTable(_ data: LiuTableData) -> Int32 {
+        data.bytes.withUnsafeBufferPointer { shanjie_engine_set_liu_table(handle, $0.baseAddress, $0.count) }
+    }
+
+    /// `shanjie_engine_set_key_scheme`: 0 Mac default, 3 Liu (requires a loaded Liu table).
+    func setKeyScheme(_ scheme: UInt32) -> CoreResult {
+        var out: UnsafeMutablePointer<ShanjieOutput>?
+        return Self.take(shanjie_engine_set_key_scheme(handle, scheme, &out), out)
+    }
+
     /// Copies every field into Swift values, then frees the C output at once.
     fileprivate static func take(_ code: Int32, _ out: UnsafeMutablePointer<ShanjieOutput>?) -> CoreResult {
         guard code == 0, let out else {

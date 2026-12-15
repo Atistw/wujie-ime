@@ -1,0 +1,77 @@
+name: macOS Cloud Build (Shanjie Liu)
+
+on:
+  workflow_dispatch:
+    inputs:
+      full_swift_tests:
+        description: 'Run full 653-test Swift suite (~21 min)'
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+      - 'feat/MAC-*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
+        with:
+          toolchain: 1.99.1
+
+      - name: Fetch language models from upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHANJIE_MODEL_REPO: Nanako0129/BopoMola
+        run: |
+          mkdir -p data/lm
+          scripts/fetch-models.sh
+
+      - name: Run Rust core Liu & C-ABI tests
+        run: |
+          cargo test -p core --lib liu
+          cargo test -p core --lib scheme_2_through_the_c_abi
+
+      - name: Run macOS Swift unit tests
+        run: |
+          if [ "${{ inputs.full_swift_tests }}" = "true" ]; then
+            make test-swift
+          else
+            make rust
+            cargo build --release --locked -p cli --bin shanjie-eval
+            swift test --package-path macos --force-resolved-versions --filter LiuModeTests
+          fi
+
+      - name: Build macOS InputMethod bundle (ad-hoc signed)
+        run: make bundle OUT_DIR=build/macos
+
+      - name: Package zip artifact with install instructions
+        run: |
+          set -euo pipefail
+          cat <<'TXT' > build/macos/INSTALL-MACOS.txt
+          善解嘸蝦米 macOS（Apple Silicon，開發版）安裝方式：
+          1. 解壓後，把「善解（開發版）.app」拖進 ~/Library/Input Methods/（若無該資料夾請自行建立）。
+          2. 因為本包為雲端即席建置（無付費蘋果公證憑證），請在終端機執行一次解除安全隔離：
+             xattr -dr com.apple.quarantine "$HOME/Library/Input Methods/善解（開發版）.app"
+          3. 登出再登入（或重開機），到「系統設定 → 鍵盤 → 輸入方式 → 編輯 → + → 繁體中文」加入「善解（開發版）」。
+          4. 切到善解後打開「善解設定 → 一般 → 鍵盤」，點「匯入 liu.cin…」匯入自備碼表，再打開「嘸蝦米模式」即可開打。
+          TXT
+          ditto -c -k --sequesterRsrc --keepParent "build/macos/善解（開發版）.app" build/Shanjie-Liu-macOS-arm64.zip
+          zip -j build/Shanjie-Liu-macOS-arm64.zip build/macos/INSTALL-MACOS.txt
+          ls -lh build/Shanjie-Liu-macOS-arm64.zip
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shanjie-Liu-macOS-arm64
+          path: build/Shanjie-Liu-macOS-arm64.zip
+          retention-days: 30

@@ -171,6 +171,14 @@ public final class SettingsModel: ObservableObject {
     private var shuangpinImportGeneration = 0
     /// The importer's queue: serial, off the main thread (a slow file provider or network volume stalls only it).
     private static let shuangpinImportQueue = DispatchQueue(label: "shanjie.shuangpin-import", qos: .userInitiated)
+    /// Liu (Boshiamy) mode and imported `.cin` table state.
+    @Published public private(set) var liuMode = false
+    @Published public private(set) var hasLiuTable = false
+    @Published public private(set) var liuTableName: String?
+    @Published public private(set) var liuImportBusy = false
+    @Published public private(set) var liuError: String?
+    private var liuImportGeneration = 0
+    private static let liuImportQueue = DispatchQueue(label: "shanjie.liu-import", qos: .userInitiated)
     /// 用 Ctrl 打全形標點 (docs/spec/keys-and-composition.md §4.1.1).
     @Published public private(set) var ctrlPunct = false
     public static let ctrlPunctTitle = "用 Ctrl 打全形標點"
@@ -279,6 +287,9 @@ public final class SettingsModel: ObservableObject {
         shuangpinScheme = shell.shuangpinScheme
         hasCustomShuangpin = shell.hasCustomShuangpin
         shuangpinCustomName = shell.shuangpinCustomName
+        liuMode = shell.liuModeOn
+        hasLiuTable = shell.hasLiuTable
+        liuTableName = shell.liuTableName
         ctrlPunct = shell.ctrlPunctOn
         spaceBehavior = shell.spaceBehavior
         spaceBehaviorEnabled = shell.spaceBehaviorEnabled
@@ -419,6 +430,44 @@ public final class SettingsModel: ObservableObject {
     /// 恢復預設.
     public func resetShuangpinScheme() {
         shuangpinError = shell.resetShuangpinScheme() ? nil : MenuEntry.Text.shuangpinError(.save)
+    }
+    public func setLiuMode(_ on: Bool) {
+        liuError = nil
+        shell.applyLiuMode(on)
+    }
+    @discardableResult
+    public func importLiuTable(from url: URL, done: (@MainActor @Sendable (Bool) -> Void)? = nil) -> Bool {
+        guard !liuImportBusy else { return false }
+        liuImportBusy = true
+        liuError = nil
+        liuImportGeneration &+= 1
+        let generation = liuImportGeneration
+        let name = ShuangpinNameSanitizer.sanitize(url.lastPathComponent)
+        Self.liuImportQueue.async { [weak self] in
+            let result = LiuImporter.read(url)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.finishLiuImport(generation, result, name: name, done: done) }
+            }
+        }
+        return true
+    }
+    private func finishLiuImport(_ generation: Int, _ result: LiuImportResult, name: String, done: (@MainActor @Sendable (Bool) -> Void)?) {
+        guard generation == liuImportGeneration else { return }
+        liuImportBusy = false
+        let failure: LiuImportFailure?
+        switch result {
+        case .ok(let data): failure = shell.importLiuTable(data, name: name)
+        case .failed(let f): failure = f
+        }
+        liuError = failure.map(MenuEntry.Text.liuError)
+        done?(failure == nil)
+    }
+    public func cancelLiuImport() {
+        liuImportGeneration &+= 1
+        liuImportBusy = false
+    }
+    public func clearLiuTable() {
+        liuError = shell.clearLiuTable() ? nil : MenuEntry.Text.liuError(.save)
     }
     public func setBackupExcluded(_ on: Bool) {
         shell.setBackupExcluded(on)
