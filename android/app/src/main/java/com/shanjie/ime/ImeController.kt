@@ -76,6 +76,7 @@ class ImeController(private val host: ImeHost) {
             KeyAction.Backspace -> handleBackspace()
             KeyAction.Space -> handleSpace()
             KeyAction.Enter -> handleEnter()
+            is KeyAction.DirectChar -> handleDirectChar(action.ch)
             is KeyAction.CharKey -> handleChar(action.ch)
         }
     }
@@ -84,25 +85,26 @@ class ImeController(private val host: ImeHost) {
         resetComposition()
     }
 
+    private fun handleDirectChar(ch: Char) {
+        if (state.preedit.isNotEmpty()) {
+            resetComposition()
+        }
+        host.commitText(ch.toString())
+        if (state.shifted) {
+            updateState(state.copy(shifted = false))
+        }
+    }
+
     private fun handleChar(ch: Char) {
         val eng = engine
         val useBoshiamy = eng != null && state.tableImported && state.mode == KeyboardMode.ALPHA && !state.shifted
         if (!useBoshiamy) {
-            if (state.preedit.isNotEmpty()) {
-                resetComposition()
-            }
-            host.commitText(ch.toString())
-            if (state.shifted) {
-                updateState(state.copy(shifted = false))
-            }
+            handleDirectChar(ch)
             return
         }
 
         if (state.preedit.isEmpty()) {
-            val ctx = host.getLeftContext(16)
-            if (ctx.isNotEmpty()) {
-                eng!!.setLeftContext(ctx)
-            }
+            eng!!.setLeftContext(host.getLeftContext(16))
         }
         val out = eng!!.key(KeyKind.CHAR, ch.code)
         if (out == null || !out.handled) {
