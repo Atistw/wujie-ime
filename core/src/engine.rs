@@ -5896,10 +5896,14 @@ impl Engine {
                 }).collect();
                 if let Some(m) = model {
                     let refs: Vec<&str> = cands.iter().map(String::as_str).collect();
-                    if let Ok(Some(ll)) = m.rerank_ll(&refs, ctx) {
+                    let max_len = refs.iter().map(|c| c.chars().count()).max().unwrap_or(0);
+                    let key = m.key_for_len(ctx, max_len);
+                    if let Ok(Some(ll)) = m.rerank_ll(&refs, &key) {
                         if ll.len() == bonuses.len() {
-                            for (bonus, score) in bonuses.iter_mut().zip(ll) {
-                                *bonus += score;
+                            let first_ll = ll[0];
+                            for (i, ((bonus, score), cand)) in bonuses.iter_mut().zip(ll).zip(refs.iter()).enumerate() {
+                                let lm_score = if i > 0 && !m.in_vocab(cand) { score.min(first_ll) } else { score };
+                                *bonus += lm_score;
                             }
                         }
                     }
@@ -11986,6 +11990,162 @@ mod liu_engine_tests {
         e.set_key_scheme(3).unwrap();
         let o = e.key(Key::new(KeyKind::Space)).unwrap();
         assert!(!o.handled && o.preedit.is_empty() && o.candidates.is_empty());
+    }
+
+    /// Build a deterministic SJTL0006 boundary-format TinyLm (1 zero-weight layer so logits are
+    /// `LN(emb[last_token]) . emb[target]`) whose vocab contains `vocab` (excluding simplified OOV
+    /// chars like '这'/'环'), where UNK strongly predicts UNK and '環' strongly predicts '境'.
+    fn synthetic_liu_v6_model(bos_prefers_unk: bool) -> Arc<TinyLm> {
+        let vocab = ['這', '環', '境', '個'];
+        let v = vocab.len() + 4; // PAD=0, UNK=1, BOS=2, vocab..., SEP=v-1
+        let d = 4usize;
+        let ctx = 16usize;
+        let left_len = 8usize;
+        let boundary_k = 2usize;
+
+        let mut b = Vec::new();
+        b.extend_from_slice(b"SJTL0006");
+        for x in [6u32, 0, 1, 1, d as u32, ctx as u32, v as u32] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [0.7f64, 2.0, 0.7, 2.0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&[7u8; 32]); // ng_sha
+        for x in [0.0f64, 0.0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [0.5f64, 2.0, 0.2, 0.9, 1.5, 0.0, 0.5, 2.0, 0.2, 0.9, 1.5, 0.0] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        b.extend_from_slice(&[0u8; 32]); // kn_sha
+        for x in [left_len as u32, 1u32, boundary_k as u32] {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        for ch in vocab {
+            b.extend_from_slice(&(ch as u32).to_le_bytes());
+        }
+
+        // Token embeddings:
+        // UNK(1): [5, -5, 0, 0] -> UNK strongly predicts UNK.
+        // BOS(2): either aligned with UNK (tests OOV clamp even on empty key) or neutral [0, 0, 5, -5] (aligned with '這'/'環').
+        // '這'(3): [0, 0, 5, -5]
+        // '環'(4): [0, 5, -5, 0] -> strongly predicts '境'(5)
+        // '境'(5): [0, 5, -5, 0]
+        // '個'(6): [-5, 0, 0, 5]
+        // SEP(7): [0, 0, 0, 0]
+        let bos_emb = if bos_prefers_unk { [5.0f32, -5.0, 0.0, 0.0] } else { [0.0f32, 0.0, 5.0, -5.0] };
+        let embs: [[f32; 4]; 8] = [
+            [0.0, 0.0, 0.0, 0.0], // PAD
+            [5.0, -5.0, 0.0, 0.0], // UNK
+            bos_emb,               // BOS
+            [0.0, 0.0, 5.0, -5.0], // 這
+            [0.0, 5.0, -5.0, 0.0], // 環
+            [0.0, 5.0, -5.0, 0.0], // 境
+            [-5.0, 0.0, 0.0, 5.0], // 個
+            [0.0, 0.0, 0.0, 0.0],  // SEP
+        ];
+        for row in embs {
+            for x in row {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        // pos (ctx * d), all zero
+        for _ in 0..ctx * d {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        // lnf_w = 1, lnf_b = 0
+        for _ in 0..d {
+            b.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        for _ in 0..d {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        // 1 layer with zeroed projection weights so residual passes emb[x] unchanged.
+        for _ in 0..d {
+            b.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        for _ in 0..d {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        for _ in 0..d * 3 * d + 3 * d + d * d + d {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        for _ in 0..d {
+            b.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        for _ in 0..d {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        for _ in 0..d * 4 * d + 4 * d + 4 * d * d + d {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+
+        Arc::new(TinyLm::parse(&b).unwrap())
+    }
+
+    #[test]
+    fn liu_rerank_normalizes_context_and_blocks_oov_promotion() {
+        let rows = concat!(
+            "w 這
+",
+            "w 这
+",
+            "h 環
+",
+            "h 环
+",
+            "j 這
+",
+            "j 这
+",
+            "j 境
+",
+        );
+        for bos_prefers_unk in [false, true] {
+            let model = synthetic_liu_v6_model(bos_prefers_unk);
+            assert!(model.in_vocab("這"));
+            assert!(model.in_vocab("環"));
+            assert!(model.in_vocab("境"));
+            assert!(!model.in_vocab("这"));
+            assert!(!model.in_vocab("环"));
+
+            // Confirm the raw model would indeed score OOV ('这'/'环') far above in-vocab ('這'/'環')
+            // when fed unnormalized non-Han context (or under BOS when bos_prefers_unk is true).
+            for raw_ctx in [" ", "，", "LIU"] {
+                let raw_ll = model.rerank_ll(&["這", "这"], raw_ctx).unwrap().unwrap();
+                assert!(raw_ll[1] - raw_ll[0] >= crate::liu_composer::LIU_DELTA, "raw ctx {raw_ctx:?} should trigger OOV bias");
+                assert_eq!(model.key_for_len(raw_ctx, 1), "", "non-Han context {raw_ctx:?} should normalize to empty");
+            }
+
+            let mut e = Engine::with_lexicon(Arc::new(Lexicon::parse("ㄅㄚ 爸 -1.0
+").unwrap()), Layout::Standard);
+            e.set_liu_table(Arc::new(LiuTable::parse(&format!("%chardef begin
+{rows}%chardef end
+"))));
+            e.set_key_scheme(3).unwrap();
+            e.set_tinylm(Some(model));
+
+            // Space, punctuation, and English contexts: OOV candidates ('这', '环') must not beat first in-vocab ('這', '環').
+            for ctx in [" ", "，", ",", "LIU"] {
+                e.set_left_context(ctx);
+                let o = type_liu(&mut e, "w");
+                assert_eq!(o.candidates, ["這", "这"], "ctx={ctx:?}, bos_prefers_unk={bos_prefers_unk}");
+                e.key(Key::new(KeyKind::Esc)).unwrap();
+
+                e.set_left_context(ctx);
+                let o = type_liu(&mut e, "h");
+                assert_eq!(o.candidates, ["環", "环"], "ctx={ctx:?}, bos_prefers_unk={bos_prefers_unk}");
+                e.key(Key::new(KeyKind::Esc)).unwrap();
+            }
+
+            // In-vocab semantic rerank must still work normally even when an OOV candidate is present in the pool.
+            e.set_left_context("環");
+            let o = type_liu(&mut e, "j");
+            assert_eq!(o.candidates[0], "境", "in-vocab semantic rerank should promote '境' after '環'");
+            assert_eq!(o.candidates, ["境", "這", "这"]);
+            e.key(Key::new(KeyKind::Esc)).unwrap();
+        }
     }
 }
 
