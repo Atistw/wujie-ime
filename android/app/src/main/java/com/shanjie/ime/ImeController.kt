@@ -104,10 +104,7 @@ class ImeController(private val host: ImeHost) {
         }
 
         if (state.preedit.isEmpty()) {
-            val ctx = host.getLeftContext(16)
-            if (ctx.isNotEmpty()) {
-                eng!!.setLeftContext(ctx)
-            }
+            eng!!.setLeftContext(host.getLeftContext(16))
         }
         val out = eng!!.key(KeyKind.CHAR, ch.code)
         if (out == null || !out.handled) {

@@ -144,4 +144,20 @@ class ImeControllerTest {
         assertEquals("", host.composing)
         assertTrue(eng.resetCount >= 1)
     }
+
+    @Test
+    fun emptyLeftContextClearsEngineContext() {
+        val host = FakeHost()
+        val eng = FakeEngine()
+        val ctrl = ImeController(host)
+        ctrl.setTableStatus(imported = true, engine = eng)
+
+        ctrl.onKeyAction(KeyAction.CharKey('i'))
+        assertEquals("你好", eng.lastLeftContext)
+        ctrl.onReset()
+
+        host.leftContext = ""
+        ctrl.onKeyAction(KeyAction.CharKey('i'))
+        assertEquals("", eng.lastLeftContext)
+    }
 }
