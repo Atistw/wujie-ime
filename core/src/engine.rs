@@ -1571,8 +1571,9 @@ pub struct Engine {
     /// S4: the Han tail (≤ 2 chars) of the text before the insertion point, from `set_left_context`.
     left: String,
     /// docs/spec/semantic-rerank.md §5.2: only what the small model or the English table can use, from the same text: its last L characters
-    /// when the loaded small model declares L, else its trailing English word (and one space after it), else empty. Never returned over
-    /// the C ABI, written, logged or sent anywhere; cleared with `left` (`clear_all`) and after a rule 22 pass-through.
+    /// when the loaded small model declares L, else its trailing English word (and one space after it), else empty. Liu keeps at least the
+    /// last four characters for word bonuses. Never returned over the C ABI, written, logged or sent anywhere; cleared with `left`
+    /// (`clear_all`) and after a rule 22 pass-through.
     left_full: String,
     /// `left_full` holds the last L characters of a longer text (it was cut), so a word starting at its first character may be half
     /// of one.
@@ -3400,7 +3401,13 @@ impl Engine {
         self.catch_up_pred(); // docs/spec/prediction.md §12.4: changes `left` and `left_full`, which the row reads and keeps; an owed row is computed first
         let k = context_key(text);
         self.left = if k == crate::learn::SENTINEL { String::new() } else { k };
-        (self.left_full, self.left_cut) = match self.tinylm.as_ref().and_then(|m| m.left_len()) {
+        let model_left_len = self.tinylm.as_ref().and_then(|m| m.left_len());
+        let left_len = if self.key_scheme == 3 {
+            Some(model_left_len.unwrap_or(0).max(crate::liu::LIU_WORD_PREFIX_MAX))
+        } else {
+            model_left_len
+        };
+        (self.left_full, self.left_cut) = match left_len {
             Some(l) => (last_chars(text, l), text.chars().nth(l).is_some()),
             None => (english_tail(text).map_or_else(String::new, |(_, kept)| kept), false),
         };
@@ -5882,13 +5889,24 @@ impl Engine {
     pub fn key(&mut self, k: Key) -> Result<Output, EngineError> {
         if let (3, Some(liu)) = (self.key_scheme, &mut self.liu) {
             let model = &self.tinylm;
-            let score = |ctx: &str, cand: &str| {
-                model.as_ref()
-                    .and_then(|m| m.ll_many(&[(ctx, cand)]).ok())
-                    .and_then(|ll| ll.first().copied())
-                    .unwrap_or(f64::NAN)
+            let lex = &self.lex;
+            let score_batch = |ctx: &str, cands: &[String]| {
+                let mut bonuses: Vec<f64> = cands.iter().map(|c| {
+                    crate::liu::lexicon_word_bonus(ctx, c, |w| lex.has_word(w), |w| lex.has_pack_word(w))
+                }).collect();
+                if let Some(m) = model {
+                    let refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+                    if let Ok(Some(ll)) = m.rerank_ll(&refs, ctx) {
+                        if ll.len() == bonuses.len() {
+                            for (bonus, score) in bonuses.iter_mut().zip(ll) {
+                                *bonus += score;
+                            }
+                        }
+                    }
+                }
+                bonuses
             };
-            let step = liu.key_with_english(&k, &self.left_full, score, self.english, |w| {
+            let step = liu.key_batch_with_english(&k, &self.left_full, score_batch, self.english, |w| {
                 self.auto_table.as_ref().is_some_and(|t| t.has(w))
             });
             return Ok(liu.output(step.handled, step.commit));
@@ -10513,6 +10531,7 @@ impl Engine {
     pub fn pick(&mut self, index: usize) -> Result<Option<Output>, EngineError> {
         if self.key_scheme == 3 {
             return Ok(self.liu.as_mut().and_then(|liu| {
+                liu.set_english(self.english, |w| self.auto_table.as_ref().is_some_and(|t| t.has(w)));
                 let commit = liu.pick(index)?;
                 Some(liu.output(true, commit))
             }));
@@ -11694,6 +11713,54 @@ mod liu_engine_tests {
         assert_eq!(o.selected, None);
         assert_eq!(o.total, 0);
         assert!(!e.key(Key::new(KeyKind::Space)).unwrap().handled);
+    }
+
+    fn engine_with_pack() -> Engine {
+        let lex = Lexicon::parse("ㄔㄨˊ-ㄒㄧ 除夕 -1.0\n").unwrap();
+        let lex = lex.with_layer_parts(&[("ㄐㄧㄣ-ㄒㄧ\t今夕\t-1.0\ttest\n", crate::OverlayLayer::PackOther)]).unwrap();
+        let mut e = Engine::with_lexicon(Arc::new(lex), Layout::Standard);
+        install_table(&mut e);
+        e.set_key_scheme(3).unwrap();
+        e
+    }
+
+    #[test]
+    fn liu_pack_word_promotes_the_matching_candidate_without_tinylm() {
+        let mut e = engine_with_pack();
+        e.set_left_context("今");
+        assert_eq!(e.key(Key::ch('a', 0)).unwrap().candidates, ["夕", "對"]);
+        assert_eq!(e.key(Key::new(KeyKind::Space)).unwrap().commit, "夕");
+    }
+
+    #[test]
+    fn liu_pick_keeps_pack_ranking_when_english_is_disabled() {
+        let mut e = engine_with_pack();
+        e.set_liu_table(Arc::new(LiuTable::parse("%chardef begin\nthe 對\nthe 夕\n%chardef end\n")));
+        e.auto_table = Some(Arc::new(AutoTable::parse("T\t100\nN\t4\nA\t1\nE\tthe\t30\n").unwrap()));
+        e.set_english(true).unwrap();
+        e.set_left_context("今");
+        e.key(Key::ch('t', 0)).unwrap();
+        e.key(Key::ch('h', 0)).unwrap();
+        assert_eq!(e.key(Key::ch('e', 0)).unwrap().candidates, ["夕", "對", "the"]);
+
+        // Simulate an out-of-sync composer to exercise the guard in pick itself.
+        e.english = false;
+        assert!(e.pick(2).unwrap().is_none());
+        assert_eq!(e.pick(0).unwrap().unwrap().commit, "夕");
+    }
+
+    #[test]
+    fn liu_punctuation_blocks_the_pack_word_bonus() {
+        let mut e = engine_with_pack();
+        e.set_left_context("今。");
+        assert_eq!(e.key(Key::ch('a', 0)).unwrap().candidates, ["對", "夕"]);
+    }
+
+    #[test]
+    fn liu_main_lexicon_bonus_alone_does_not_promote() {
+        let mut e = engine_with_pack();
+        e.set_left_context("除");
+        assert_eq!(e.key(Key::ch('a', 0)).unwrap().candidates, ["對", "夕"]);
     }
 
     #[test]

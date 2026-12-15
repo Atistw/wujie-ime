@@ -2159,6 +2159,10 @@ impl Lexicon {
     pub fn has_word(&self, word: &str) -> bool {
         self.winner(word).is_some()
     }
+    /// Whether the word exists only in the layer, not in the core.
+    pub fn has_pack_word(&self, word: &str) -> bool {
+        self.core.word_index(word).is_err() && self.winner(word).is_some()
+    }
     /// by_word[word]: the winning reading and score.
     pub fn word_info(&self, word: &str) -> Option<(Syls, f64)> {
         let p = self.winner(word)?;

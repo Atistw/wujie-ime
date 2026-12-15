@@ -1,7 +1,7 @@
 //! Composition and candidate selection for the Liu keyboard scheme.
 
 use crate::engine::{Key, KeyKind, Output, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT};
-use crate::liu::{rerank, LiuTable};
+use crate::liu::{rerank_scores, LiuTable};
 use std::sync::Arc;
 
 // ponytail: Start with a 1.0 log10 promotion threshold; tune it with real typing.
@@ -50,7 +50,11 @@ impl LiuComposer {
     }
 
     pub fn key(&mut self, k: &Key, left: &str, score: impl Fn(&str, &str) -> f64) -> LiuStep {
-        self.key_with_english(k, left, score, false, |_| false)
+        self.key_batch(k, left, |ctx, cands| cands.iter().map(|cand| score(ctx, cand)).collect())
+    }
+
+    pub fn key_batch(&mut self, k: &Key, left: &str, score_batch: impl Fn(&str, &[String]) -> Vec<f64>) -> LiuStep {
+        self.key_batch_with_english(k, left, score_batch, false, |_| false)
     }
 
     pub fn key_with_english(
@@ -58,6 +62,23 @@ impl LiuComposer {
         k: &Key,
         left: &str,
         score: impl Fn(&str, &str) -> f64,
+        english_enabled: bool,
+        is_english_word: impl Fn(&str) -> bool,
+    ) -> LiuStep {
+        self.key_batch_with_english(
+            k,
+            left,
+            |ctx, cands| cands.iter().map(|cand| score(ctx, cand)).collect(),
+            english_enabled,
+            is_english_word,
+        )
+    }
+
+    pub fn key_batch_with_english(
+        &mut self,
+        k: &Key,
+        left: &str,
+        score_batch: impl Fn(&str, &[String]) -> Vec<f64>,
         english_enabled: bool,
         is_english_word: impl Fn(&str) -> bool,
     ) -> LiuStep {
@@ -148,7 +169,12 @@ impl LiuComposer {
             _ => false,
         };
         if changed {
-            self.cands = rerank(self.table.candidates(&self.buf), left, score, LIU_DELTA);
+            let cands = self.table.candidates(&self.buf);
+            self.cands = if cands.len() < 2 {
+                cands.to_vec()
+            } else {
+                rerank_scores(cands, &score_batch(left, cands), LIU_DELTA)
+            };
             self.append_english_candidate(is_english_word);
         }
         step
@@ -274,6 +300,23 @@ mod tests {
         });
         assert_eq!(c.candidates(), ["夕", "對"]);
         assert_eq!(key(&mut c, Key::new(KeyKind::Space)).commit, "夕");
+    }
+
+    #[test]
+    fn batch_scores_all_candidates_in_one_call() {
+        let mut c = composer();
+        let calls = std::cell::Cell::new(0);
+        let score_batch = |left: &str, cands: &[String]| {
+            calls.set(calls.get() + 1);
+            assert_eq!(left, "今");
+            assert_eq!(cands, ["對", "夕"]);
+            vec![-3.0, -1.0]
+        };
+        c.key_batch(&Key::ch('a', 0), "今", score_batch);
+        assert_eq!(c.candidates(), ["夕", "對"]);
+        c.key_batch(&Key::ch('b', 0), "今", score_batch);
+        assert_eq!(c.candidates(), ["晶"]);
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
