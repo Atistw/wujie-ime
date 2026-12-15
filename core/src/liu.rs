@@ -126,6 +126,34 @@ pub fn confusable_lexicon_suggestions(
     if singles.is_empty() {
         return suggestions;
     }
+    // Direct lexicon lookup for every confusable partner avoids prefix-cap truncation on high-frequency characters.
+    'direct: for &cand_ch in &singles {
+        for group in CONFUSABLE_GROUPS {
+            if !group.contains(cand_ch) {
+                continue;
+            }
+            for alt in group.chars() {
+                if alt == cand_ch || !crate::learn::is_han(alt) || singles.contains(&alt) {
+                    continue;
+                }
+                word.truncate(prefix_len);
+                word.push(alt);
+                if has_word(&word) {
+                    let alt_s = alt.to_string();
+                    if !suggestions.contains(&alt_s) {
+                        suggestions.push(alt_s);
+                        if suggestions.len() == 3 {
+                            break 'direct;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if suggestions.len() == 3 {
+        return suggestions;
+    }
+    word.truncate(prefix_len);
     for completion in words_with_prefix(&word) {
         let mut chars = completion.chars();
         let (Some(first), Some(alt), None) = (chars.next(), chars.next(), chars.next()) else {
