@@ -424,7 +424,7 @@ final class CoreEngine {
     nonisolated static let liuTableMaxBytes = Int(SHANJIE_LIU_TABLE_MAX_BYTES)
 
     nonisolated static func validateLiuTable(_ data: LiuTableData) -> Int32 {
-        if data.bytes.isEmpty { return Int32(SHANJIE_ERR_INVALID) }
+        if data.bytes.isEmpty { return 2 }
         return data.bytes.withUnsafeBufferPointer { shanjie_liu_validate($0.baseAddress, $0.count) }
     }
 
