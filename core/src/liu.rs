@@ -38,6 +38,40 @@ impl LiuTable {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Look up codes that differ by one horizontal QWERTY neighbor, in lookup order.
+    pub fn adjacent_key_candidates(&self, code: &str, max_cands: usize) -> Vec<String> {
+        const ROWS: &[&[u8]] = &[b"qwertyuiop", b"asdfghjkl", b"zxcvbnm", b",."];
+        if !(2..=4).contains(&code.len()) || !code.is_ascii() || max_cands == 0 {
+            return Vec::new();
+        }
+        let code = code.to_ascii_lowercase();
+        let mut alt = code.as_bytes().to_vec();
+        let mut result = Vec::new();
+        for (i, key) in code.bytes().enumerate() {
+            let Some((row, col)) = ROWS.iter().find_map(|row| {
+                row.iter().position(|&b| b == key).map(|col| (*row, col))
+            }) else {
+                continue;
+            };
+            for neighbor in [col.checked_sub(1).and_then(|j| row.get(j)), row.get(col + 1)]
+                .into_iter().flatten()
+            {
+                alt[i] = *neighbor;
+                // The original code and all neighbor keys are ASCII.
+                for cand in self.candidates(std::str::from_utf8(&alt).unwrap()) {
+                    if !result.contains(cand) {
+                        result.push(cand.clone());
+                        if result.len() == max_cands {
+                            return result;
+                        }
+                    }
+                }
+            }
+            alt[i] = key;
+        }
+        result
+    }
+
     /// Return the number of distinct codes.
     pub fn len(&self) -> usize {
         self.by_code.len()
@@ -47,6 +81,70 @@ impl LiuTable {
 pub const LIU_LEX_BONUS: f64 = 0.6;
 pub const LIU_PACK_BONUS: f64 = 1.5;
 pub(crate) const LIU_WORD_PREFIX_MAX: usize = 4;
+pub const LIU_FUZZY_MAX_CANDS: usize = 5;
+
+const CONFUSABLE_GROUPS: &[&str] = &[
+    "擊擎", "己已巳", "未末", "辨辯辦瓣", "拆折析", "候侯", "徒徙陡", "博搏縛",
+    "即既", "具俱", "微徵", "厲勵", "竟競", "概慨", "拔撥", "歷曆", "廷延",
+    "戌戍戊戎", "哀衰衷", "段鍛",
+];
+
+/// Whether two distinct characters belong to a shared shape-confusion group.
+pub fn are_confusable(a: char, b: char) -> bool {
+    a != b && CONFUSABLE_GROUPS.iter().any(|group| group.contains(a) && group.contains(b))
+}
+
+/// Suggest up to three shape alternatives that complete a two-Han-character lexicon word.
+pub fn confusable_lexicon_suggestions(
+    left_context: &str,
+    cands: &[String],
+    has_word: impl Fn(&str) -> bool,
+    words_with_prefix: impl Fn(&str) -> Vec<String>,
+) -> Vec<String> {
+    let Some(prev) = left_context.chars().next_back().filter(|&c| crate::learn::is_han(c)) else {
+        return Vec::new();
+    };
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let mut word = prev.to_string();
+    let prefix_len = word.len();
+    for cand in cands {
+        word.truncate(prefix_len);
+        word.push_str(cand);
+        if has_word(&word) {
+            return Vec::new();
+        }
+    }
+    word.truncate(prefix_len);
+    let singles: Vec<char> = cands.iter().filter_map(|cand| {
+        let mut chars = cand.chars();
+        let ch = chars.next()?;
+        (chars.next().is_none() && crate::learn::is_han(ch)).then_some(ch)
+    }).collect();
+    let mut suggestions = Vec::new();
+    if singles.is_empty() {
+        return suggestions;
+    }
+    for completion in words_with_prefix(&word) {
+        let mut chars = completion.chars();
+        let (Some(first), Some(alt), None) = (chars.next(), chars.next(), chars.next()) else {
+            continue;
+        };
+        if first == prev && crate::learn::is_han(alt) && !singles.contains(&alt)
+            && singles.iter().any(|&c| are_confusable(c, alt))
+        {
+            let alt = alt.to_string();
+            if !suggestions.contains(&alt) {
+                suggestions.push(alt);
+                if suggestions.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    suggestions
+}
 
 /// Score words completed by `cand` after up to four consecutive Han characters, in log10 units.
 pub fn lexicon_word_bonus(
@@ -124,6 +222,60 @@ pub fn rerank_scores(cands: &[String], scores: &[f64], delta: f64) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_keys_replace_once_in_row_and_deduplicate() {
+        let table = LiuTable::parse(concat!(
+            "%chardef begin\n",
+            "sv 甲\nac 甲\nac 乙\nab 丙\nsb 丁\nag 戊\n",
+            "a. 標\na, 點\nz 字\nnb 南\nabcd 四\nabcde 五\n",
+            "%chardef end\n",
+        ));
+        assert_eq!(table.adjacent_key_candidates("AV", 10), ["甲", "乙", "丙"]);
+        assert_eq!(table.adjacent_key_candidates("av", 2), ["甲", "乙"]);
+        assert_eq!(table.adjacent_key_candidates("a,", 1), ["標"]);
+        assert_eq!(table.adjacent_key_candidates("a.", 1), ["點"]);
+        assert_eq!(table.adjacent_key_candidates("nn", 10), ["南"]);
+        assert_eq!(table.adjacent_key_candidates("abcf", 10), ["四"]);
+        for code in ["", "x", "abcdw", "é", "[]"] {
+            assert!(table.adjacent_key_candidates(code, 10).is_empty());
+        }
+        assert!(table.adjacent_key_candidates("av", 0).is_empty());
+    }
+
+    #[test]
+    fn confusable_groups_are_symmetric_but_not_reflexive() {
+        for (a, b) in [('擊', '擎'), ('己', '巳'), ('辨', '瓣'), ('戍', '戎'), ('段', '鍛')] {
+            assert!(are_confusable(a, b) && are_confusable(b, a));
+            assert!(!are_confusable(a, a));
+        }
+        assert!(!are_confusable('擊', '導'));
+        assert!(!are_confusable('a', 'b'));
+    }
+
+    #[test]
+    fn confusable_suggestions_check_two_han_words_deduplicate_and_cap() {
+        let cands = ["辨", "擊", "已", "己巳"].map(str::to_owned);
+        let prefixes = |prefix: &str| {
+            assert_eq!(prefix, "引");
+            ["他擎", "引", "引A", "引擎手", "引導", "引已", "引擎", "引擎", "引辯", "引辦", "引瓣"]
+                .map(str::to_owned).to_vec()
+        };
+        assert_eq!(confusable_lexicon_suggestions("牽引", &cands, |_| false, prefixes), ["擎", "辯", "辦"]);
+        let multi = ["擊打".to_owned()];
+        assert!(confusable_lexicon_suggestions("引", &multi, |_| false, prefixes).is_empty());
+    }
+
+    #[test]
+    fn confusable_suggestions_skip_invalid_context_or_existing_words() {
+        let cands = ["擊", "導"].map(str::to_owned);
+        let no_prefix = |_: &str| panic!("prefix lookup must be skipped");
+        for left in ["", "引。", "引x"] {
+            assert!(confusable_lexicon_suggestions(left, &cands, |_| panic!("no word lookup"), no_prefix).is_empty());
+        }
+        assert!(confusable_lexicon_suggestions("引", &[], |_| panic!("no word lookup"), no_prefix).is_empty());
+        assert!(confusable_lexicon_suggestions("引", &cands, |w| w == "引導", no_prefix).is_empty());
+    }
 
     #[test]
     fn lexicon_word_bonus_finds_main_lexicon_suffix() {

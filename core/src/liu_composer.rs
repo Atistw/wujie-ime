@@ -1,7 +1,7 @@
 //! Composition and candidate selection for the Liu keyboard scheme.
 
 use crate::engine::{Key, KeyKind, Output, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT};
-use crate::liu::{rerank_scores, LiuTable};
+use crate::liu::{confusable_lexicon_suggestions, lexicon_word_bonus, rerank_scores, LiuTable, LIU_FUZZY_MAX_CANDS};
 use std::sync::Arc;
 
 // ponytail: Start with a 1.0 log10 promotion threshold; tune it with real typing.
@@ -81,6 +81,19 @@ impl LiuComposer {
         score_batch: impl Fn(&str, &[String]) -> Vec<f64>,
         english_enabled: bool,
         is_english_word: impl Fn(&str) -> bool,
+    ) -> LiuStep {
+        self.key_full(k, left, score_batch, english_enabled, is_english_word, |_| false, |_| Vec::new())
+    }
+
+    pub fn key_full(
+        &mut self,
+        k: &Key,
+        left: &str,
+        score_batch: impl Fn(&str, &[String]) -> Vec<f64>,
+        english_enabled: bool,
+        is_english_word: impl Fn(&str) -> bool,
+        has_word: impl Fn(&str) -> bool,
+        words_with_prefix: impl Fn(&str) -> Vec<String>,
     ) -> LiuStep {
         let mut step = LiuStep {
             handled: !self.is_empty(),
@@ -170,12 +183,26 @@ impl LiuComposer {
         };
         if changed {
             let cands = self.table.candidates(&self.buf);
-            self.cands = if cands.len() < 2 {
-                cands.to_vec()
-            } else {
-                rerank_scores(cands, &score_batch(left, cands), LIU_DELTA)
+            let rank = |cands: &[String]| {
+                if cands.len() < 2 {
+                    cands.to_vec()
+                } else {
+                    rerank_scores(cands, &score_batch(left, cands), LIU_DELTA)
+                }
             };
-            self.append_english_candidate(is_english_word);
+            if !cands.is_empty() {
+                self.cands = rank(cands);
+                self.cands.extend(confusable_lexicon_suggestions(left, cands, has_word, words_with_prefix));
+                self.append_english_candidate(is_english_word);
+            } else if (2..=4).contains(&self.buf.len()) && !self.known_english(&is_english_word) {
+                let mut neighbors = self.table.adjacent_key_candidates(&self.buf, 24);
+                // Membership includes packs; the batch scorer still applies the stronger pack weight.
+                neighbors.sort_by_cached_key(|cand| lexicon_word_bonus(left, cand, &has_word, |_| false) == 0.0);
+                neighbors.truncate(LIU_FUZZY_MAX_CANDS);
+                self.cands = rank(&neighbors);
+            } else {
+                self.cands.clear();
+            }
         }
         step
     }
@@ -185,12 +212,19 @@ impl LiuComposer {
             return;
         }
         self.english_enabled = enabled;
-        // A direct pick can use the cache before the next key. Update only the English tail.
-        if enabled {
+        // A direct pick can use the cache before the next key. Preserve exact-code ranking and shape hints.
+        if self.cands.is_empty() {
+            return;
+        }
+        let exact = self.table.candidates(&self.buf);
+        if exact.is_empty() {
+            // English takes precedence over a previously cached fuzzy list.
+            if self.known_english(is_english_word) {
+                self.cands.clear();
+            }
+        } else if enabled {
             self.append_english_candidate(is_english_word);
-        } else if self.cands.last() == Some(&self.buf)
-            && !self.table.candidates(&self.buf).contains(&self.buf)
-        {
+        } else if self.cands.last() == Some(&self.buf) && !exact.contains(&self.buf) {
             self.cands.pop();
         }
     }
@@ -259,6 +293,84 @@ mod tests {
 
     fn key(c: &mut LiuComposer, k: Key) -> LiuStep {
         c.key(&k, "", |_, _| f64::NAN)
+    }
+
+    #[test]
+    fn liu_fuzzy_shortlist_prioritizes_words_before_batch_reranking() {
+        let mut c = LiuComposer::new(Arc::new(LiuTable::parse(
+            "%chardef begin\nac 甲\nac 乙\nac 丙\nac 丁\nac 戊\nab 夕\nab 日\n%chardef end\n",
+        )));
+        for ch in "av".chars() {
+            c.key_full(
+                &Key::ch(ch, 0),
+                "今",
+                |left, cands| {
+                    assert_eq!(left, "今");
+                    assert_eq!(cands, ["夕", "日", "甲", "乙", "丙"]);
+                    vec![0.0, 2.0, 0.0, 0.0, 0.0]
+                },
+                false,
+                |_| false,
+                |w| matches!(w, "今夕" | "今日"),
+                |_| panic!("fuzzy candidates must not trigger shape hints"),
+            );
+        }
+        assert_eq!(c.candidates(), ["日", "夕", "甲", "乙", "丙"]);
+        assert_eq!(key(&mut c, Key::new(KeyKind::Space)).commit, "日");
+    }
+
+    #[test]
+    fn liu_fuzzy_respects_exact_hits_length_and_english_runs() {
+        let mut c = LiuComposer::new(Arc::new(LiuTable::parse(
+            "%chardef begin\na 對\nab 晶\nav 甲\nabbbb 五\n%chardef end\n",
+        )));
+        for (code, want) in [("s", &[][..]), ("av", &["甲"][..]), ("abbbv", &[][..])] {
+            c.clear();
+            for ch in code.chars() {
+                key(&mut c, Key::ch(ch, 0));
+            }
+            assert_eq!(c.candidates(), want);
+        }
+        c.clear();
+        english_key(&mut c, Key::ch('a', MOD_SHIFT));
+        let o = english_key(&mut c, Key::ch('v', 0));
+        assert_eq!(o.english_run_utf16_len, 2);
+        assert!(o.candidates.is_empty());
+        assert_eq!(english_key(&mut c, Key::new(KeyKind::Space)).commit, "Av");
+    }
+
+    #[test]
+    fn liu_shape_hints_follow_ranked_candidates_without_being_scored() {
+        let mut c = LiuComposer::new(Arc::new(LiuTable::parse(
+            "%chardef begin\nch 擊\nch 導\n%chardef end\n",
+        )));
+        let mut press = |k: Key, left: &str, existing: bool| {
+            c.key_full(
+                &k,
+                left,
+                |_, cands| {
+                    assert_eq!(cands, ["擊", "導"]);
+                    vec![0.0, 2.0]
+                },
+                true,
+                |w| w == "ch",
+                |w| existing && w == "引導",
+                |p| {
+                    assert_eq!(p, "引");
+                    vec!["引擎".into(), "引擎".into()]
+                },
+            );
+            c.candidates().to_vec()
+        };
+        for (left, existing, want) in [
+            ("引", false, &["導", "擊", "擎", "ch"][..]),
+            ("引", true, &["導", "擊", "ch"][..]),
+            ("引。", false, &["導", "擊", "ch"][..]),
+        ] {
+            press(Key::ch('c', 0), left, existing);
+            assert_eq!(press(Key::ch('h', 0), left, existing).as_slice(), want);
+            assert!(press(Key::new(KeyKind::Esc), left, existing).is_empty());
+        }
     }
 
     #[test]
