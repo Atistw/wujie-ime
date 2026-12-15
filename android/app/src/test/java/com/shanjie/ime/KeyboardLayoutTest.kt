@@ -1,34 +1,37 @@
 package com.shanjie.ime
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class KeyboardLayoutTest {
     @Test
-    fun alphaLayoutContainsQwertyGlobeAnd123() {
+    fun alphaLayoutContainsQwertyAnd123AwayFromBottomLeftWithoutGlobe() {
         val keys = KeyboardLayout.buildKeys(KeyboardMode.ALPHA, shifted = false, widthPx = 1080f, heightPx = 600f)
         val chars = keys.mapNotNull { (it.action as? KeyAction.CharKey)?.ch }.toSet()
         for (c in 'a'..'z') {
             assertTrue("Missing key $c", c in chars)
         }
-        assertTrue(keys.any { it.action == KeyAction.Globe })
-        assertTrue(keys.any { it.action == KeyAction.ToggleMode && it.label == "123" })
+        assertFalse(keys.any { it.action == KeyAction.Globe })
+        val toggle = keys.first { it.action == KeyAction.ToggleMode && it.label == "123" }
+        assertTrue("123 should not hug bottom-left corner", toggle.left > 0f)
         assertTrue(keys.any { it.action == KeyAction.Space })
         assertTrue(keys.any { it.action == KeyAction.Backspace })
         assertTrue(keys.any { it.action == KeyAction.Enter })
     }
 
     @Test
-    fun symbolsLayoutContainsDigitsAndAbcReturn() {
+    fun symbolsLayoutContainsDigitsAndAbcReturnWithoutGlobe() {
         val keys = KeyboardLayout.buildKeys(KeyboardMode.SYMBOLS, shifted = false, widthPx = 1080f, heightPx = 600f)
         val chars = keys.mapNotNull { (it.action as? KeyAction.CharKey)?.ch }.toSet()
         for (d in '0'..'9') {
             assertTrue("Missing digit $d", d in chars)
         }
-        assertTrue(keys.any { it.action == KeyAction.ToggleMode && it.label == "ABC" })
-        assertTrue(keys.any { it.action == KeyAction.Globe })
+        assertFalse(keys.any { it.action == KeyAction.Globe })
+        val toggle = keys.first { it.action == KeyAction.ToggleMode && it.label == "ABC" }
+        assertTrue("ABC should not hug bottom-left corner", toggle.left > 0f)
     }
 
     @Test

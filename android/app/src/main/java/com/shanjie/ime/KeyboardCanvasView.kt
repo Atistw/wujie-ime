@@ -29,7 +29,8 @@ class KeyboardCanvasView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
     }
     private val rect = RectF()
-    private val keyMarginPx = dp(3f)
+    private val keyMarginHPx = dp(2.5f)
+    private val keyMarginVPx = dp(3.5f)
     private val cornerRadiusPx = dp(6f)
     private val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong()
 
@@ -59,7 +60,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
-        val desiredHeight = dp(228f).toInt()
+        val desiredHeight = dp(276f).toInt()
         setMeasuredDimension(width, resolveSize(desiredHeight, heightMeasureSpec))
     }
 
@@ -75,16 +76,15 @@ class KeyboardCanvasView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         canvas.drawColor(bgColor)
-        labelPaint.textSize = dp(18f)
-        val fm = labelPaint.fontMetrics
-        val baselineOffset = -(fm.ascent + fm.descent) * 0.5f
+        val charTextSize = dp(21f)
+        val funcTextSize = dp(17f)
 
         for (k in keys) {
             rect.set(
-                k.left + keyMarginPx,
-                k.top + keyMarginPx,
-                k.right - keyMarginPx,
-                k.bottom - keyMarginPx,
+                k.left + keyMarginHPx,
+                k.top + keyMarginVPx,
+                k.right - keyMarginHPx,
+                k.bottom - keyMarginVPx,
             )
             val paint = when {
                 k == activeKey -> pressedPaint
@@ -92,6 +92,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 else -> keyPaint
             }
             canvas.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, paint)
+            labelPaint.textSize = if (k.isFunctional || k.label.length > 1) funcTextSize else charTextSize
+            val fm = labelPaint.fontMetrics
+            val baselineOffset = -(fm.ascent + fm.descent) * 0.5f
             val cx = (rect.left + rect.right) * 0.5f
             val cy = (rect.top + rect.bottom) * 0.5f + baselineOffset
             canvas.drawText(k.label, cx, cy, labelPaint)

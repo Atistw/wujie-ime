@@ -25,7 +25,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         setBackgroundColor(Color.parseColor("#ECEFF4"))
         val padH = dp(8)
         setPadding(padH, dp(4), padH, dp(4))
-        minimumHeight = dp(44)
+        minimumHeight = dp(48)
 
         bannerView = TextView(context).apply {
             text = "尚未匯入 liu.cin，點此前往匯入"
@@ -91,7 +91,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         state.candidates.forEachIndexed { idx, word ->
             val tv = TextView(context).apply {
                 text = "${idx + 1}. $word"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
                 setTextColor(if (idx == 0) Color.parseColor("#111827") else Color.parseColor("#374151"))
                 typeface = if (idx == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 setPadding(dp(12), dp(6), dp(12), dp(6))

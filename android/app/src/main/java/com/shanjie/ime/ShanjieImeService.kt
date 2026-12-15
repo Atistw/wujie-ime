@@ -5,7 +5,9 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.graphics.Color
 import android.util.Log
+import android.util.TypedValue
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
@@ -54,8 +56,15 @@ class ShanjieImeService : InputMethodService(), ImeHost {
             onKeyAction = { action -> controller.onKeyAction(action) }
             onGlobeLongPress = { controller.onGlobeLongPress() }
         }
+        val extraBottomBufferPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            12f,
+            resources.displayMetrics,
+        ).toInt()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#D8DEE9"))
+            setPadding(0, 0, 0, extraBottomBufferPx)
             addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(kb, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             setOnApplyWindowInsetsListener { v, insets ->
@@ -65,7 +74,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
                     @Suppress("DEPRECATION")
                     insets.systemWindowInsetBottom
                 }
-                v.setPadding(0, 0, 0, bottomInset)
+                v.setPadding(0, 0, 0, bottomInset + extraBottomBufferPx)
                 insets
             }
         }

@@ -70,12 +70,11 @@ object KeyboardLayout {
                     add(WeightedKey("⌫", KeyAction.Backspace, weight = 1.5f, isFunctional = true))
                 },
                 listOf(
-                    WeightedKey("123", KeyAction.ToggleMode, weight = 1.35f, isFunctional = true),
-                    WeightedKey("🌐", KeyAction.Globe, weight = 1.15f, isFunctional = true),
-                    WeightedKey(",", KeyAction.CharKey(','), weight = 0.9f),
-                    WeightedKey("空白", KeyAction.Space, weight = 4.0f),
-                    WeightedKey(".", KeyAction.CharKey('.'), weight = 0.9f),
-                    WeightedKey("↵", KeyAction.Enter, weight = 1.7f, isFunctional = true),
+                    WeightedKey(",", KeyAction.CharKey(','), weight = 1.15f),
+                    WeightedKey("123", KeyAction.ToggleMode, weight = 1.55f, isFunctional = true),
+                    WeightedKey("空白", KeyAction.Space, weight = 4.5f),
+                    WeightedKey(".", KeyAction.CharKey('.'), weight = 1.15f),
+                    WeightedKey("↵", KeyAction.Enter, weight = 1.65f, isFunctional = true),
                 ),
             )
             KeyboardMode.SYMBOLS -> listOf(
@@ -87,12 +86,11 @@ object KeyboardLayout {
                     add(WeightedKey("⌫", KeyAction.Backspace, weight = 1.75f, isFunctional = true))
                 },
                 listOf(
-                    WeightedKey("ABC", KeyAction.ToggleMode, weight = 1.35f, isFunctional = true),
-                    WeightedKey("🌐", KeyAction.Globe, weight = 1.15f, isFunctional = true),
-                    WeightedKey(",", KeyAction.CharKey(','), weight = 0.9f),
-                    WeightedKey("空白", KeyAction.Space, weight = 4.0f),
-                    WeightedKey(".", KeyAction.CharKey('.'), weight = 0.9f),
-                    WeightedKey("↵", KeyAction.Enter, weight = 1.7f, isFunctional = true),
+                    WeightedKey(",", KeyAction.CharKey(','), weight = 1.15f),
+                    WeightedKey("ABC", KeyAction.ToggleMode, weight = 1.55f, isFunctional = true),
+                    WeightedKey("空白", KeyAction.Space, weight = 4.5f),
+                    WeightedKey(".", KeyAction.CharKey('.'), weight = 1.15f),
+                    WeightedKey("↵", KeyAction.Enter, weight = 1.65f, isFunctional = true),
                 ),
             )
         }
