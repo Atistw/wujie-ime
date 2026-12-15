@@ -89,7 +89,11 @@ fn existing_directory_of_ours_is_chmodded_to_0700() {
 #[test]
 fn directory_owned_by_another_user_is_refused() {
     // /usr is root-owned on macOS; the check must refuse it before any write or chmod.
-    assert_eq!(LearnStore::open(Path::new("/usr")).err(), Some(StoreError::Ownership));
+    #[cfg(target_os = "android")]
+    let other_user_dir = Path::new("/system");
+    #[cfg(not(target_os = "android"))]
+    let other_user_dir = Path::new("/usr");
+    assert_eq!(LearnStore::open(other_user_dir).err(), Some(StoreError::Ownership));
 }
 
 #[test]
@@ -419,8 +423,30 @@ fn symlink_in_place_of_the_temporary_is_not_written_through() {
 fn fifo_in_place_of_the_file_does_not_block() {
     let (_p, dir) = temp();
     fs::create_dir(&dir).unwrap();
-    let st = Command::new("/usr/bin/mkfifo").arg(dir.join(FILE)).status().unwrap();
-    assert!(st.success());
+    #[cfg(target_os = "android")]
+    {
+        let out = Command::new("mkfifo").arg(dir.join(FILE)).output().unwrap();
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("Permission denied") {
+                eprintln!(
+                    "skipping fifo_in_place_of_the_file_does_not_block on Android: mkfifo blocked by SELinux ({})",
+                    stderr.trim()
+                );
+                return;
+            }
+            panic!(
+                "mkfifo failed on Android: status={:?}, stderr={}",
+                out.status,
+                stderr.trim()
+            );
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let st = Command::new("/usr/bin/mkfifo").arg(dir.join(FILE)).status().unwrap();
+        assert!(st.success());
+    }
     let (store, records, opened) = open_within(&dir, 10).unwrap();
     assert_eq!(opened, Opened::Corrupt);
     assert!(records.is_empty());

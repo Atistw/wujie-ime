@@ -12,13 +12,21 @@ import sys
 from pathlib import Path
 
 LEXICON_KEEP = [
+    # Required by lexicon-core.sjlx source freshness verification (core/src/lexbin.rs SOURCES)
+    "mcbpmf-data.txt",
+    "overlay-add.tsv",
+    "sandhi-add.tsv",
+    "names-add.tsv",
+    "variant-order.tsv",
+    "digits.tsv",
+    # Runtime tables
     "demote.tsv",
     "word-boost.tsv",
     "english.tsv",
     "mixed-words.tsv",
     "chewing-symbols.dat",
     "rerank-protect.tsv",
-    "variant-order.tsv",
+    "std-exempt.tsv",
 ]
 
 LM_KEEP = [
