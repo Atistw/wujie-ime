@@ -92,6 +92,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             window?.endSheet(panel)
         }
         model?.cancelShuangpinImport()
+        model?.cancelLiuImport()
+    }
+
+    private func importLiuTable() {
+        guard importPanel == nil, let window, let model, !model.liuImportBusy else { return }
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.canCreateDirectories = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.resolvesAliases = true
+        panel.prompt = MenuEntry.Text.shuangpinImportPrompt
+        importPanel = panel
+        panel.beginSheetModal(for: window) { [weak self] response in
+            MainActor.assumeIsolated {
+                guard let self, self.importPanel === panel else { return }
+                self.importPanel = nil
+                guard response == .OK, let url = panel.url else { return }
+                self.model?.importLiuTable(from: url)
+            }
+        }
     }
 
     /// Sizes the window (docs/spec/macos-shell.md §9.2): one fixed height, `SettingsLayout.frameHeight`, clamped to the usable
@@ -141,7 +163,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         glass.blendingMode = .behindWindow
         glass.state = .active
         let host = NSHostingView(rootView: SettingsForm(model: model, appLabels: appLabels, navigation: navigation,
-                                                        importShuangpin: { [weak self] in self?.importShuangpin() }))
+                                                        importShuangpin: { [weak self] in self?.importShuangpin() },
+                                                        importLiuTable: { [weak self] in self?.importLiuTable() }))
         host.safeAreaRegions = []  // placed below the title bar by its top constraint, so no second inset
         host.sizingOptions = []  // the window's size comes from fit() alone (docs/spec/macos-shell.md §9.2), not the content's
         let container = NSView()
@@ -239,6 +262,7 @@ struct SettingsForm: View {
     let appLabels: AppLabels
     @ObservedObject var navigation: SettingsNavigation
     let importShuangpin: () -> Void
+    let importLiuTable: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
@@ -258,7 +282,7 @@ struct SettingsForm: View {
             }
             .frame(width: Self.sidebarWidth)
             // A fresh form per page, so a page opens at its top rather than at the previous page's scroll offset.
-            SettingsPageForm(page: navigation.page, model: model, appLabels: appLabels, importShuangpin: importShuangpin)
+            SettingsPageForm(page: navigation.page, model: model, appLabels: appLabels, importShuangpin: importShuangpin, importLiuTable: importLiuTable)
                 .id(navigation.page)
         }
     }
@@ -376,6 +400,8 @@ struct SettingsPageForm: View {
     let appLabels: AppLabels
     /// Opens the 匯入自訂方案… sheet (`SettingsWindowController.importShuangpin`).
     let importShuangpin: () -> Void
+    /// Opens the 匯入 liu.cin… sheet (`SettingsWindowController.importLiuTable`).
+    let importLiuTable: () -> Void
     /// The 可省略韻母 try field's text; not saved.
     @State private var tryText = ""
 
@@ -414,6 +440,23 @@ struct SettingsPageForm: View {
                         if let error = model.shuangpinError {
                             Text(error).font(.caption).foregroundStyle(.red)
                         }
+                    }
+                    Toggle(MenuEntry.Text.liuMode, isOn: Binding(get: { model.liuMode }, set: { model.setLiuMode($0) }))
+                        .disabled(!model.hasLiuTable || model.liuImportBusy)
+                    if let name = model.liuTableName {
+                        Text(MenuEntry.Text.liuTableFile(name))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button(MenuEntry.Text.liuImport) { importLiuTable() }
+                        Button(MenuEntry.Text.liuClear) { model.clearLiuTable() }
+                            .disabled(!model.hasLiuTable)
+                    }
+                    .disabled(model.liuImportBusy)
+                    Text(MenuEntry.Text.liuNote)
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let error = model.liuError {
+                        Text(error).font(.caption).foregroundStyle(.red)
                     }
                     // docs/spec/keys-and-composition.md §8.1: a native Picker; the next key follows it.
                     Picker(MenuEntry.Text.punctLayout, selection: Binding(get: { model.punctLayout }, set: { model.setPunctLayout($0) })) {

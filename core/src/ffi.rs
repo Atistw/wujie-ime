@@ -956,6 +956,76 @@ pub unsafe extern "C" fn shanjie_engine_set_space_behavior(
     rc
 }
 
+/// Maximum accepted size of a user-imported Liu `.cin` code table (4 MiB).
+const LIU_TABLE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Stateless validation of a Liu `.cin` code table (callable on any thread without an engine handle).
+/// Returns 0 when valid UTF-8 with at least one `%chardef` entry, 1 when `data` is NULL, 2 when invalid, 4 on internal error.
+///
+/// # Safety
+/// `data` is NULL or readable for `len` bytes when `1 <= len <= LIU_TABLE_MAX_BYTES`.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_liu_validate(data: *const u8, len: usize) -> i32 {
+    guard(|| {
+        if data.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if len == 0 || len > LIU_TABLE_MAX_BYTES {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: `data` is non-NULL and `1 <= len <= LIU_TABLE_MAX_BYTES` per caller contract.
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return SHANJIE_ERR_INVALID;
+        };
+        let table = crate::liu::LiuTable::parse(text);
+        if table.len() == 0 {
+            SHANJIE_ERR_INVALID
+        } else {
+            SHANJIE_OK
+        }
+    })
+}
+
+/// Validates and installs a Liu `.cin` code table on `engine` without changing `key_scheme`.
+/// Returns 0 on success, 1 when `engine` or `data` is NULL, 2 when invalid, 4 on internal error (engine reset).
+///
+/// # Safety
+/// `engine` is NULL or a live handle; `data` is NULL or readable for `len` bytes when `1 <= len <= LIU_TABLE_MAX_BYTES`.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_liu_table(
+    engine: *mut ShanjieEngine,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    let rc = guard(|| {
+        if engine.is_null() || data.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if len == 0 || len > LIU_TABLE_MAX_BYTES {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: `data` is non-NULL and `1 <= len <= LIU_TABLE_MAX_BYTES` per caller contract.
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return SHANJIE_ERR_INVALID;
+        };
+        let table = crate::liu::LiuTable::parse(text);
+        if table.len() == 0 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        e.set_liu_table(std::sync::Arc::new(table));
+        SHANJIE_OK
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
 /// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.1. `scheme` 0 (default), 1 or 2: the key rules the engine follows; 1 adds the `m` rows (Microsoft Zhuyin habits, for the
 /// Windows text service), 2 the symbol menu, the `Shift+Space` full-width state and, with layout 2, libchewing's punctuation keys (§4.1.2). Returns the snapshot like
 /// `set_candidate_vertical`: an open candidate window keeps the scheme it opened with; any other value changes nothing and returns 2.
@@ -5113,5 +5183,61 @@ mod tests {
         assert!(!out.contains("bigram-corrupt.sjlm") && !err.contains("bigram-corrupt.sjlm"), "filename leaked");
         assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
         assert!(!out.contains("怕") && !err.contains("怕"), "user content leaked");
+    }
+
+    #[test]
+    fn liu_table_and_scheme_3_through_the_c_abi() {
+        let dir = tiny_dir("liu-c-abi", "ㄨㄛˇ 我 -1.0\n".as_bytes());
+        let e = new_engine(&dir, 0);
+        let sample = "%chardef begin\nix 我\nix 偶\n%chardef end\n".as_bytes();
+
+        // Stateless validation guards.
+        assert_eq!(unsafe { shanjie_liu_validate(ptr::null(), sample.len()) }, SHANJIE_ERR_NULL);
+        assert_eq!(unsafe { shanjie_liu_validate(sample.as_ptr(), 0) }, SHANJIE_ERR_INVALID);
+        assert_eq!(unsafe { shanjie_liu_validate(sample.as_ptr(), LIU_TABLE_MAX_BYTES + 1) }, SHANJIE_ERR_INVALID);
+        assert_eq!(unsafe { shanjie_liu_validate(b"no chardef here".as_ptr(), 15) }, SHANJIE_ERR_INVALID);
+        assert_eq!(unsafe { shanjie_liu_validate([0xffu8, 0xfe].as_ptr(), 2) }, SHANJIE_ERR_INVALID);
+        assert_eq!(unsafe { shanjie_liu_validate(sample.as_ptr(), sample.len()) }, SHANJIE_OK);
+
+        // Engine setter guards.
+        assert_eq!(unsafe { shanjie_engine_set_liu_table(ptr::null_mut(), sample.as_ptr(), sample.len()) }, SHANJIE_ERR_NULL);
+        assert_eq!(unsafe { shanjie_engine_set_liu_table(e, ptr::null(), sample.len()) }, SHANJIE_ERR_NULL);
+        assert_eq!(unsafe { shanjie_engine_set_liu_table(e, b"bad".as_ptr(), 3) }, SHANJIE_ERR_INVALID);
+
+        // Scheme 3 fails before loading a table, succeeds after.
+        let mut o: *mut ShanjieOutput = sentinel();
+        assert_eq!(unsafe { shanjie_engine_set_key_scheme(e, 3, &mut o) }, SHANJIE_ERR_INVALID);
+        assert!(o.is_null());
+
+        assert_eq!(unsafe { shanjie_engine_set_liu_table(e, sample.as_ptr(), sample.len()) }, SHANJIE_OK);
+        assert_eq!(unsafe { shanjie_engine_set_key_scheme(e, 3, &mut o) }, SHANJIE_OK);
+        assert!(!o.is_null());
+        unsafe { shanjie_output_free(o) };
+
+        // Type "ix" + Space -> commits "我".
+        for k in [
+            ShanjieKey { kind: 1, ch: 'i' as u32, modifiers: 0 },
+            ShanjieKey { kind: 1, ch: 'x' as u32, modifiers: 0 },
+        ] {
+            let mut out: *mut ShanjieOutput = ptr::null_mut();
+            assert_eq!(unsafe { shanjie_engine_key(e, k, &mut out) }, SHANJIE_OK);
+            unsafe { shanjie_output_free(out) };
+        }
+        let mut out: *mut ShanjieOutput = ptr::null_mut();
+        assert_eq!(
+            unsafe { shanjie_engine_key(e, ShanjieKey { kind: 2, ch: 0, modifiers: 0 }, &mut out) },
+            SHANJIE_OK
+        );
+        let commit = unsafe { std::ffi::CStr::from_ptr((*out).commit).to_str().unwrap().to_owned() };
+        assert_eq!(commit, "我");
+        unsafe { shanjie_output_free(out) };
+
+        // Switching back to scheme 0 succeeds.
+        let mut back: *mut ShanjieOutput = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_set_key_scheme(e, 0, &mut back) }, SHANJIE_OK);
+        assert!(!back.is_null());
+        unsafe { shanjie_output_free(back) };
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -188,6 +188,20 @@ public struct MenuEntry: Equatable, Sendable {
             case .save: "無法存取方案檔，請再試一次。"
             }
         }
+        /// Liu (Boshiamy) controls in the 鍵盤 section.
+        public static let liuMode = "嘸蝦米模式"
+        public static let liuImport = "匯入 liu.cin…"
+        public static let liuClear = "清除碼表"
+        public static let liuNote = "請匯入自備的 UTF-8 編碼 liu.cin 碼表（4 MB 以內）。開啟後以嘸蝦米輸入，並套用善解詞庫與語意重排；關閉即切回原本的鍵盤排列。"
+        public static func liuTableFile(_ name: String) -> String { "已匯入碼表：\(name)" }
+        public static func liuError(_ f: LiuImportFailure) -> String {
+            switch f {
+            case .unreadable: "無法讀取這個檔案。"
+            case .size: "檔案必須在 4 MB 以內，而且不能是空的。"
+            case .invalid: "這個檔案不是可用的 UTF-8 嘸蝦米 .cin 碼表。"
+            case .save: "無法存取碼表檔，請再試一次。"
+            }
+        }
         public static let halfPunctPinyinNote = "漢語拼音下 = 用於候選翻頁（組字區空時直接送出半形）。"
         /// The spacing toggle in the settings window and the line under it (docs/spec/english-mixed.md §9, §11).
         public static let spacing = "中英文之間自動加空格"

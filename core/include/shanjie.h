@@ -303,7 +303,7 @@ int32_t shanjie_engine_set_space_behavior(ShanjieEngine *engine, uint32_t behavi
 //   unfinished syllable it is the Space that closes it. With the state on: Space on an empty composition sends U+3000; Shift+letter is the full-width capital (sent at once, or a unit of the composition); in the
 //   ASCII state every printable character (and Space) settles the open run and goes in as a full-width unit. (c) With `set_punct_layout(2)` the punctuation keys are libchewing's (docs/spec/keys-and-composition.md §8.1)
 //   and Down on a mark lists the row of libchewing's 55-row table that has it, the mark first, unless `set_punctuation` installed a table. The small-crane (Flypy) layout keeps scheme 0's rules apart from layout 2's keys.
-int32_t shanjie_engine_set_key_scheme(ShanjieEngine *engine, uint32_t scheme, ShanjieOutput **out); // 0, 1 or 2; returns a snapshot
+int32_t shanjie_engine_set_key_scheme(ShanjieEngine *engine, uint32_t scheme, ShanjieOutput **out); // 0, 1, 2 or 3 (Liu with loaded table); returns a snapshot
 // full-width (docs/spec/keys-and-composition.md §4.1.2): set_full_width 0 or 1 (2 otherwise, state unchanged), default 0, like set_candidate_vertical in its codes and its snapshot (handled 1, commit "";
 //   nothing shown changes); 1 when engine or out is NULL. The state changes keys only under key scheme 2 (above); it survives reset and commit like set_ascii. The shell, which keeps the state per owner,
 //   sets it before every key and reads it back with full_width after the key (Shift+Space toggles it); the same value again clears nothing (the short-word mark stays). full_width writes 0 or 1 to *on, changes nothing (a 4 resets nothing); 1 when engine or on is NULL.
@@ -886,6 +886,16 @@ int32_t shanjie_engine_set_shuangpin_scheme(ShanjieEngine *engine, uint32_t sche
 //   1 engine, data or out NULL (*out set to NULL first whenever out != NULL); 2 invalid length or scheme (state unchanged, *out NULL);
 //   4 internal error (engine reset in discard mode, *out NULL).
 int32_t shanjie_engine_set_shuangpin_custom(ShanjieEngine *engine, const uint8_t *data, size_t len, ShanjieOutput **out);
+
+// Liu (.cin) code table import and validation for key_scheme 3 (Boshiamy).
+#define SHANJIE_LIU_TABLE_MAX_BYTES 4194304u
+// liu_validate: stateless validation (callable on any thread without an engine handle).
+//   0 valid UTF-8 .cin with at least one %chardef entry; 1 data == NULL; 2 bad length, non-UTF-8 or empty table; 4 internal error.
+int32_t shanjie_liu_validate(const uint8_t *data, size_t len);
+// engine_set_liu_table: validates `(data, len)` (1..=4194304 bytes) and installs the Liu table without changing key_scheme.
+//   Call shanjie_engine_set_key_scheme(engine, 3, &out) afterwards to enter Liu mode.
+//   1 engine or data NULL; 2 invalid length, non-UTF-8 or empty table; 4 internal error.
+int32_t shanjie_engine_set_liu_table(ShanjieEngine *engine, const uint8_t *data, size_t len);
 
 #ifdef __cplusplus
 }
