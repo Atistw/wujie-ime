@@ -77,7 +77,7 @@ class ImeController(private val host: ImeHost) {
             KeyAction.Space -> handleSpace()
             KeyAction.Enter -> handleEnter()
             is KeyAction.DirectChar -> handleDirectChar(action.ch)
-            is KeyAction.CharKey -> handleChar(action.ch)
+            is KeyAction.CharKey -> handleChar(action.ch, action.altCh, action.altRatio)
         }
     }
 
@@ -95,7 +95,7 @@ class ImeController(private val host: ImeHost) {
         }
     }
 
-    private fun handleChar(ch: Char) {
+    private fun handleChar(ch: Char, altCh: Char? = null, altRatio: Float = 0f) {
         val eng = engine
         val useBoshiamy = eng != null && state.tableImported && state.mode == KeyboardMode.ALPHA && !state.shifted
         if (!useBoshiamy) {
@@ -106,7 +106,11 @@ class ImeController(private val host: ImeHost) {
         if (state.preedit.isEmpty()) {
             eng!!.setLeftContext(host.getLeftContext(16))
         }
-        val out = eng!!.key(KeyKind.CHAR, ch.code)
+        val out = if (altCh != null && altRatio > 0f) {
+            eng!!.keyWithTouch(KeyKind.CHAR, ch.code, altCh.code, altRatio)
+        } else {
+            eng!!.key(KeyKind.CHAR, ch.code)
+        }
         if (out == null || !out.handled) {
             host.commitText(ch.toString())
         } else {

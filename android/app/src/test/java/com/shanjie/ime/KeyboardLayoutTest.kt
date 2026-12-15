@@ -93,4 +93,45 @@ class KeyboardLayoutTest {
         assertNotNull(marginHit)
         assertEquals(KeyAction.CharKey('a'), marginHit!!.action)
     }
+
+    @Test
+    fun dynamicHitboxExpandsHighProbabilityNextKeyWithoutStealingDeadCenter() {
+        val keys = KeyboardLayout.buildKeys(KeyboardMode.ALPHA, false, 1000f, 400f)
+        val keyI = keys.first { it.action == KeyAction.CharKey('i') }
+        val keyO = keys.first { it.action == KeyAction.CharKey('o') }
+
+        val weights = FloatArray(KeyboardLayout.LIU_ROOT_KEYS.length)
+        weights[KeyboardLayout.rootKeyIndex('i')] = 0.95f
+        weights[KeyboardLayout.rootKeyIndex('o')] = 0.05f
+
+        // Tap just across the border inside 'o' (5% into 'o'): dynamic hitbox pulls it to high-prob 'i'.
+        val borderX = keyO.left + (keyO.right - keyO.left) * 0.08f
+        val midY = (keyO.top + keyO.bottom) * 0.5f
+        val hitBorder = KeyboardLayout.hitTestWithTouch(keys, borderX, midY, weights)
+        assertEquals(KeyAction.CharKey('i'), hitBorder?.key?.action)
+
+        // Tap dead center of legal key 'o': must stay on 'o' and not be stolen!
+        val centerO = (keyO.left + keyO.right) * 0.5f
+        val hitCenter = KeyboardLayout.hitTestWithTouch(keys, centerO, midY, weights)
+        assertEquals(KeyAction.CharKey('o'), hitCenter?.key?.action)
+    }
+
+    @Test
+    fun ambiguousBorderTapExtractsNeighborAltKeyAndRatio() {
+        val keys = KeyboardLayout.buildKeys(KeyboardMode.ALPHA, false, 1000f, 400f)
+        val keyO = keys.first { it.action == KeyAction.CharKey('o') }
+        val midY = (keyO.top + keyO.bottom) * 0.5f
+
+        // Center tap on 'o' -> no altChar.
+        val centerHit = KeyboardLayout.hitTestWithTouch(keys, (keyO.left + keyO.right) * 0.5f, midY, null)
+        assertEquals(KeyAction.CharKey('o'), centerHit?.key?.action)
+        assertEquals(null, centerHit?.altChar)
+
+        // Left-edge tap on 'o' (near 'i') -> primary 'o', altChar 'i', high altRatio.
+        val edgeX = keyO.left + (keyO.right - keyO.left) * 0.06f
+        val edgeHit = KeyboardLayout.hitTestWithTouch(keys, edgeX, midY, null)
+        assertEquals(KeyAction.CharKey('o'), edgeHit?.key?.action)
+        assertEquals('i', edgeHit?.altChar)
+        assertTrue((edgeHit?.altRatio ?: 0f) > 0.75f)
+    }
 }

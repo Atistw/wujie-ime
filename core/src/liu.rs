@@ -78,6 +78,100 @@ impl LiuTable {
     }
 }
 
+/// Canonical 31 Boshiamy root keys (26 ASCII letters + 5 symbol roots).
+pub const LIU_ROOT_KEYS: &[u8; 31] = b"abcdefghijklmnopqrstuvwxyz,.'[]";
+pub const LIU_ROOT_KEY_COUNT: usize = 31;
+
+/// Map a Boshiamy root key character to its canonical index in `0..31`.
+pub fn liu_root_key_index(ch: char) -> Option<usize> {
+    if !ch.is_ascii() {
+        return None;
+    }
+    let b = (ch as u8).to_ascii_lowercase();
+    LIU_ROOT_KEYS.iter().position(|&k| k == b)
+}
+
+/// Optional touch ambiguity metadata supplied by a soft keyboard when a tap lands
+/// outside the primary key's center zone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TouchHint {
+    pub alt_ch: char,
+    /// `d_primary / d_alt` in `(0.0, 1.0]`. Values closer to `1.0` mean the tap landed right on the border.
+    pub alt_ratio: f32,
+}
+
+/// Minimum `alt_ratio` before a secondary neighbor key is eligible for touch-coordinate rescue.
+pub const LIU_TOUCH_RATIO_MIN: f32 = 0.45;
+/// Spatial penalty multiplier (in log10-like score units) applied to alternative-key candidates.
+pub const LIU_TOUCH_SPATIAL_WEIGHT: f64 = 2.5;
+/// Semantic+spatial margin an alternative-key candidate must beat the primary top candidate by to take #1.
+pub const LIU_TOUCH_DELTA: f64 = 1.2;
+
+/// Precomputed prefix -> next-key conditional probability distribution (`P(next_key | prefix)`).
+#[derive(Debug, Default, Clone)]
+pub struct LiuPrefixWeights {
+    by_prefix: HashMap<String, [f32; LIU_ROOT_KEY_COUNT]>,
+}
+
+impl LiuPrefixWeights {
+    /// Look up the 31-key conditional probability array for `prefix` (zeros when empty or unknown).
+    pub fn weights_for(&self, prefix: &str) -> [f32; LIU_ROOT_KEY_COUNT] {
+        if prefix.is_empty() {
+            return [0.0; LIU_ROOT_KEY_COUNT];
+        }
+        self.by_prefix
+            .get(&prefix.to_ascii_lowercase())
+            .copied()
+            .unwrap_or([0.0; LIU_ROOT_KEY_COUNT])
+    }
+
+    pub fn prefix_count(&self) -> usize {
+        self.by_prefix.len()
+    }
+}
+
+impl LiuTable {
+    /// Build a frequency-weighted prefix -> next-key probability table.
+    /// `word_score` returns an optional log10 unigram probability (e.g. `Lexicon::best_word_score`).
+    pub fn build_prefix_weights(&self, word_score: impl Fn(&str) -> Option<f64>) -> LiuPrefixWeights {
+        let mut raw = HashMap::<String, [f64; LIU_ROOT_KEY_COUNT]>::new();
+        for (code, cands) in &self.by_code {
+            if code.len() < 2 || !code.is_ascii() {
+                continue;
+            }
+            let code_weight = cands
+                .iter()
+                .filter_map(|c| word_score(c))
+                .filter(|s| s.is_finite())
+                .map(|lp| 10.0_f64.powf(lp.clamp(-12.0, 0.0)))
+                .fold(0.0_f64, f64::max)
+                .max(1e-9);
+            let bytes = code.as_bytes();
+            for i in 1..bytes.len() {
+                if let Some(k_idx) = liu_root_key_index(bytes[i] as char) {
+                    let prefix = &code[..i];
+                    let entry = raw
+                        .entry(prefix.to_owned())
+                        .or_insert([0.0; LIU_ROOT_KEY_COUNT]);
+                    entry[k_idx] += code_weight;
+                }
+            }
+        }
+        let mut by_prefix = HashMap::with_capacity(raw.len());
+        for (prefix, counts) in raw {
+            let sum: f64 = counts.iter().sum();
+            if sum > 0.0 {
+                let mut probs = [0.0_f32; LIU_ROOT_KEY_COUNT];
+                for (dst, &v) in probs.iter_mut().zip(counts.iter()) {
+                    *dst = (v / sum) as f32;
+                }
+                by_prefix.insert(prefix, probs);
+            }
+        }
+        LiuPrefixWeights { by_prefix }
+    }
+}
+
 pub const LIU_LEX_BONUS: f64 = 0.6;
 pub const LIU_PACK_BONUS: f64 = 1.5;
 pub(crate) const LIU_WORD_PREFIX_MAX: usize = 4;

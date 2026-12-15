@@ -19,8 +19,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
     private var mode: KeyboardMode = KeyboardMode.ALPHA
     private var shifted: Boolean = false
     private var keys: List<KeySpec> = emptyList()
+    private var nextKeyWeights: FloatArray? = null
     private var activeKey: KeySpec? = null
     private var downKey: KeySpec? = null
+    private var downHit: TouchHit? = null
     private var downX: Float = 0f
     private var downY: Float = 0f
     private var swipeDirection: SwipeDirection = SwipeDirection.NONE
@@ -71,6 +73,10 @@ class KeyboardCanvasView(context: Context) : View(context) {
         this.shifted = shifted
         rebuildKeys()
         invalidate()
+    }
+
+    fun updateNextKeyWeights(weights: FloatArray?) {
+        nextKeyWeights = weights
     }
 
     fun refreshOrientation() {
@@ -171,7 +177,9 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 downX = event.x
                 downY = event.y
                 swipeDirection = SwipeDirection.NONE
-                val hit = KeyboardLayout.hitTest(keys, event.x, event.y)
+                val touchHit = KeyboardLayout.hitTestWithTouch(keys, event.x, event.y, nextKeyWeights)
+                val hit = touchHit?.key
+                downHit = touchHit
                 downKey = hit
                 activeKey = hit
                 when (activeKey?.action) {
@@ -204,15 +212,18 @@ class KeyboardCanvasView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> {
                 cancelPendingRunnables()
                 val dk = downKey
+                val dh = downHit
                 val dir = swipeDirection
-                val released = if (dk != null && (dk.swipeUpChar != null || dk.swipeDownChar != null)) {
-                    dk
+                val releasedHit = if (dk != null && (dk.swipeUpChar != null || dk.swipeDownChar != null)) {
+                    dh
                 } else {
-                    KeyboardLayout.hitTest(keys, event.x, event.y) ?: activeKey
+                    KeyboardLayout.hitTestWithTouch(keys, event.x, event.y, nextKeyWeights) ?: dh
                 }
+                val released = releasedHit?.key ?: activeKey
                 val skipGlobeTap = globeLongPressed && released?.action == KeyAction.Globe
                 activeKey = null
                 downKey = null
+                downHit = null
                 swipeDirection = SwipeDirection.NONE
                 globeLongPressed = false
                 invalidate()
@@ -222,7 +233,12 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 } else if (dk != null && dir == SwipeDirection.DOWN && dk.swipeDownChar != null) {
                     onKeyAction?.invoke(KeyAction.DirectChar(dk.swipeDownChar))
                 } else if (released != null && !skipGlobeTap) {
-                    onKeyAction?.invoke(released.action)
+                    val act = released.action
+                    if (act is KeyAction.CharKey && releasedHit != null && releasedHit.altChar != null) {
+                        onKeyAction?.invoke(KeyAction.CharKey(act.ch, releasedHit.altChar, releasedHit.altRatio))
+                    } else {
+                        onKeyAction?.invoke(act)
+                    }
                 }
                 return true
             }
@@ -230,6 +246,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
                 cancelPendingRunnables()
                 activeKey = null
                 downKey = null
+                downHit = null
                 swipeDirection = SwipeDirection.NONE
                 globeLongPressed = false
                 invalidate()

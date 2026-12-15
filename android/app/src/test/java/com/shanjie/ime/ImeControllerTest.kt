@@ -31,7 +31,15 @@ class ImeControllerTest {
     private class FakeEngine : ImeEngine {
         var lastLeftContext = ""
         var resetCount = 0
+        var lastAltCh = 0
+        var lastAltRatio = 0f
         private var buf = ""
+
+        override fun keyWithTouch(kind: Int, ch: Int, altCh: Int, altRatio: Float): EngineOutput {
+            lastAltCh = altCh
+            lastAltRatio = altRatio
+            return key(kind, ch)
+        }
 
         override fun key(kind: Int, ch: Int): EngineOutput = when (kind) {
             KeyKind.CHAR -> {
@@ -159,5 +167,17 @@ class ImeControllerTest {
         host.leftContext = ""
         ctrl.onKeyAction(KeyAction.CharKey('i'))
         assertEquals("", eng.lastLeftContext)
+    }
+
+    @Test
+    fun charKeyWithTouchAmbiguityForwardsToKeyWithTouch() {
+        val host = FakeHost()
+        val engine = FakeEngine()
+        val controller = ImeController(host)
+        controller.setTableStatus(imported = true, engine = engine)
+
+        controller.onKeyAction(KeyAction.CharKey('o', altCh = 'i', altRatio = 0.88f))
+        assertEquals('i'.code, engine.lastAltCh)
+        assertEquals(0.88f, engine.lastAltRatio)
     }
 }

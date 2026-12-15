@@ -11,6 +11,8 @@ object KeyKind {
 
 interface ImeEngine {
     fun key(kind: Int, ch: Int): EngineOutput?
+    fun keyWithTouch(kind: Int, ch: Int, altCh: Int, altRatio: Float): EngineOutput? = key(kind, ch)
+    fun nextKeyWeights(): FloatArray? = null
     fun pick(idx: Int): EngineOutput?
     fun setLeftContext(text: String)
     fun reset()
@@ -30,6 +32,14 @@ class NativeImeEngine private constructor(private var handle: Long) : ImeEngine 
     @Synchronized
     override fun key(kind: Int, ch: Int): EngineOutput? =
         if (handle == 0L) null else ShanjieBridge.key(handle, kind, ch)
+
+    @Synchronized
+    override fun keyWithTouch(kind: Int, ch: Int, altCh: Int, altRatio: Float): EngineOutput? =
+        if (handle == 0L) null else ShanjieBridge.keyWithTouch(handle, kind, ch, altCh, altRatio)
+
+    @Synchronized
+    override fun nextKeyWeights(): FloatArray? =
+        if (handle == 0L) null else ShanjieBridge.nextKeyWeights(handle)
 
     @Synchronized
     override fun pick(idx: Int): EngineOutput? =

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jni::objects::{JClass, JObject, JString, JValue};
-use jni::sys::{jint, jlong, jobject};
+use jni::sys::{jfloat, jfloatArray, jint, jlong, jobject};
 use jni::JNIEnv;
 
 use crate::session::{LiuSession, SessionOutput};
@@ -204,4 +204,54 @@ pub extern "system" fn Java_com_shanjie_ime_ShanjieBridge_free(
             }
         }
     }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shanjie_ime_ShanjieBridge_keyWithTouch(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    kind: jint,
+    ch: jint,
+    alt_ch: jint,
+    alt_ratio: jfloat,
+) -> jobject {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(arc) = (unsafe { borrow_handle(handle) }) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(mut guard) = arc.lock() else {
+            return std::ptr::null_mut();
+        };
+        match guard.key_with_touch(kind as u32, ch as u32, alt_ch.max(0) as u32, alt_ratio) {
+            Ok(out) => to_java_output(&mut env, &out),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shanjie_ime_ShanjieBridge_nextKeyWeights(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jfloatArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(arc) = (unsafe { borrow_handle(handle) }) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(guard) = arc.lock() else {
+            return std::ptr::null_mut();
+        };
+        let weights = guard.next_key_weights();
+        let Ok(arr) = env.new_float_array(weights.len() as i32) else {
+            return std::ptr::null_mut();
+        };
+        if env.set_float_array_region(&arr, 0, &weights).is_err() {
+            return std::ptr::null_mut();
+        }
+        arr.into_raw()
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
