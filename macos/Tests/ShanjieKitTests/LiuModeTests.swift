@@ -5,6 +5,54 @@ import XCTest
 @MainActor
 final class LiuModeTests: XCTestCase {
     private let validCin = Data("%chardef begin\nix 我\nix 偶\n%chardef end\n".utf8)
+    private var resources: URL!
+    private var temp: URL!
+
+    override func setUp() async throws {
+        let fm = FileManager.default
+        temp = fm.temporaryDirectory.appendingPathComponent("shanjie-liu-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: true)
+        let res = temp.appendingPathComponent("res", isDirectory: true)
+        try fm.createDirectory(at: res, withIntermediateDirectories: true)
+        let lex = TestData.repo.appendingPathComponent("data/lexicon", isDirectory: true)
+        for name in ["mcbpmf-data.txt", "overlay-add.tsv", "sandhi-add.tsv", "names-add.tsv", "demote.tsv", "variant-order.tsv", "rerank-protect.tsv"] {
+            try fm.createSymbolicLink(at: res.appendingPathComponent(name), withDestinationURL: lex.appendingPathComponent(name))
+        }
+        resources = res
+    }
+
+    override func tearDown() async throws {
+        if let temp { try? FileManager.default.removeItem(at: temp) }
+    }
+
+    private func makeShell(liuStore: LiuStore, liuFileStore: LiuFileStore) -> Shell {
+        let shell = Shell(
+            resources: resources,
+            panel: FakePanel(),
+            isSecureInput: { false },
+            layoutStore: MemoryLayoutStore(nil),
+            learningDirectory: nil,
+            dialogs: FakeDialogs(),
+            demoteStore: MemoryDemoteStore(),
+            predictionStore: MemoryPredictionStore(),
+            abbreviationStore: MemoryAbbreviationStore(),
+            englishStore: MemoryEnglishStore(overwrite: true),
+            acgPackStore: MemoryAcgPackStore(),
+            quotePackStore: MemoryQuotePackStore(),
+            glassTintStore: MemoryGlassTintStore(),
+            candidateOrientationStore: MemoryCandidateOrientationStore(),
+            rerankStore: MemoryRerankStore(),
+            rerankRunner: HeldRerankRunner(),
+            profileModeStore: MemoryProfileModeStore(),
+            appProfileStore: MemoryAppProfileStore(),
+            packBuilder: ImmediatePackBuilder(),
+            spacingStore: MemorySpacingStore(),
+            liuStore: liuStore,
+            liuFileStore: liuFileStore
+        )
+        XCTAssertNotNil(shell.engine)
+        return shell
+    }
 
     func testValidateLiuTableAcceptsValidCinAndRejectsEmptyOrGarbage() {
         XCTAssertEqual(CoreEngine.validateLiuTable(LiuTableData(Array(validCin))), 0)
@@ -14,9 +62,7 @@ final class LiuModeTests: XCTestCase {
     }
 
     func testDiskLiuFileStoreRoundTripAndDelete() throws {
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("shanjie-liu-test-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
+        let tmp = temp.appendingPathComponent("store", isDirectory: true)
         let store = DiskLiuFileStore(directory: tmp)
         XCTAssertNil(store.load())
         let data = LiuTableData(Array(validCin))
@@ -29,7 +75,7 @@ final class LiuModeTests: XCTestCase {
     func testShellImportEnableAndClearLiuMode() {
         let liuStore = MemoryLiuStore()
         let fileStore = MemoryLiuFileStore()
-        let shell = Shell(liuStore: liuStore, liuFileStore: fileStore)
+        let shell = makeShell(liuStore: liuStore, liuFileStore: fileStore)
         XCTAssertFalse(shell.hasLiuTable)
         XCTAssertFalse(shell.liuModeOn)
 
