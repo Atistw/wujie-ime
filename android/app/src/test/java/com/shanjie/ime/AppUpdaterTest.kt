@@ -1,0 +1,148 @@
+package com.shanjie.ime
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.FileOutputStream
+
+class AppUpdaterTest {
+    @get:Rule
+    val tmpFolder = TemporaryFolder()
+
+    @Test
+    fun compareVersionsHandlesSemverAndPreRelease() {
+        assertTrue(AppUpdater.compareVersions("1.0.1", "1.0.0") > 0)
+        assertTrue(AppUpdater.compareVersions("v1.10.0", "v1.2.0") > 0)
+        assertTrue(AppUpdater.compareVersions("1.0.0", "0.9.9") > 0)
+        assertTrue(AppUpdater.compareVersions("1.0.0", "1.0.0-beta.1") > 0)
+        assertTrue(AppUpdater.compareVersions("1.0.0-beta.1", "1.0.0") < 0)
+        assertEquals(0, AppUpdater.compareVersions("v1.0.0", "1.0.0"))
+        assertEquals(0, AppUpdater.compareVersions("1.0", "1.0.0"))
+    }
+
+    @Test
+    fun parseLatestReleaseJsonSelectsBestApkAndPreservesNotes() {
+        val sample = """
+            {
+              "tag_name": "v1.1.0",
+              "html_url": "https://github.com/Atistw/wujie-ime/releases/tag/v1.1.0",
+              "body": "新增自動更新功能\n修正藍牙鍵盤候選列",
+              "assets": [
+                {
+                  "name": "wujie-ime-macos.dmg",
+                  "browser_download_url": "https://example.com/wujie-ime-macos.dmg",
+                  "size": 12345
+                },
+                {
+                  "name": "wujie-ime-android-debug.apk",
+                  "browser_download_url": "https://example.com/debug.apk",
+                  "size": 214000000
+                },
+                {
+                  "name": "wujie-ime-android-release.apk",
+                  "browser_download_url": "https://example.com/release.apk",
+                  "size": 210000000
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val info = AppUpdater.parseLatestReleaseJson(sample)
+        assertNotNull(info)
+        assertEquals("v1.1.0", info!!.tagName)
+        assertEquals("1.1.0", info.versionName)
+        assertEquals("wujie-ime-android-release.apk", info.apkName)
+        assertEquals("https://example.com/release.apk", info.apkDownloadUrl)
+        assertEquals(210000000L, info.apkSizeBytes)
+        assertTrue(info.releaseNotes.contains("新增自動更新功能"))
+    }
+
+    @Test
+    fun parseLatestReleaseJsonFallsBackToDebugApkWhenOnlyDebugExists() {
+        val sample = """
+            {
+              "tag_name": "v1.0.0",
+              "html_url": "https://github.com/Atistw/wujie-ime/releases/tag/v1.0.0",
+              "body": "首次正式發佈",
+              "assets": [
+                {
+                  "name": "wujie-ime-v1.0.0-android-debug.apk",
+                  "browser_download_url": "https://example.com/wujie-ime-v1.0.0-android-debug.apk",
+                  "size": 224500000
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val info = AppUpdater.parseLatestReleaseJson(sample)
+        assertNotNull(info)
+        assertEquals("wujie-ime-v1.0.0-android-debug.apk", info!!.apkName)
+        assertEquals("https://example.com/wujie-ime-v1.0.0-android-debug.apk", info.apkDownloadUrl)
+    }
+
+    @Test
+    fun parseLatestReleaseJsonReturnsNullOnMissingTag() {
+        assertNull(AppUpdater.parseLatestReleaseJson("""{"message": "Not Found"}"""))
+        assertNull(AppUpdater.parseLatestReleaseJson("not json"))
+    }
+
+    @Test
+    fun evaluateReleaseDetectsUpdateVsUpToDate() {
+        val rel = ReleaseInfo(
+            tagName = "v1.1.0",
+            versionName = "1.1.0",
+            releaseNotes = "fix",
+            htmlUrl = "https://github.com/Atistw/wujie-ime/releases/tag/v1.1.0",
+            apkName = "wujie-ime.apk",
+            apkDownloadUrl = "https://example.com/wujie-ime.apk",
+            apkSizeBytes = 100L,
+        )
+        val avail = AppUpdater.evaluateRelease("1.0.0", rel)
+        assertTrue(avail is UpdateCheckResult.UpdateAvailable)
+
+        val same = AppUpdater.evaluateRelease("1.1.0", rel)
+        assertTrue(same is UpdateCheckResult.UpToDate)
+
+        val newerLocal = AppUpdater.evaluateRelease("1.2.0", rel)
+        assertTrue(newerLocal is UpdateCheckResult.UpToDate)
+    }
+
+    @Test
+    fun shouldAutoCheckRespectsToggleAndInterval() {
+        val now = 1_700_000_000_000L
+        assertFalse(AppUpdater.shouldAutoCheck(enabled = false, lastCheckMs = 0L, nowMs = now))
+        assertTrue(AppUpdater.shouldAutoCheck(enabled = true, lastCheckMs = 0L, nowMs = now))
+        assertFalse(
+            AppUpdater.shouldAutoCheck(
+                enabled = true,
+                lastCheckMs = now - 60_000L,
+                nowMs = now,
+                intervalMs = 3_600_000L,
+            ),
+        )
+        assertTrue(
+            AppUpdater.shouldAutoCheck(
+                enabled = true,
+                lastCheckMs = now - 3_600_000L,
+                nowMs = now,
+                intervalMs = 3_600_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun isValidApkHeaderChecksZipMagicBytes() {
+        val valid = tmpFolder.newFile("valid.apk")
+        FileOutputStream(valid).use { it.write(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00)) }
+        assertTrue(AppUpdater.isValidApkHeader(valid))
+
+        val invalid = tmpFolder.newFile("invalid.apk")
+        invalid.writeText("<html>404</html>")
+        assertFalse(AppUpdater.isValidApkHeader(invalid))
+    }
+}

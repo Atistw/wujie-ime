@@ -59,6 +59,13 @@ class SettingsActivity : Activity() {
     private lateinit var addPhraseButton: Button
     private lateinit var importPhraseButton: Button
     private lateinit var clearPhraseButton: Button
+    private lateinit var updateStatusText: TextView
+    private lateinit var checkUpdateButton: Button
+    private lateinit var installUpdateButton: Button
+    private lateinit var autoCheckUpdateButton: Button
+    private var latestAvailableRelease: ReleaseInfo? = null
+    private var pendingInstallApk: File? = null
+    private var updateBusy = false
     private var busy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,7 +73,14 @@ class SettingsActivity : Activity() {
         tableStore = LiuTableStore(filesDir)
         userPhraseStore = UserPhraseStore(filesDir)
         setContentView(buildContentView())
+        UpdateStatusBus.onInstallStatusChanged = { msg ->
+            mainHandler.post {
+                updateStatusText.text = formatUpdateStatusLine(msg)
+                showMessage(msg)
+            }
+        }
         refreshStatus()
+        maybeAutoCheckUpdate()
     }
 
     override fun onResume() {
@@ -84,10 +98,16 @@ class SettingsActivity : Activity() {
                 }
             }
         }
+        val apk = pendingInstallApk
+        if (apk != null && packageManager.canRequestPackageInstalls()) {
+            pendingInstallApk = null
+            launchApkInstaller(apk)
+        }
         refreshStatus()
     }
 
     override fun onDestroy() {
+        UpdateStatusBus.onInstallStatusChanged = null
         settingsVoiceManager?.destroy()
         ioExecutor.shutdownNow()
         super.onDestroy()
@@ -278,6 +298,47 @@ class SettingsActivity : Activity() {
         voiceCard.addView(voiceDialogTestButton, buttonParams())
         voiceCard.addView(playStoreVoiceButton, buttonParams())
         root.addView(voiceCard, cardParams())
+
+        val updateCard = makeCard()
+        val updateTitle = TextView(this).apply {
+            text = "版本與自動更新（GitHub Releases）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1A1C1E"))
+            setPadding(0, 0, 0, dp(6))
+        }
+        updateStatusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, 0, 0, dp(8))
+        }
+        checkUpdateButton = makeButton("立即檢查更新", primary = true) {
+            checkForUpdates(manual = true)
+        }
+        installUpdateButton = makeButton("下載並安裝最新版本", primary = true) {
+            latestAvailableRelease?.let { downloadAndInstallRelease(it) }
+        }.apply {
+            visibility = View.GONE
+        }
+        autoCheckUpdateButton = makeButton("開啟設定頁自動檢查更新：開", primary = false) {
+            val prefs = getSharedPreferences(ShanjieImeService.PREFS_NAME, MODE_PRIVATE)
+            val next = !prefs.getBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATE, AppUpdater.DEFAULT_AUTO_CHECK_UPDATE)
+            prefs.edit().putBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATE, next).apply()
+            showMessage(if (next) "已開啟設定頁每日自動檢查更新。" else "已關閉自動檢查更新，可隨時手動點「立即檢查更新」。")
+            refreshStatus()
+        }
+        val openReleasesButton = makeButton("前往 GitHub 發佈頁查看版本紀錄", primary = false) {
+            val url = latestAvailableRelease?.htmlUrl ?: AppUpdater.RELEASES_PAGE_URL
+            runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                .onFailure { showMessage("無法開啟瀏覽器，請手動造訪 $url") }
+        }
+        updateCard.addView(updateTitle)
+        updateCard.addView(updateStatusText)
+        updateCard.addView(checkUpdateButton, buttonParams())
+        updateCard.addView(installUpdateButton, buttonParams())
+        updateCard.addView(autoCheckUpdateButton, buttonParams())
+        updateCard.addView(openReleasesButton, buttonParams())
+        root.addView(updateCard, cardParams())
 
         val enableBtn = makeButton("1. 前往系統啟用嘸界輸入法", primary = false) {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -484,6 +545,17 @@ class SettingsActivity : Activity() {
             "語音模式：自動輪詢（點此改為直接開系統語音視窗）"
         }
 
+        val prefs = getSharedPreferences(ShanjieImeService.PREFS_NAME, MODE_PRIVATE)
+        val autoCheck = prefs.getBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATE, AppUpdater.DEFAULT_AUTO_CHECK_UPDATE)
+        autoCheckUpdateButton.text = if (autoCheck) {
+            "開啟設定頁自動檢查更新：開（每 24 小時一次）"
+        } else {
+            "開啟設定頁自動檢查更新：關（點此開啟）"
+        }
+        if (updateStatusText.text.isNullOrEmpty()) {
+            updateStatusText.text = formatUpdateStatusLine("尚未檢查更新")
+        }
+
         importButton.isEnabled = !busy
         extractButton.isEnabled = !busy
         addPhraseButton.isEnabled = !busy
@@ -546,6 +618,146 @@ class SettingsActivity : Activity() {
         awaitingSettingsVoiceDialog = true
         mgr.launchSystemVoiceDialog(simplified = false)
         refreshStatus()
+    }
+
+    private fun formatUpdateStatusLine(detail: String): String {
+        val current = AppUpdater.getCurrentVersionName(this)
+        return "目前版本：v$current\n來源：GitHub（${AppUpdater.GITHUB_OWNER}/${AppUpdater.GITHUB_REPO}）\n狀態：$detail"
+    }
+
+    private fun maybeAutoCheckUpdate() {
+        val prefs = getSharedPreferences(ShanjieImeService.PREFS_NAME, MODE_PRIVATE)
+        val enabled = prefs.getBoolean(AppUpdater.PREF_AUTO_CHECK_UPDATE, AppUpdater.DEFAULT_AUTO_CHECK_UPDATE)
+        val lastMs = prefs.getLong(AppUpdater.PREF_LAST_UPDATE_CHECK_MS, 0L)
+        if (AppUpdater.shouldAutoCheck(enabled, lastMs, System.currentTimeMillis())) {
+            checkForUpdates(manual = false)
+        }
+    }
+
+    private fun checkForUpdates(manual: Boolean) {
+        if (updateBusy) return
+        updateBusy = true
+        checkUpdateButton.isEnabled = false
+        installUpdateButton.isEnabled = false
+        updateStatusText.text = formatUpdateStatusLine("正在連線 GitHub 檢查最新版本…")
+        if (manual) showMessage("正在檢查是否有新版本…")
+
+        val currentVersion = AppUpdater.getCurrentVersionName(this)
+        ioExecutor.execute {
+            val result = AppUpdater.checkLatestRelease(currentVersion)
+            mainHandler.post {
+                updateBusy = false
+                checkUpdateButton.isEnabled = true
+                getSharedPreferences(ShanjieImeService.PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putLong(AppUpdater.PREF_LAST_UPDATE_CHECK_MS, System.currentTimeMillis())
+                    .apply()
+                when (result) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        val rel = result.release
+                        latestAvailableRelease = rel
+                        val sizeText = if (rel.apkSizeBytes > 0L) "（${AppUpdater.formatBytes(rel.apkSizeBytes)}）" else ""
+                        val notesPreview = rel.releaseNotes
+                            .lineSequence()
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .take(3)
+                            .joinToString("\n")
+                        val detail = buildString {
+                            append("發現新版本 v${rel.versionName}$sizeText！")
+                            if (notesPreview.isNotEmpty()) {
+                                append("\n更新內容：\n")
+                                append(notesPreview)
+                            }
+                        }
+                        updateStatusText.text = formatUpdateStatusLine(detail)
+                        if (rel.apkDownloadUrl != null) {
+                            installUpdateButton.text = "下載並安裝 v${rel.versionName}$sizeText"
+                            installUpdateButton.visibility = View.VISIBLE
+                            installUpdateButton.isEnabled = true
+                        } else {
+                            installUpdateButton.visibility = View.GONE
+                        }
+                        showMessage("發現新版嘸界輸入法 v${rel.versionName}，可點下方按鈕直接下載更新。")
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        latestAvailableRelease = null
+                        installUpdateButton.visibility = View.GONE
+                        updateStatusText.text = formatUpdateStatusLine("目前已是最新版本（v${result.latestVersion}）。")
+                        if (manual) showMessage("目前已是最新版本 v${result.currentVersion}。")
+                    }
+                    is UpdateCheckResult.Error -> {
+                        updateStatusText.text = formatUpdateStatusLine(result.message)
+                        if (manual) showMessage(result.message)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun downloadAndInstallRelease(release: ReleaseInfo) {
+        if (updateBusy) return
+        updateBusy = true
+        checkUpdateButton.isEnabled = false
+        installUpdateButton.isEnabled = false
+        updateStatusText.text = formatUpdateStatusLine("正在下載 v${release.versionName} 安裝檔…")
+        showMessage("開始下載 v${release.versionName}，檔案較大請稍候…")
+
+        ioExecutor.execute {
+            val outcome = runCatching {
+                AppUpdater.downloadApk(this, release) { downloaded, total ->
+                    mainHandler.post {
+                        val pct = if (total > 0L) "（${(downloaded * 100L / total).coerceIn(0L, 100L)}%）" else ""
+                        val totalStr = if (total > 0L) " / ${AppUpdater.formatBytes(total)}" else ""
+                        updateStatusText.text = formatUpdateStatusLine(
+                            "下載中：${AppUpdater.formatBytes(downloaded)}$totalStr $pct",
+                        )
+                    }
+                }
+            }
+            mainHandler.post {
+                updateBusy = false
+                checkUpdateButton.isEnabled = true
+                installUpdateButton.isEnabled = true
+                outcome.fold(
+                    onSuccess = { apkFile ->
+                        launchApkInstaller(apkFile)
+                    },
+                    onFailure = { err ->
+                        val msg = "下載失敗：${err.message ?: err.javaClass.simpleName}"
+                        updateStatusText.text = formatUpdateStatusLine(msg)
+                        showMessage(msg)
+                    },
+                )
+            }
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        when (val res = AppUpdater.installApk(this, apkFile)) {
+            ApkInstallResult.NeedsInstallPermission -> {
+                pendingInstallApk = apkFile
+                val msg = "請在系統頁面開啟「允許安裝未知應用程式」，返回後將自動繼續安裝。"
+                updateStatusText.text = formatUpdateStatusLine(msg)
+                showMessage(msg)
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName"),
+                )
+                runCatching { startActivity(intent) }.onFailure {
+                    showMessage("無法開啟安裝權限設定，請手動至系統設定允許嘸界輸入法安裝更新。")
+                }
+            }
+            ApkInstallResult.PromptLaunched -> {
+                val msg = "安裝檔已準備就緒，請在系統彈窗中點選「更新」。"
+                updateStatusText.text = formatUpdateStatusLine(msg)
+                showMessage(msg)
+            }
+            is ApkInstallResult.Error -> {
+                updateStatusText.text = formatUpdateStatusLine(res.message)
+                showMessage(res.message)
+            }
+        }
     }
 
     private fun openGoogleSpeechInPlayStore() {
