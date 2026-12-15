@@ -5,6 +5,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
@@ -17,7 +18,8 @@ import java.util.concurrent.Executors
 
 class ShanjieImeService : InputMethodService(), ImeHost {
     companion object {
-        private const val BUNDLE_VERSION = "and-002-v1"
+        private const val TAG = "ShanjieIme"
+        const val BUNDLE_VERSION = "and-002-v1"
         const val ACTION_OPEN_IMPORT_SETTINGS = "com.shanjie.ime.ACTION_IMPORT_LIU"
     }
 
@@ -32,13 +34,15 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     private var candidateBar: CandidateBarView? = null
     private var keyboardView: KeyboardCanvasView? = null
     private var nativeEngine: NativeImeEngine? = null
+    private var loadedTableStamp: TableStamp? = null
+    @Volatile private var loadingEngine = false
     @Volatile private var destroyed = false
 
     override fun onCreate() {
         super.onCreate()
         tableStore = LiuTableStore(filesDir)
         controller = ImeController(this)
-        reloadEngineAsync()
+        syncEngineWithTable()
     }
 
     override fun onCreateInputView(): View {
@@ -75,12 +79,12 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         controller.onReset()
-        if (tableStore.isImported() && nativeEngine == null) {
-            reloadEngineAsync()
-        } else if (!tableStore.isImported() && controller.currentState().tableImported) {
-            closeEngine()
-            controller.setTableStatus(imported = false, engine = null)
-        }
+        syncEngineWithTable()
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        syncEngineWithTable()
     }
 
     override fun onFinishInput() {
@@ -95,12 +99,28 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         super.onDestroy()
     }
 
-    private fun reloadEngineAsync() {
-        val imported = tableStore.isImported()
-        mainHandler.post {
-            if (!destroyed) controller.setTableStatus(imported = imported, engine = null)
+    private fun syncEngineWithTable() {
+        val currentStamp = SettingsStatus.readTableStamp(tableStore.tableFile())
+        when (SettingsStatus.decideReloadAction(currentStamp, loadedTableStamp, nativeEngine != null, loadingEngine)) {
+            EngineReloadAction.None -> Unit
+            EngineReloadAction.Unload -> {
+                closeEngine()
+                loadedTableStamp = null
+                loadingEngine = false
+                controller.setTableStatus(imported = false, engine = null)
+            }
+            EngineReloadAction.Reload -> {
+                if (currentStamp != null) reloadEngineAsync(currentStamp)
+            }
         }
-        if (!imported) return
+    }
+
+    private fun reloadEngineAsync(targetStamp: TableStamp) {
+        loadingEngine = true
+        loadedTableStamp = targetStamp
+        mainHandler.post {
+            if (!destroyed) controller.setTableStatus(imported = true, engine = null)
+        }
 
         val dataDir = File(filesDir, "shanjie-data")
         val tablePath = tableStore.tableFile().absolutePath
@@ -108,15 +128,24 @@ class ShanjieImeService : InputMethodService(), ImeHost {
             val loaded = runCatching {
                 DataAssetExtractor.ensureExtracted(dataDir, BUNDLE_VERSION, AndroidAssetSource(assets))
                 NativeImeEngine.open(dataDir.absolutePath, tablePath)
+            }.onFailure { err ->
+                Log.e(TAG, "Failed to initialize native IME engine", err)
             }.getOrNull()
 
             mainHandler.post {
+                loadingEngine = false
                 if (destroyed) {
                     loaded?.close()
                     return@post
                 }
+                if (SettingsStatus.readTableStamp(tableStore.tableFile()) != targetStamp) {
+                    loaded?.close()
+                    syncEngineWithTable()
+                    return@post
+                }
                 closeEngine()
                 nativeEngine = loaded
+                if (loaded == null) loadedTableStamp = null
                 controller.setTableStatus(imported = tableStore.isImported(), engine = loaded)
             }
         }

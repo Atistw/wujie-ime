@@ -4,6 +4,20 @@
         android:allowBackup="false"
         android:label="善解嘸蝦米">
 
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="true"
+            android:label="善解嘸蝦米">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.shanjie.ime.ACTION_IMPORT_LIU" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".ShanjieImeService"
             android:exported="true"
