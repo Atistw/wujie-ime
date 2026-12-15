@@ -211,7 +211,7 @@ impl EngineBox {
         if scheme != 3 {
             self.liu = None;
         } else if self.liu.is_none() {
-            self.liu = self.install_dir.as_deref().and_then(|dir| LiuMode::load(dir, scheme));
+            self.liu = self.install_dir.as_deref().and_then(|dir| LiuMode::load(dir, scheme, self.loaded_packs_mask));
             if self.liu.is_some() {
                 // SAFETY: discard the old Zhuyin composition so it cannot reappear when Liu is disabled.
                 let _ = unsafe { reset(e) };
@@ -1522,7 +1522,7 @@ struct LiuMode {
 }
 
 impl LiuMode {
-    fn load(install_dir: &Path, scheme: u32) -> Option<Self> {
+    fn load(install_dir: &Path, scheme: u32, packs_mask: u8) -> Option<Self> {
         let data = install_dir.join("data");
         let text = std::fs::read_to_string(data.join("liu").join("liu.cin")).ok()?;
         if text.contains('\0') {
@@ -1534,8 +1534,10 @@ impl LiuMode {
         }
         // ponytail: the C ABI has no table setter and looks under data/lexicon; use the Rust core
         // rather than moving the user table or mutating the opaque Zhuyin handle.
-        let mut engine = Box::new(CoreEngine::new(&data.join("lexicon"), Layout::Standard).ok()?);
-        // ponytail: use the core's ordinary model pairing; if it is unavailable, keep table order.
+        let packs_dir = data.join("packs");
+        let packs = (packs_mask != 0 && packs_dir.is_dir()).then_some((packs_dir.as_path(), u32::from(packs_mask)));
+        let mut engine = Box::new(CoreEngine::new_with_packs(&data.join("lexicon"), Layout::Standard, packs).ok()?);
+        // ponytail: use the core's ordinary model pairing; without it, only lexicon bonuses apply.
         let lm = data.join("lm");
         if engine.load_lm(&lm.join("bigram.sjlm")).is_ok() {
             let _ = engine.load_tinylm(&lm.join("tinylm.sjtl"));
@@ -2846,13 +2848,18 @@ mod tests {
         for file in ["overlay-add.tsv", "sandhi-add.tsv", "names-add.tsv", "demote.tsv", "variant-order.tsv", "rerank-protect.tsv"] {
             std::fs::write(lexicon_dir.join(file), "").need("write empty lexicon side file");
         }
+        let packs_dir = data.join("packs");
+        std::fs::create_dir(&packs_dir).need("create installed packs directory");
+        std::fs::write(packs_dir.join("it-add.tsv"), "ㄐㄧㄣ-ㄒㄧ\t今夕\t-1.0\ttest\n").need("write synthetic pack");
+        let packs = CString::new(packs_dir.to_str().need("UTF-8 path")).need("CString path");
+        let mask = shanjie_core::engine::PACK_IT;
         let lexicon = CString::new(lexicon_dir.to_str().need("UTF-8 path")).need("CString path");
         let mut e = ptr::null_mut();
-        // SAFETY: `lexicon` is NUL-terminated; `e` is valid storage for the out pointer.
-        let rc = unsafe { core_ffi::shanjie_engine_new(lexicon.as_ptr(), 0, &mut e) };
-        check(rc == 0 && !e.is_null(), "lexicon-only engine initializes");
-        // SAFETY: `e` is an owned live engine.
-        let mut eng = unsafe { EngineBox::from_raw(e) };
+        // SAFETY: both paths are NUL-terminated; `e` is valid storage for the out pointer.
+        let rc = unsafe { core_ffi::shanjie_engine_new_packs(lexicon.as_ptr(), 0, packs.as_ptr(), mask, &mut e) };
+        check(rc == 0 && !e.is_null(), "engine with a pack initializes");
+        // SAFETY: `e` is an owned live engine with layout 0 and the same pack mask.
+        let mut eng = unsafe { EngineBox::from_raw_layout_packs(e, 0, mask as u8) };
         eng.install_dir = Some(dir);
         let mut g = Shared { eng: Some(eng), ..INITIAL_SHARED };
         let base = Settings { rerank: false, prediction: false, ..Settings::default() };
@@ -2891,7 +2898,9 @@ mod tests {
         check(out.preedit == "a" && out.candidates == ["對", "夕"] && out.candidate_selected == 0, "the host routes roots to that core");
         check(shanjie_win_proto::out_ok(&wire(1, false, Some(out), false, false)), "Liu candidate output passes the TIP wire contract");
         check(eng.send_key(chr('2'), policy, &[]).need("select second candidate").commit == "夕", "Liu commits from the installed table");
-        eng.send_key(chr('a'), policy, &[]).need("start another Liu composition");
+        let left: Vec<u16> = "今".encode_utf16().collect();
+        let out = eng.send_key(chr('a'), policy, &left).need("start another Liu composition");
+        check(out.candidates == ["夕", "對"], "the enabled pack can promote a Liu candidate");
         eng.discard_liu_composition();
         let out = eng.send_key(kind(ENTER), policy, &[]).need("route Enter to Liu");
         check(out.commit.is_empty() && out.preedit.is_empty() && out.candidates.is_empty(), "discarded Liu composition cannot carry to the next owner");
