@@ -2435,6 +2435,11 @@ impl TinyLm {
         fit(if ship == SENTINEL { Vec::new() } else { ship.chars().collect() }).into_iter().collect()
     }
 
+    /// Whether every character of `text` is in the model's vocabulary (i.e. no character maps to `UNK`).
+    pub fn in_vocab(&self, text: &str) -> bool {
+        text.chars().all(|c| self.ids.contains_key(&c))
+    }
+
     /// SHA-256 (hex) of the `.sjtl` bytes `load_paired` parsed (empty for `parse` and `load`).
     pub fn file_sha256(&self) -> &str {
         &self.file_sha
@@ -7130,6 +7135,16 @@ mod tests {
             let bytes_d512 = random_file_dims(Store::Int8, 2, 8, 512, 24, 120);
             check("d512/default", &bytes_d512, Backend::DEFAULT, true);
         }
+    }
+
+    #[test]
+    fn in_vocab_checks_all_characters() {
+        let m = TinyLm::parse(&random_file_v6(Store::F32, 1, 1, 4, 16, 12, 8, 2)).unwrap();
+        assert!(m.in_vocab(""));
+        assert!(m.in_vocab("\u{4e00}\u{4e01}"));
+        assert!(!m.in_vocab("这"));
+        assert!(!m.in_vocab("\u{4e00}这"));
+        assert!(!m.in_vocab(" "));
     }
 }
 
