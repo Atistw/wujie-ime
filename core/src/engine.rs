@@ -4326,6 +4326,10 @@ impl Engine {
         self.catch_up_pred(); // docs/spec/prediction.md §12.4: `english` is read by the row (`digits_active`, so `digit_pred_v`) and the row may stay; an owed row is computed first
         self.english = on;
         self.setting_changed();
+        if let (3, Some(liu)) = (self.key_scheme, &mut self.liu) {
+            liu.set_english(on, |w| self.auto_table.as_ref().is_some_and(|t| t.has(w)));
+            return Ok(liu.output(true, String::new()));
+        }
         if self.layout == Layout::Flypy {
             if !on {
                 self.clear_pred();
@@ -5902,7 +5906,9 @@ impl Engine {
                 }
                 bonuses
             };
-            let step = liu.key_batch(&k, &self.left_full, score_batch);
+            let step = liu.key_batch_with_english(&k, &self.left_full, score_batch, self.english, |w| {
+                self.auto_table.as_ref().is_some_and(|t| t.has(w))
+            });
             return Ok(liu.output(step.handled, step.commit));
         }
         let r = {
@@ -10525,6 +10531,7 @@ impl Engine {
     pub fn pick(&mut self, index: usize) -> Result<Option<Output>, EngineError> {
         if self.key_scheme == 3 {
             return Ok(self.liu.as_mut().and_then(|liu| {
+                liu.set_english(self.english, |w| self.auto_table.as_ref().is_some_and(|t| t.has(w)));
                 let commit = liu.pick(index)?;
                 Some(liu.output(true, commit))
             }));
@@ -11671,7 +11678,7 @@ mod liu_engine_tests {
     }
 
     fn install_table(e: &mut Engine) {
-        e.set_liu_table(Arc::new(LiuTable::parse("%chardef begin\na 對\na 夕\nab 晶\n%chardef end\n")));
+        e.set_liu_table(Arc::new(LiuTable::parse("%chardef begin\na 對\na 夕\nab 晶\nok 好\n%chardef end\n")));
     }
 
     #[test]
@@ -11726,6 +11733,23 @@ mod liu_engine_tests {
     }
 
     #[test]
+    fn liu_pick_keeps_pack_ranking_when_english_is_disabled() {
+        let mut e = engine_with_pack();
+        e.set_liu_table(Arc::new(LiuTable::parse("%chardef begin\nthe 對\nthe 夕\n%chardef end\n")));
+        e.auto_table = Some(Arc::new(AutoTable::parse("T\t100\nN\t4\nA\t1\nE\tthe\t30\n").unwrap()));
+        e.set_english(true).unwrap();
+        e.set_left_context("今");
+        e.key(Key::ch('t', 0)).unwrap();
+        e.key(Key::ch('h', 0)).unwrap();
+        assert_eq!(e.key(Key::ch('e', 0)).unwrap().candidates, ["夕", "對", "the"]);
+
+        // Simulate an out-of-sync composer to exercise the guard in pick itself.
+        e.english = false;
+        assert!(e.pick(2).unwrap().is_none());
+        assert_eq!(e.pick(0).unwrap().unwrap().commit, "夕");
+    }
+
+    #[test]
     fn liu_punctuation_blocks_the_pack_word_bonus() {
         let mut e = engine_with_pack();
         e.set_left_context("今。");
@@ -11737,6 +11761,114 @@ mod liu_engine_tests {
         let mut e = engine_with_pack();
         e.set_left_context("除");
         assert_eq!(e.key(Key::ch('a', 0)).unwrap().candidates, ["對", "夕"]);
+    }
+
+    #[test]
+    fn liu_shift_starts_an_alphanumeric_run_only_with_english_on() {
+        let mut e = engine();
+        install_table(&mut e);
+        e.set_key_scheme(3).unwrap();
+        for enabled in [false, true] {
+            e.set_english(enabled).unwrap();
+            for ch in 'a'..='z' {
+                let o = e.key(Key::ch(ch, MOD_SHIFT)).unwrap();
+                assert_eq!(o.handled, enabled);
+                assert_eq!(o.english_run_utf16_len, u32::from(enabled));
+                e.key(Key::new(KeyKind::Esc)).unwrap();
+            }
+            for (ch, modifiers) in [('a', MOD_SHIFT | MOD_CONTROL), ('a', MOD_SHIFT | MOD_CAPSLOCK), ('.', MOD_SHIFT), ('É', MOD_SHIFT)] {
+                assert!(!e.key(Key::ch(ch, modifiers)).unwrap().handled);
+            }
+        }
+        assert!(e.key(Key::ch('A', MOD_SHIFT)).unwrap().handled);
+        assert!(e.key(Key::ch('i', 0)).unwrap().handled);
+        let o = e.key(Key::ch('2', 0)).unwrap();
+        assert!(o.handled);
+        assert_eq!(o.preedit, "Ai2");
+        assert_eq!((o.english_run_utf16_start, o.english_run_utf16_len, o.cursor_utf16), (0, 3, 3));
+        assert!(o.candidates.is_empty() && o.selected.is_none());
+        let o = e.key(Key::new(KeyKind::Space)).unwrap();
+        assert!(o.handled && o.preedit.is_empty());
+        assert_eq!(o.commit, "Ai2");
+        assert_eq!(o.english_run_utf16_len, 0);
+    }
+
+    #[test]
+    fn liu_english_table_only_fills_unknown_codes_or_appends_to_collisions() {
+        let mut e = engine();
+        install_table(&mut e);
+        e.set_key_scheme(3).unwrap();
+        let type_ok = |e: &mut Engine| {
+            e.key(Key::ch('o', 0)).unwrap();
+            e.key(Key::ch('k', 0)).unwrap().candidates
+        };
+        let space = |e: &mut Engine| e.key(Key::new(KeyKind::Space)).unwrap();
+        e.set_english(true).unwrap();
+        assert_eq!(type_ok(&mut e), ["好"]); // A missing table does not change short codes.
+        assert_eq!(space(&mut e).commit, "好");
+
+        e.auto_table = Some(Arc::new(AutoTable::parse("T\t100\nN\t4\nA\t1\nE\tok\t30\nE\tthe\t20\nE\treport\t10\n").unwrap()));
+        e.set_english(false).unwrap();
+        assert_eq!(type_ok(&mut e), ["好"]);
+        assert_eq!(space(&mut e).commit, "好");
+        for ch in "the".chars() {
+            e.key(Key::ch(ch, 0)).unwrap();
+        }
+        assert_eq!(space(&mut e).preedit, "the");
+        e.key(Key::new(KeyKind::Esc)).unwrap();
+
+        e.set_english(true).unwrap();
+        assert_eq!(type_ok(&mut e), ["好", "ok"]);
+        assert_eq!(space(&mut e).commit, "好");
+        assert_eq!(type_ok(&mut e), ["好", "ok"]);
+        assert_eq!(e.key(Key::ch('2', 0)).unwrap().commit, "ok");
+        assert_eq!(type_ok(&mut e), ["好", "ok"]);
+        assert_eq!(e.pick(1).unwrap().unwrap().commit, "ok");
+        for ch in "the".chars() {
+            assert!(e.key(Key::ch(ch, 0)).unwrap().candidates.is_empty());
+        }
+        let o = space(&mut e);
+        assert!(o.handled && o.preedit.is_empty());
+        assert_eq!(o.commit, "the");
+        e.key(Key::ch('z', 0)).unwrap();
+        let o = space(&mut e);
+        assert!(o.handled && o.commit.is_empty());
+        assert_eq!(o.preedit, "z");
+    }
+
+    #[test]
+    fn liu_english_toggle_refreshes_candidates_before_digit_selection() {
+        let mut e = engine();
+        install_table(&mut e);
+        e.set_key_scheme(3).unwrap();
+        e.auto_table = Some(Arc::new(AutoTable::parse("T\t100\nN\t4\nA\t1\nE\tok\t30\n").unwrap()));
+        e.set_english(true).unwrap();
+        e.key(Key::ch('o', 0)).unwrap();
+        assert_eq!(e.key(Key::ch('k', 0)).unwrap().candidates, ["好", "ok"]);
+
+        e.set_english(false).unwrap();
+        let o = e.key(Key::ch('2', 0)).unwrap();
+        assert!(o.handled && o.commit.is_empty());
+        assert_eq!(o.preedit, "ok");
+        assert_eq!(o.candidates, ["好"]);
+
+        e.set_english(true).unwrap();
+        assert_eq!(e.key(Key::ch('2', 0)).unwrap().commit, "ok");
+    }
+
+    #[test]
+    fn liu_english_toggle_refreshes_candidates_before_direct_pick() {
+        let mut e = engine();
+        install_table(&mut e);
+        e.set_key_scheme(3).unwrap();
+        e.auto_table = Some(Arc::new(AutoTable::parse("T\t100\nN\t4\nA\t1\nE\tok\t30\n").unwrap()));
+        e.set_english(true).unwrap();
+        e.key(Key::ch('o', 0)).unwrap();
+        assert_eq!(e.key(Key::ch('k', 0)).unwrap().candidates, ["好", "ok"]);
+
+        e.set_english(false).unwrap();
+        assert!(e.pick(1).unwrap().is_none());
+        assert_eq!(e.pick(0).unwrap().unwrap().commit, "好");
     }
 
     #[test]

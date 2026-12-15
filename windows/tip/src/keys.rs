@@ -156,7 +156,7 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 /// `window_keys_match_the_core`.
 /// Without one, exactly the keys the core handles with an empty composition under `cfg` (`key_scheme`, `layout`, `punct_layout`,
 /// `half_punct_mask`, `english`, `abbreviation`, from this connection's `Welcome` / `T_CONFIG`; this module never reads the registry):
-/// - `key_scheme == 3` (Liu): only plain `a`–`z`, `,`, `.`, `'`, `[` and `]`.
+/// - `key_scheme == 3` (Liu): plain `a`–`z`, `,`, `.`, `'`, `[` and `]`, plus `Shift+A..Z` when `cfg.english` is true.
 /// - Otherwise, plain (`modifiers == 0`) character keys:
 ///   - `layout ∈ {2, 3}` (Flypy / Pinyin): `'a'..='z'` and punctuation (`key_scheme == 0`: `, . ; / \` `[` `]` `` ` `` `'`; `key_scheme == 1`: `, . ; /`)
 ///     are eaten while `'0'..='9'`, `'-'`, `'='`, and (in scheme 1) `MS_PLAIN_PUNCT` pass through;
@@ -185,7 +185,8 @@ pub fn may_eat(cfg: &ClientConfig, composing: bool, window: bool, k: Key) -> boo
         return false;
     };
     if cfg.key_scheme == 3 {
-        return k.modifiers == 0 && (ch.is_ascii_lowercase() || matches!(ch, ',' | '.' | '\'' | '[' | ']'));
+        return (k.modifiers == 0 && (ch.is_ascii_lowercase() || matches!(ch, ',' | '.' | '\'' | '[' | ']')))
+            || (cfg.english && k.modifiers == MOD_SHIFT && ch.is_ascii_alphabetic());
     }
     let ms = cfg.key_scheme == 1;
     let eten = cfg.layout == 1;
@@ -475,8 +476,8 @@ mod tests {
     }
 
     #[test]
-    fn liu_idle_only_intercepts_unmodified_roots() {
-        let cfg = cfg(3);
+    fn liu_idle_only_intercepts_unmodified_roots_when_english_is_off() {
+        let cfg = ClientConfig { english: false, ..cfg(3) };
         for vk in (0x41..=0x5A).chain([0xBC, 0xBE, 0xDE, 0xDB, 0xDD]) {
             let root = key(vk, plain());
             assert!(may_eat(&cfg, false, false, root));
@@ -487,6 +488,23 @@ mod tests {
         }
         for k in [key(0x31, plain()), key(0x20, plain()), key(0xBA, plain()), Key { kind: KIND_CHAR, ch: u32::MAX, modifiers: 0 }] {
             assert!(!may_eat(&cfg, false, false, k));
+        }
+    }
+
+    #[test]
+    fn liu_idle_intercepts_shift_letters_when_english_is_on() {
+        let cfg = ClientConfig { english: true, layout: 1, abbreviation: true, ..cfg(3) };
+        let shift = Mods { shift: true, ..plain() };
+        for vk in 0x41..=0x5A {
+            let shifted = key(vk, shift);
+            assert!(may_eat(&cfg, false, false, shifted));
+            assert!(may_eat_either(shifted));
+            for extra in [MOD_CONTROL, MOD_CAPS] {
+                assert!(!may_eat(&cfg, false, false, Key { modifiers: MOD_SHIFT | extra, ..shifted }));
+            }
+        }
+        for vk in [0x20, 0x32, 0xBD, 0xBE] {
+            assert!(!may_eat(&cfg, false, false, key(vk, shift)));
         }
     }
 
