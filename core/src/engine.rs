@@ -4109,7 +4109,17 @@ impl Engine {
 
     /// Install a Liu code table without switching keyboard schemes.
     pub fn set_liu_table(&mut self, table: Arc<LiuTable>) {
-        self.liu = Some(LiuComposer::new(table));
+        let weights = Arc::new(table.build_prefix_weights(|w| self.lex.best_word_score(w)));
+        self.liu = Some(LiuComposer::with_prefix_weights(table, weights));
+    }
+
+    /// 31-key conditional probability distribution for the next Boshiamy root key given current preedit.
+    pub fn liu_next_key_weights(&self) -> [f32; crate::liu::LIU_ROOT_KEY_COUNT] {
+        if let (3, Some(liu)) = (self.key_scheme, &self.liu) {
+            liu.next_key_weights()
+        } else {
+            [0.0; crate::liu::LIU_ROOT_KEY_COUNT]
+        }
     }
 
     /// The key scheme (docs/spec/keys-and-composition.md §4.1, the `m` rows; default 0): 0 the rules as they are, 1 the Microsoft Zhuyin habits of the Windows text service, 2 the rules of
@@ -5887,6 +5897,10 @@ impl Engine {
     }
 
     pub fn key(&mut self, k: Key) -> Result<Output, EngineError> {
+        self.key_with_touch(k, None)
+    }
+
+    pub fn key_with_touch(&mut self, k: Key, touch: Option<crate::liu::TouchHint>) -> Result<Output, EngineError> {
         if let (3, Some(liu)) = (self.key_scheme, &mut self.liu) {
             let model = &self.tinylm;
             let lex = &self.lex;
@@ -5910,7 +5924,7 @@ impl Engine {
                 }
                 bonuses
             };
-            let step = liu.key_full(
+            let step = liu.key_full_with_touch(
                 &k,
                 &self.left_full,
                 score_batch,
@@ -5918,6 +5932,7 @@ impl Engine {
                 |w| self.auto_table.as_ref().is_some_and(|t| t.has(w)),
                 |w| lex.has_word(w),
                 |p| lex.words_with_prefix(p, 64),
+                touch,
             );
             return Ok(liu.output(step.handled, step.commit));
         }

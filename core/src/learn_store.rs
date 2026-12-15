@@ -34,7 +34,7 @@ use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 #[cfg(unix)]
 use std::io::{ErrorKind, Read, Write};
-#[cfg(unix)]
+#[cfg(target_vendor = "apple")]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -83,6 +83,7 @@ compile_error!("learn_store.rs has <fcntl.h> values only for macOS, x86_64 Linux
 #[cfg(unix)]
 extern "C" {
     fn geteuid() -> u32;
+    #[cfg(target_vendor = "apple")]
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 

@@ -1,6 +1,7 @@
 package com.shanjie.ime
 
 import kotlin.math.abs
+import kotlin.math.hypot
 
 enum class KeyboardMode {
     ALPHA,
@@ -20,7 +21,7 @@ data class KeyboardDimensions(
 )
 
 sealed interface KeyAction {
-    data class CharKey(val ch: Char) : KeyAction
+    data class CharKey(val ch: Char, val altCh: Char? = null, val altRatio: Float = 0f) : KeyAction
     data class DirectChar(val ch: Char) : KeyAction
     data object Shift : KeyAction
     data object Backspace : KeyAction
@@ -44,6 +45,12 @@ data class KeySpec(
     fun contains(x: Float, y: Float): Boolean =
         x >= left && x < right && y >= top && y < bottom
 }
+
+data class TouchHit(
+    val key: KeySpec,
+    val altChar: Char? = null,
+    val altRatio: Float = 0f,
+)
 
 object KeyboardLayout {
     private val alphaRow1 = listOf('q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p')
@@ -195,15 +202,120 @@ object KeyboardLayout {
         return result
     }
 
-    fun hitTest(keys: List<KeySpec>, x: Float, y: Float): KeySpec? {
+    const val LIU_ROOT_KEYS = "abcdefghijklmnopqrstuvwxyz,.'[]"
+    private const val MAX_HITBOX_BOOST = 0.35f
+    private const val DEAD_CENTER_RATIO = 0.25f
+    private const val AMBIGUOUS_ZONE_RATIO = 0.30f
+    private const val ALT_RATIO_MIN = 0.45f
+
+    fun rootKeyIndex(ch: Char): Int = LIU_ROOT_KEYS.indexOf(ch.lowercaseChar())
+
+    fun hitTest(keys: List<KeySpec>, x: Float, y: Float): KeySpec? =
+        hitTestWithTouch(keys, x, y, null)?.key
+
+    fun hitTestWithTouch(
+        keys: List<KeySpec>,
+        x: Float,
+        y: Float,
+        nextKeyWeights: FloatArray? = null,
+    ): TouchHit? {
         if (keys.isEmpty()) return null
-        keys.firstOrNull { it.contains(x, y) }?.let { return it }
-        return keys.minByOrNull { k ->
+        val geo = keys.firstOrNull { it.contains(x, y) } ?: keys.minByOrNull { k ->
             val cx = (k.left + k.right) * 0.5f
             val cy = (k.top + k.bottom) * 0.5f
             val dx = x - cx
             val dy = y - cy
             dx * dx + dy * dy
+        } ?: return null
+
+        val hasWeights = nextKeyWeights != null &&
+            nextKeyWeights.size == LIU_ROOT_KEYS.length &&
+            nextKeyWeights.any { it > 0f }
+
+        val primary = if (hasWeights && geo.action is KeyAction.CharKey) {
+            applyDynamicHitbox(keys, geo, x, y, nextKeyWeights!!)
+        } else {
+            geo
         }
+
+        val pAction = primary.action
+        if (pAction !is KeyAction.CharKey) {
+            return TouchHit(primary)
+        }
+        val pw = (primary.right - primary.left).coerceAtLeast(1f)
+        val ph = (primary.bottom - primary.top).coerceAtLeast(1f)
+        val pcx = (primary.left + primary.right) * 0.5f
+        val pcy = (primary.top + primary.bottom) * 0.5f
+        val normDist = hypot((x - pcx) / pw, (y - pcy) / ph)
+        if (normDist <= AMBIGUOUS_ZONE_RATIO) {
+            return TouchHit(primary)
+        }
+
+        val dPrimary = hypot(x - pcx, y - pcy)
+        var bestAltChar: Char? = null
+        var bestAltDist = Float.MAX_VALUE
+        for (k in keys) {
+            if (k === primary) continue
+            val act = k.action as? KeyAction.CharKey ?: continue
+            if (act.ch.lowercaseChar() == pAction.ch.lowercaseChar()) continue
+            val cx = (k.left + k.right) * 0.5f
+            val cy = (k.top + k.bottom) * 0.5f
+            val d = hypot(x - cx, y - cy)
+            if (d < bestAltDist) {
+                bestAltDist = d
+                bestAltChar = act.ch
+            }
+        }
+        if (bestAltChar != null && bestAltDist > 0f && bestAltDist <= pw * 1.45f) {
+            val ratio = (dPrimary / bestAltDist).coerceIn(0f, 1f)
+            if (ratio >= ALT_RATIO_MIN) {
+                return TouchHit(primary, altChar = bestAltChar, altRatio = ratio)
+            }
+        }
+        return TouchHit(primary)
+    }
+
+    private fun applyDynamicHitbox(
+        keys: List<KeySpec>,
+        geo: KeySpec,
+        x: Float,
+        y: Float,
+        weights: FloatArray,
+    ): KeySpec {
+        val gw = (geo.right - geo.left).coerceAtLeast(1f)
+        val gh = (geo.bottom - geo.top).coerceAtLeast(1f)
+        val gcx = (geo.left + geo.right) * 0.5f
+        val gcy = (geo.top + geo.bottom) * 0.5f
+        val geoChar = (geo.action as? KeyAction.CharKey)?.ch ?: return geo
+        val geoIdx = rootKeyIndex(geoChar)
+        val geoWeight = if (geoIdx >= 0) weights[geoIdx].coerceIn(0f, 1f) else 0f
+
+        val inDeadCenter = abs(x - gcx) <= gw * DEAD_CENTER_RATIO && abs(y - gcy) <= gh * DEAD_CENTER_RATIO
+        // Never override a deliberate dead-center tap on a legal continuation key.
+        if (inDeadCenter && geoWeight > 0f) {
+            return geo
+        }
+
+        var bestKey = geo
+        var bestEffDist = hypot(x - gcx, y - gcy) - gw * MAX_HITBOX_BOOST * geoWeight
+        val maxReach = gw * 1.25f
+
+        for (k in keys) {
+            val act = k.action as? KeyAction.CharKey ?: continue
+            val idx = rootKeyIndex(act.ch)
+            if (idx < 0) continue
+            val w = weights[idx].coerceIn(0f, 1f)
+            if (w <= 0f) continue
+            val cx = (k.left + k.right) * 0.5f
+            val cy = (k.top + k.bottom) * 0.5f
+            val rawDist = hypot(x - cx, y - cy)
+            if (rawDist > maxReach) continue
+            val effDist = rawDist - gw * MAX_HITBOX_BOOST * w
+            if (effDist < bestEffDist) {
+                bestEffDist = effDist
+                bestKey = k
+            }
+        }
+        return bestKey
     }
 }

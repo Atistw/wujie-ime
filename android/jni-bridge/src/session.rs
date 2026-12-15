@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use core::engine::{Engine, EngineError, Key, KeyKind, Layout, ResetMode, PACK_ALL};
-use core::liu::LiuTable;
+use core::liu::{LiuTable, TouchHint, LIU_ROOT_KEY_COUNT};
 
 /// Key scheme 3 = Boshiamy (嘸蝦米).
 pub const KEY_SCHEME_LIU: u32 = 3;
@@ -111,6 +111,17 @@ impl LiuSession {
 
     /// Send one key event. `kind` uses `KeyKind` ABI codes (1 = Char, 2 = Space, 3 = Enter, 4 = Backspace, ...).
     pub fn key(&mut self, kind: u32, ch: u32) -> Result<SessionOutput, SessionError> {
+        self.key_with_touch(kind, ch, 0, 0.0)
+    }
+
+    /// Send one key event with optional touch-ambiguity neighbor key (`alt_ch == 0` disables touch rescue).
+    pub fn key_with_touch(
+        &mut self,
+        kind: u32,
+        ch: u32,
+        alt_ch: u32,
+        alt_ratio: f32,
+    ) -> Result<SessionOutput, SessionError> {
         let kind = KeyKind::from_code(kind).ok_or(SessionError::InvalidKey)?;
         let ch = if matches!(kind, KeyKind::Char | KeyKind::Keypad) {
             char::from_u32(ch).ok_or(SessionError::InvalidKey)?
@@ -120,11 +131,21 @@ impl LiuSession {
         if kind == KeyKind::Keypad && !matches!(ch, '0'..='9' | '.' | '+' | '-' | '*' | '/' | '=') {
             return Err(SessionError::InvalidKey);
         }
-        let out = self.engine.key(Key { kind, ch, modifiers: 0 })?;
+        let touch = if kind == KeyKind::Char && alt_ch != 0 && alt_ratio.is_finite() && alt_ratio > 0.0 {
+            char::from_u32(alt_ch).map(|c| TouchHint { alt_ch: c, alt_ratio })
+        } else {
+            None
+        };
+        let out = self.engine.key_with_touch(Key { kind, ch, modifiers: 0 }, touch)?;
         if out.preedit.is_empty() {
             self.engine.set_left_context("");
         }
         Ok(SessionOutput::from(out))
+    }
+
+    /// Return the 31-key conditional probability array for the next Boshiamy root key given current preedit.
+    pub fn next_key_weights(&self) -> [f32; LIU_ROOT_KEY_COUNT] {
+        self.engine.liu_next_key_weights()
     }
 
     /// Pick candidate at 0-based `index` from the current candidate page.

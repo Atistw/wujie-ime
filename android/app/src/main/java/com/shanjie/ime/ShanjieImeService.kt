@@ -269,5 +269,11 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     override fun onUiStateChanged(state: UiState) {
         candidateBar?.render(state)
         keyboardView?.updateMode(state.mode, state.shifted)
+        val weights = if (state.preedit.isNotEmpty() && state.mode == KeyboardMode.ALPHA && !state.shifted) {
+            nativeEngine?.nextKeyWeights()
+        } else {
+            null
+        }
+        keyboardView?.updateNextKeyWeights(weights)
     }
 }

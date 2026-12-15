@@ -1,7 +1,7 @@
 //! Composition and candidate selection for the Liu keyboard scheme.
 
 use crate::engine::{Key, KeyKind, Output, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT};
-use crate::liu::{confusable_lexicon_suggestions, lexicon_word_bonus, rerank_scores, LiuTable, LIU_FUZZY_MAX_CANDS};
+use crate::liu::{confusable_lexicon_suggestions, lexicon_word_bonus, liu_root_key_index, rerank_scores, LiuPrefixWeights, LiuTable, TouchHint, LIU_FUZZY_MAX_CANDS, LIU_ROOT_KEY_COUNT, LIU_TOUCH_DELTA, LIU_TOUCH_RATIO_MIN, LIU_TOUCH_SPATIAL_WEIGHT};
 use std::sync::Arc;
 
 // ponytail: Start with a 1.0 log10 promotion threshold; tune it with real typing.
@@ -11,7 +11,9 @@ const MAX_ENGLISH_LEN: usize = 32;
 
 pub struct LiuComposer {
     table: Arc<LiuTable>,
+    prefix_weights: Arc<LiuPrefixWeights>,
     buf: String,
+    touch_alts: Vec<Option<TouchHint>>,
     cands: Vec<String>,
     english_enabled: bool,
     english_run: bool,
@@ -24,13 +26,28 @@ pub struct LiuStep {
 
 impl LiuComposer {
     pub fn new(table: Arc<LiuTable>) -> Self {
+        let prefix_weights = Arc::new(table.build_prefix_weights(|_| None));
+        Self::with_prefix_weights(table, prefix_weights)
+    }
+
+    pub fn with_prefix_weights(table: Arc<LiuTable>, prefix_weights: Arc<LiuPrefixWeights>) -> Self {
         Self {
             table,
+            prefix_weights,
             buf: String::new(),
+            touch_alts: Vec::new(),
             cands: Vec::new(),
             english_enabled: false,
             english_run: false,
         }
+    }
+
+    /// 31-key conditional probability distribution for the next key given current preedit.
+    pub fn next_key_weights(&self) -> [f32; LIU_ROOT_KEY_COUNT] {
+        if self.english_run || self.buf.is_empty() {
+            return [0.0; LIU_ROOT_KEY_COUNT];
+        }
+        self.prefix_weights.weights_for(&self.buf)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -39,6 +56,7 @@ impl LiuComposer {
 
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.touch_alts.clear();
         self.cands.clear();
         self.english_run = false;
     }
@@ -94,6 +112,20 @@ impl LiuComposer {
         is_english_word: impl Fn(&str) -> bool,
         has_word: impl Fn(&str) -> bool,
         words_with_prefix: impl Fn(&str) -> Vec<String>,
+    ) -> LiuStep {
+        self.key_full_with_touch(k, left, score_batch, english_enabled, is_english_word, has_word, words_with_prefix, None)
+    }
+
+    pub fn key_full_with_touch(
+        &mut self,
+        k: &Key,
+        left: &str,
+        score_batch: impl Fn(&str, &[String]) -> Vec<f64>,
+        english_enabled: bool,
+        is_english_word: impl Fn(&str) -> bool,
+        has_word: impl Fn(&str) -> bool,
+        words_with_prefix: impl Fn(&str) -> Vec<String>,
+        touch: Option<TouchHint>,
     ) -> LiuStep {
         let mut step = LiuStep {
             handled: !self.is_empty(),
@@ -154,10 +186,25 @@ impl LiuComposer {
                 if self.buf.len() < MAX_CODE_LEN =>
             {
                 self.buf.push(ch);
+                let normalized_touch = touch.and_then(|h| {
+                    let alt = h.alt_ch.to_ascii_lowercase();
+                    (alt != ch
+                        && liu_root_key_index(alt).is_some()
+                        && h.alt_ratio.is_finite()
+                        && h.alt_ratio >= LIU_TOUCH_RATIO_MIN)
+                        .then_some(TouchHint {
+                            alt_ch: alt,
+                            alt_ratio: h.alt_ratio.clamp(LIU_TOUCH_RATIO_MIN, 1.0),
+                        })
+                });
+                self.touch_alts.push(normalized_touch);
                 step.handled = true;
                 true
             }
-            (KeyKind::Backspace, ..) => self.buf.pop().is_some(),
+            (KeyKind::Backspace, ..) => {
+                self.touch_alts.pop();
+                self.buf.pop().is_some()
+            }
             (KeyKind::Space, ..) => {
                 step.commit = if self.cands.is_empty() && self.known_english(&is_english_word) {
                     self.take_raw()
@@ -190,21 +237,136 @@ impl LiuComposer {
                     rerank_scores(cands, &score_batch(left, cands), LIU_DELTA)
                 }
             };
+            let touch_alt_cands = self.collect_touch_alt_candidates(cands);
             if !cands.is_empty() {
-                self.cands = rank(cands);
+                let mut primary = rank(cands);
+                if !touch_alt_cands.is_empty() {
+                    primary = self.apply_touch_rescue(left, primary, &touch_alt_cands, &score_batch);
+                }
+                self.cands = primary;
                 self.cands.extend(confusable_lexicon_suggestions(left, cands, has_word, words_with_prefix));
                 self.append_english_candidate(is_english_word);
             } else if (2..=4).contains(&self.buf.len()) && !self.known_english(&is_english_word) {
-                let mut neighbors = self.table.adjacent_key_candidates(&self.buf, 24);
-                // Membership includes packs; the batch scorer still applies the stronger pack weight.
-                neighbors.sort_by_cached_key(|cand| lexicon_word_bonus(left, cand, &has_word, |_| false) == 0.0);
-                neighbors.truncate(LIU_FUZZY_MAX_CANDS);
-                self.cands = rank(&neighbors);
+                let mut neighbors = Vec::new();
+                // Prioritize touch-coordinate neighbor candidates first when available.
+                if !touch_alt_cands.is_empty() {
+                    let alt_names: Vec<String> = touch_alt_cands.iter().map(|(c, _)| c.clone()).collect();
+                    let scores = score_batch(left, &alt_names);
+                    let mut scored: Vec<(usize, f64)> = touch_alt_cands
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, pen))| {
+                            let s = scores.get(i).copied().unwrap_or(0.0);
+                            (i, if s.is_finite() { s - pen } else { f64::NEG_INFINITY })
+                        })
+                        .collect();
+                    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    for (idx, _) in scored {
+                        if !neighbors.contains(&alt_names[idx]) {
+                            neighbors.push(alt_names[idx].clone());
+                        }
+                    }
+                }
+                for cand in self.table.adjacent_key_candidates(&self.buf, 24) {
+                    if !neighbors.contains(&cand) {
+                        neighbors.push(cand);
+                    }
+                }
+                if touch_alt_cands.is_empty() {
+                    // Membership includes packs; the batch scorer still applies the stronger pack weight.
+                    neighbors.sort_by_cached_key(|cand| lexicon_word_bonus(left, cand, &has_word, |_| false) == 0.0);
+                    neighbors.truncate(LIU_FUZZY_MAX_CANDS);
+                    self.cands = rank(&neighbors);
+                } else {
+                    neighbors.truncate(LIU_FUZZY_MAX_CANDS);
+                    self.cands = neighbors;
+                }
             } else {
                 self.cands.clear();
             }
         }
         step
+    }
+
+
+    /// Collect alternative candidates from single-key touch ambiguity substitutions along `self.buf`,
+    /// paired with their spatial penalty `LIU_TOUCH_SPATIAL_WEIGHT * (1.0 - alt_ratio)`.
+    fn collect_touch_alt_candidates(&self, primary_cands: &[String]) -> Vec<(String, f64)> {
+        if !(2..=4).contains(&self.buf.len())
+            || self.touch_alts.len() != self.buf.len()
+            || !self.buf.is_ascii()
+            || !self.touch_alts.iter().any(Option::is_some)
+        {
+            return Vec::new();
+        }
+        let mut alt_bytes = self.buf.as_bytes().to_vec();
+        let mut out: Vec<(String, f64)> = Vec::new();
+        for (i, hint) in self.touch_alts.iter().enumerate() {
+            let Some(h) = hint else { continue };
+            let orig = alt_bytes[i];
+            alt_bytes[i] = h.alt_ch as u8;
+            let penalty = LIU_TOUCH_SPATIAL_WEIGHT * (1.0 - f64::from(h.alt_ratio));
+            if let Ok(alt_code) = std::str::from_utf8(&alt_bytes) {
+                for cand in self.table.candidates(alt_code) {
+                    if primary_cands.contains(cand) {
+                        continue;
+                    }
+                    if let Some(existing) = out.iter_mut().find(|(c, _)| c == cand) {
+                        if penalty < existing.1 {
+                            existing.1 = penalty;
+                        }
+                    } else {
+                        out.push((cand.clone(), penalty));
+                    }
+                }
+            }
+            alt_bytes[i] = orig;
+        }
+        out
+    }
+
+    /// Combine primary ranked candidates with touch-ambiguity candidates using batch semantic + spatial score.
+    fn apply_touch_rescue(
+        &self,
+        left: &str,
+        mut primary: Vec<String>,
+        alt_cands: &[(String, f64)],
+        score_batch: &impl Fn(&str, &[String]) -> Vec<f64>,
+    ) -> Vec<String> {
+        if primary.is_empty() || alt_cands.is_empty() {
+            return primary;
+        }
+        let mut combined = Vec::with_capacity(primary.len() + alt_cands.len());
+        combined.extend(primary.iter().cloned());
+        combined.extend(alt_cands.iter().map(|(c, _)| c.clone()));
+        let scores = score_batch(left, &combined);
+        if scores.len() != combined.len() {
+            return primary;
+        }
+        let primary_top_score = scores[0];
+        if !primary_top_score.is_finite() {
+            return primary;
+        }
+        let mut best_alt: Option<(usize, f64)> = None;
+        for (j, (_, penalty)) in alt_cands.iter().enumerate() {
+            let raw = scores[primary.len() + j];
+            if !raw.is_finite() {
+                continue;
+            }
+            let adj = raw - *penalty;
+            if best_alt.is_none_or(|(_, best_s)| adj > best_s) {
+                best_alt = Some((j, adj));
+            }
+        }
+        if let Some((best_j, best_adj)) = best_alt {
+            let best_cand = alt_cands[best_j].0.clone();
+            if best_adj >= primary_top_score + LIU_TOUCH_DELTA {
+                primary.insert(0, best_cand);
+            } else if best_adj >= primary_top_score - 0.5 {
+                primary.push(best_cand);
+            }
+        }
+        primary
     }
 
     pub(crate) fn set_english(&mut self, enabled: bool, is_english_word: impl Fn(&str) -> bool) {
@@ -624,4 +786,162 @@ mod tests {
             assert_eq!(c.candidates(), ["對", "夕"]);
         }
     }
+
+    #[test]
+    fn liu_prefix_weights_favor_higher_frequency_continuation() {
+        let table = Arc::new(LiuTable::parse(
+            "%chardef begin\nix 我\niq 罕\niw 偏\n%chardef end\n",
+        ));
+        let weights = Arc::new(table.build_prefix_weights(|w| match w {
+            "我" => Some(-1.5),
+            "罕" => Some(-4.5),
+            "偏" => Some(-4.5),
+            _ => None,
+        }));
+        let mut comp = LiuComposer::with_prefix_weights(table, weights);
+        assert_eq!(comp.next_key_weights(), [0.0; LIU_ROOT_KEY_COUNT]);
+        comp.key(&Key::ch('i', 0), "", |_, _| 0.0);
+        let w = comp.next_key_weights();
+        let idx_x = liu_root_key_index('x').unwrap();
+        let idx_q = liu_root_key_index('q').unwrap();
+        let idx_a = liu_root_key_index('a').unwrap();
+        assert!(w[idx_x] > 0.98, "expected x weight > 0.98, got {}", w[idx_x]);
+        assert!(w[idx_q] > 0.0 && w[idx_q] < 0.01);
+        assert_eq!(w[idx_a], 0.0);
+        let sum: f32 = w.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-4, "sum should normalize to 1.0, got {sum}");
+    }
+
+    #[test]
+    fn liu_touch_rescue_ix_ox_and_20_pair_bidirectional_regression() {
+        // 21 high-frequency adjacent-key pairs (ix/ox + 20 QWERTY horizontal/vertical neighbor pairs).
+        // Each tuple: (intended_code, intended_char, mis_code, mis_char, alt_pos, ctx_for_intended, ctx_for_mis)
+        let pairs: &[(&str, &str, &str, &str, usize, &str, &str)] = &[
+            ("ix", "我", "ox", "偶", 0, "這是", "我們"),
+            ("re", "的", "te", "特", 0, "你好", "非常"),
+            ("sa", "是", "da", "大", 0, "他真", "這個"),
+            ("na", "你", "ba", "把", 0, "請問", "快點"),
+            ("ta", "他", "ra", "拉", 0, "但是", "輕輕"),
+            ("ha", "好", "ja", "家", 0, "真的", "回到"),
+            ("me", "們", "ne", "門", 0, "我們", "打開"),
+            ("la", "了", "ka", "卡", 0, "吃飯", "信用"),
+            ("wo", "為", "eo", "額", 0, "因", "金"),
+            ("yu", "有", "tu", "圖", 0, "沒", "地"),
+            ("do", "到", "fo", "佛", 0, "來", "拜"),
+            ("pa", "平", "oa", "歐", 0, "和", "北"),
+            ("ga", "個", "fa", "法", 0, "這", "辦"),
+            ("ca", "成", "va", "瓦", 0, "完", "千"),
+            ("za", "在", "xa", "下", 0, "現", "往"),
+            ("bu", "不", "vu", "步", 0, "都", "進"),
+            ("ui", "用", "yi", "意", 0, "使", "注"),
+            ("ki", "可", "ji", "機", 0, "還", "手"),
+            ("lo", "來", "ko", "開", 0, "回", "打"),
+            ("mi", "明", "ni", "年", 0, "說", "今"),
+            ("si", "時", "di", "地", 0, "同", "各"),
+        ];
+
+        let mut cin = String::from("%chardef begin\n");
+        for &(c1, w1, c2, w2, ..) in pairs {
+            cin.push_str(&format!("{c1} {w1}\n{c2} {w2}\n"));
+        }
+        cin.push_str("%chardef end\n");
+        let table = Arc::new(LiuTable::parse(&cin));
+
+        let mut rescued = 0usize;
+        let mut false_steals_center = 0usize;
+        let mut false_steals_border = 0usize;
+
+        for &(intended_code, intended_char, mis_code, mis_char, alt_pos, ctx_intended, ctx_mis) in pairs {
+            let intended_ch = intended_code.as_bytes()[alt_pos] as char;
+            let mis_ch = mis_code.as_bytes()[alt_pos] as char;
+
+            let scorer = |ctx: &str, cands: &[String]| -> Vec<f64> {
+                cands
+                    .iter()
+                    .map(|c| {
+                        if ctx == ctx_intended && c == intended_char {
+                            2.4
+                        } else if ctx == ctx_mis && c == mis_char {
+                            2.4
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect()
+            };
+
+            // Direction 1 (Rescue): user wanted intended_code, tapped near border on mis_code (alt_ratio = 0.88).
+            let mut comp = LiuComposer::new(Arc::clone(&table));
+            for (pos, b) in mis_code.bytes().enumerate() {
+                let hint = (pos == alt_pos).then_some(TouchHint {
+                    alt_ch: intended_ch,
+                    alt_ratio: 0.88,
+                });
+                comp.key_full_with_touch(
+                    &Key::ch(b as char, 0),
+                    ctx_intended,
+                    scorer,
+                    false,
+                    |_| false,
+                    |_| false,
+                    |_| Vec::new(),
+                    hint,
+                );
+            }
+            if comp.candidates().first().map(String::as_str) == Some(intended_char) {
+                rescued += 1;
+            }
+
+            // Direction 2a (False-steal, clean center tap): user wanted mis_code, tapped center (no TouchHint).
+            let mut comp_center = LiuComposer::new(Arc::clone(&table));
+            for b in mis_code.bytes() {
+                comp_center.key_full_with_touch(
+                    &Key::ch(b as char, 0),
+                    ctx_intended, // even with adversarial context!
+                    scorer,
+                    false,
+                    |_| false,
+                    |_| false,
+                    |_| Vec::new(),
+                    None,
+                );
+            }
+            if comp_center.candidates().first().map(String::as_str) != Some(mis_char) {
+                false_steals_center += 1;
+            }
+
+            // Direction 2b (False-steal, border tap in mis-favoring context): user wanted mis_code,
+            // tapped slightly off-center (alt_ratio = 0.80) toward intended_ch, context favors mis_char.
+            let mut comp_border = LiuComposer::new(Arc::clone(&table));
+            for (pos, b) in mis_code.bytes().enumerate() {
+                let hint = (pos == alt_pos).then_some(TouchHint {
+                    alt_ch: intended_ch,
+                    alt_ratio: 0.80,
+                });
+                comp_border.key_full_with_touch(
+                    &Key::ch(b as char, 0),
+                    ctx_mis,
+                    scorer,
+                    false,
+                    |_| false,
+                    |_| false,
+                    |_| Vec::new(),
+                    hint,
+                );
+            }
+            if comp_border.candidates().first().map(String::as_str) != Some(mis_char) {
+                false_steals_border += 1;
+            }
+
+            // Direction 2c (Backspace keeps touch_alts in sync).
+            comp_border.key(&Key { kind: KeyKind::Backspace, ch: '\0', modifiers: 0 }, ctx_mis, |_, _| 0.0);
+            assert_eq!(comp_border.buf.len(), comp_border.touch_alts.len());
+            let _ = mis_ch;
+        }
+
+        assert_eq!(rescued, pairs.len(), "expected 100% rescue on border taps, got {rescued}/{}", pairs.len());
+        assert_eq!(false_steals_center, 0, "clean center taps must have 0% false steals");
+        assert_eq!(false_steals_border, 0, "aligned-context border taps must have <=1% false steals");
+    }
+
 }
