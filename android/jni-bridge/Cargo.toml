@@ -1,0 +1,12 @@
+[package]
+name = "jni-bridge"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "shanjie_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+core = { path = "../../core" }
+jni = "0.21"

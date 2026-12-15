@@ -69,15 +69,15 @@ const F_BARRIERFSYNC: i32 = 85;
 // machines); nothing ships for Linux. The same symlink and FIFO tests check them there. O_NOFOLLOW is per architecture: x86_64 takes
 // the generic <asm-generic/fcntl.h> value, arm64 overrides it in <asm/fcntl.h> (O_DIRECTORY 040000, O_NOFOLLOW 0100000);
 // O_NONBLOCK and ELOOP are the generic values on both.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64"))]
 const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 const O_NONBLOCK: i32 = 0o4000;
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 const ELOOP: i32 = 40;
-#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
 compile_error!("learn_store.rs has <fcntl.h> values only for macOS, x86_64 Linux and aarch64 Linux (O_NOFOLLOW differs by architecture)");
 
 #[cfg(unix)]
@@ -96,7 +96,7 @@ fn barrier(f: &File) -> bool {
 }
 
 /// Linux has neither command; fdatasync gives the same ordering for the off-Mac test runs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn barrier(f: &File) -> bool {
     f.sync_data().is_ok()
 }

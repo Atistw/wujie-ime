@@ -20,9 +20,9 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 
 /// `O_NONBLOCK`: opening a FIFO for reading must not wait for a writer (it is rejected right after, as not a regular file).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) const O_NONBLOCK: i32 = 0o4000;
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub(crate) const O_NONBLOCK: i32 = 0x0004; // macOS, iOS and the BSDs
 
 // <sys/mman.h>: PROT_READ and MAP_PRIVATE have the same values on macOS, iOS, BSDs, x86_64 Linux and aarch64 Linux (the generic values;
@@ -39,7 +39,7 @@ const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 /// silently pass the wrong constant). On a read-only `MAP_PRIVATE` file-backed mapping, `madvise(MADV_DONTNEED)` zaps PTEs immediately
 /// while clean pages stay in the kernel Page Cache and reload from the file on next read.
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "android"),
     any(
         target_arch = "x86_64",
         target_arch = "aarch64",
@@ -56,7 +56,7 @@ const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 const MADV_DONTNEED: i32 = 4;
 
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "android"),
     not(any(
         target_arch = "x86_64",
         target_arch = "aarch64",
@@ -76,18 +76,18 @@ compile_error!("verify MADV_DONTNEED ABI constant for this Linux target_arch");
 extern "C" {
     fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
 thread_local! {
     /// Test-only fault-injection flag: when set, the next `StagedMapped::seal()` simulates a remap failure (`MAP_FAILED` / `NULL`)
     /// so the map-new-first fallback path is exercised deterministically without UB.
     static INJECT_REMAP_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(all(test, not(target_os = "linux")))]
+#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
 fn take_remap_fail_for_test() -> bool {
     INJECT_REMAP_FAIL.with(|c| c.replace(false))
 }
@@ -256,7 +256,7 @@ pub(crate) struct StagedMapped {
     ptr: *mut c_void,
     len: usize,
     /// Apple/BSD: open file descriptor retained until `seal()` remaps the same inode and drops it.
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     file: std::fs::File,
     /// Windows: section handle retained until `seal()` maps a fresh view and closes it; the `File` handle is already closed.
     #[cfg(windows)]
@@ -292,13 +292,13 @@ impl StagedMapped {
         if ptr == MAP_FAILED || ptr.is_null() {
             return Err(MapError::Io);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             // Linux drops PTEs via `madvise(MADV_DONTNEED)` on the VMA, so the descriptor is closed immediately.
             drop(f);
             Ok(StagedMapped { ptr, len })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             Ok(StagedMapped { ptr, len, file: f })
         }
@@ -346,7 +346,7 @@ impl StagedMapped {
         let old_ptr = me.ptr;
         let len = me.len;
 
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         {
             // SAFETY: `me` is wrapped in `ManuallyDrop`, so moving `me.file` out via `ptr::read` takes unique ownership once;
             // `file` is dropped at the end of this block in both success and fallback paths.
@@ -373,7 +373,7 @@ impl StagedMapped {
             Mapped { ptr, len }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             // SAFETY: `old_ptr..old_ptr+len` is a valid read-only `MAP_PRIVATE` file-backed mapping;
             // `MADV_DONTNEED` zaps PTEs immediately while clean pages stay in the kernel Page Cache.
@@ -492,7 +492,7 @@ pub(crate) mod test_util {
     }
 
     /// Exact resident bytes (`Rss:`) for the VMA(s) overlapping `[ptr, ptr + len)` from `/proc/self/smaps`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn linux_vma_rss_bytes(ptr: *const u8, len: usize) -> u64 {
         let start = ptr as usize;
         let end = start + len;
@@ -771,7 +771,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[test]
     fn staged_mapped_remap_failure_keeps_old_mapping() {
         #[cfg(unix)]
@@ -923,7 +923,7 @@ mod tests {
             drop(mapped);
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let rss_before = test_util::linux_vma_rss_bytes(staged.as_ptr(), staged.len());
             assert!(rss_before >= (28 << 20), "Linux VMA Rss before seal expected >= 28 MiB, got {rss_before}");
@@ -954,7 +954,7 @@ mod tests {
             drop(mapped);
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android", windows)))]
         {
             let mapped = staged.seal();
             assert_eq!(crate::eval::sha256(&mapped), sha_before);
@@ -964,7 +964,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn assert_linux_zero_vmas_for(label: &str, filenames: &[&str]) {
         let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
         for line in maps.lines() {
@@ -997,7 +997,7 @@ mod tests {
                 bytes.len()
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let rss = test_util::linux_vma_rss_bytes(bytes.as_ptr(), bytes.len());
             let max_rss = (bytes.len() as u64 * 5) / 100;
@@ -1226,7 +1226,7 @@ mod tests {
     /// Per-loader residency & lazy-hash regression test across all 9 mapped assets on multi-MiB synthetic fixtures (runs on macOS, Linux, Windows CI).
     #[test]
     fn all_nine_loaders_drop_resident_pages_synthetic() {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
         {
             if std::env::var_os("SHANJIE_MMAP_RSS_CHILD").is_none() {
                 let exe = std::env::current_exe().expect("current_exe");
@@ -1323,7 +1323,7 @@ mod tests {
             crate::block_cache::resident_bytes() <= crate::block_cache::cap_bytes(),
             "BlockCache resident_bytes exceeded cap_bytes"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_linux_zero_vmas_for(
             "synth 7 block-cached assets",
             &[
@@ -1361,7 +1361,7 @@ mod tests {
         }
         let model_path = lm_dir.join("bigram.sjlm");
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
         {
             if std::env::var_os("SHANJIE_MMAP_RSS_CHILD").is_none() {
                 let exe = std::env::current_exe().expect("current_exe");
@@ -1433,7 +1433,7 @@ mod tests {
             crate::block_cache::resident_bytes() <= crate::block_cache::cap_bytes(),
             "BlockCache resident_bytes exceeded cap_bytes"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_linux_zero_vmas_for(
             "real 7 block-cached assets",
             &[
@@ -1454,9 +1454,9 @@ mod tests {
 
     #[cfg(unix)]
     fn unix_open_fd_count() -> usize {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let p = "/proc/self/fd";
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let p = "/dev/fd";
         std::fs::read_dir(p).unwrap().count()
     }
