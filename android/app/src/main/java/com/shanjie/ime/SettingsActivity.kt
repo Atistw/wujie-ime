@@ -1,6 +1,8 @@
 package com.shanjie.ime
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -28,6 +30,8 @@ import java.util.concurrent.Executors
 class SettingsActivity : Activity() {
     companion object {
         private const val REQ_PICK_CIN = 1001
+        private const val REQ_PICK_PHRASES = 1002
+        private const val REQ_MIC_PERMISSION = 1003
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -36,39 +40,81 @@ class SettingsActivity : Activity() {
     }
 
     private lateinit var tableStore: LiuTableStore
+    private lateinit var userPhraseStore: UserPhraseStore
     private lateinit var imeStatusText: TextView
     private lateinit var tableStatusText: TextView
     private lateinit var dataStatusText: TextView
+    private lateinit var phraseStatusText: TextView
+    private lateinit var phrasePreviewText: TextView
+    private lateinit var voiceStatusText: TextView
+    private lateinit var voicePermButton: Button
+    private lateinit var voiceModeButton: Button
+    private var awaitingSettingsVoiceDialog = false
+    private lateinit var phraseInput: EditText
+    private lateinit var testInput: EditText
     private lateinit var messageText: TextView
     private lateinit var importButton: Button
     private lateinit var clearButton: Button
     private lateinit var extractButton: Button
+    private lateinit var addPhraseButton: Button
+    private lateinit var importPhraseButton: Button
+    private lateinit var clearPhraseButton: Button
     private var busy = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         tableStore = LiuTableStore(filesDir)
+        userPhraseStore = UserPhraseStore(filesDir)
         setContentView(buildContentView())
         refreshStatus()
     }
 
     override fun onResume() {
         super.onResume()
+        if (awaitingSettingsVoiceDialog) {
+            awaitingSettingsVoiceDialog = false
+            val text = VoiceResultBus.consumeResult()
+            if (!text.isNullOrEmpty()) {
+                val preview = if (text.length > 16) text.take(16) + "…" else text
+                VoiceResultBus.lastDiagnostic = "系統語音視窗測試成功：「$preview」"
+                showMessage("系統語音視窗辨識成功：$text")
+                Toast.makeText(this, "語音測試成功：$text", Toast.LENGTH_LONG).show()
+                if (::testInput.isInitialized) {
+                    testInput.append(text)
+                }
+            }
+        }
         refreshStatus()
     }
 
     override fun onDestroy() {
+        settingsVoiceManager?.destroy()
         ioExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC_PERMISSION) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            showMessage(if (granted) "已取得麥克風權限，切回鍵盤即可點「語音」使用。" else "未授予麥克風權限。")
+            refreshStatus()
+        }
     }
 
     @Deprecated("Uses platform Activity result without AndroidX dependency")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQ_PICK_CIN && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
-            importCinFromUri(uri)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQ_PICK_CIN -> importCinFromUri(uri)
+            REQ_PICK_PHRASES -> importPhrasesFromUri(uri)
         }
     }
 
@@ -89,7 +135,7 @@ class SettingsActivity : Activity() {
             setTextColor(Color.parseColor("#1A1C1E"))
         }
         val subtitle = TextView(this).apply {
-            text = "純離線・零網路權限・核心引擎本地運算"
+            text = "零網路權限・支援藍牙鍵盤・聯想詞庫・簡繁切換・語音輸入"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setTextColor(Color.parseColor("#5F6368"))
             setPadding(0, dp(4), 0, dp(16))
@@ -101,9 +147,11 @@ class SettingsActivity : Activity() {
         imeStatusText = makeStatusRow()
         tableStatusText = makeStatusRow()
         dataStatusText = makeStatusRow()
+        phraseStatusText = makeStatusRow()
         statusCard.addView(imeStatusText)
         statusCard.addView(tableStatusText)
         statusCard.addView(dataStatusText)
+        statusCard.addView(phraseStatusText)
         root.addView(statusCard, cardParams())
 
         messageText = TextView(this).apply {
@@ -115,7 +163,7 @@ class SettingsActivity : Activity() {
         root.addView(messageText)
 
         importButton = makeButton("匯入 liu.cin 碼表（系統檔案挑選器）", primary = true) {
-            launchCinPicker()
+            launchFilePicker(REQ_PICK_CIN)
         }
         root.addView(importButton, buttonParams())
 
@@ -131,6 +179,106 @@ class SettingsActivity : Activity() {
         }
         root.addView(extractButton, buttonParams())
 
+        val phraseCard = makeCard()
+        val phraseTitle = TextView(this).apply {
+            text = "自訂聯想詞庫（打完一個字立即出現聯想詞）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1A1C1E"))
+            setPadding(0, 0, 0, dp(6))
+        }
+        val phraseHint = TextView(this).apply {
+            text = "輸入多個詞可用逗號、空白或換行分隔（例如：早安, 早餐, 早點）。自訂詞條會優先顯示於候選列最前面。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#5F6368"))
+            setPadding(0, 0, 0, dp(8))
+        }
+        phraseInput = EditText(this).apply {
+            hint = "輸入要加入的詞，例如：早安, 早餐, 早點"
+            minLines = 2
+            setBackgroundColor(Color.parseColor("#F8F9FA"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        phrasePreviewText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        addPhraseButton = makeButton("加入自訂詞庫", primary = true) {
+            addPhrasesFromInput()
+        }
+        importPhraseButton = makeButton("匯入自訂詞庫檔（.txt 每行一詞）", primary = false) {
+            launchFilePicker(REQ_PICK_PHRASES)
+        }
+        clearPhraseButton = makeButton("清除全部自訂詞庫", primary = false) {
+            userPhraseStore.clear()
+            showMessage("已清除自訂詞庫（內建常用詞庫仍會持續運作）。")
+            refreshStatus()
+        }
+
+        phraseCard.addView(phraseTitle)
+        phraseCard.addView(phraseHint)
+        phraseCard.addView(
+            phraseInput,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(8) },
+        )
+        phraseCard.addView(addPhraseButton, buttonParams())
+        phraseCard.addView(importPhraseButton, buttonParams())
+        phraseCard.addView(clearPhraseButton, buttonParams())
+        phraseCard.addView(phrasePreviewText)
+        root.addView(phraseCard, cardParams())
+
+        val voiceCard = makeCard()
+        val voiceTitle = TextView(this).apply {
+            text = "語音輸入診斷（聯想平板／補裝 Google 服務排查）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1A1C1E"))
+            setPadding(0, 0, 0, dp(6))
+        }
+        voiceStatusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#374151"))
+            setPadding(0, 0, 0, dp(8))
+        }
+        voicePermButton = makeButton("開啟麥克風權限（鍵盤內直接語音收音）", primary = false) {
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                showMessage("麥克風權限已開啟，直接點候選列右側「語音」即可使用。")
+            } else {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC_PERMISSION)
+            }
+        }
+        voiceModeButton = makeButton("語音模式：自動輪詢（點此改用系統語音視窗）", primary = false) {
+            val prefs = getSharedPreferences(ShanjieImeService.PREFS_NAME, MODE_PRIVATE)
+            val next = !prefs.getBoolean(ShanjieImeService.PREF_VOICE_USE_INTENT, ShanjieImeService.DEFAULT_VOICE_USE_INTENT)
+            prefs.edit().putBoolean(ShanjieImeService.PREF_VOICE_USE_INTENT, next).apply()
+            showMessage(
+                if (next) "已改為「直接開啟系統語音視窗」（聯想平板推薦）"
+                else "已改回「自動輪詢背景語音引擎」",
+            )
+            refreshStatus()
+        }
+        val voiceTestButton = makeButton("立即測試語音辨識（自動輪詢／3.5秒逾時降級）", primary = false) {
+            testVoiceFromSettings()
+        }
+        val voiceDialogTestButton = makeButton("直接測試系統語音視窗（繞過背景引擎限制）", primary = false) {
+            testSystemVoiceDialogFromSettings()
+        }
+        val playStoreVoiceButton = makeButton("前往 Play 商店安裝「Google 語音服務」", primary = false) {
+            openGoogleSpeechInPlayStore()
+        }
+        voiceCard.addView(voiceTitle)
+        voiceCard.addView(voiceStatusText)
+        voiceCard.addView(voicePermButton, buttonParams())
+        voiceCard.addView(voiceModeButton, buttonParams())
+        voiceCard.addView(voiceTestButton, buttonParams())
+        voiceCard.addView(voiceDialogTestButton, buttonParams())
+        voiceCard.addView(playStoreVoiceButton, buttonParams())
+        root.addView(voiceCard, cardParams())
+
         val enableBtn = makeButton("1. 前往系統啟用善解嘸蝦米輸入法", primary = false) {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
         }
@@ -143,7 +291,7 @@ class SettingsActivity : Activity() {
         root.addView(pickerBtn, buttonParams())
 
         val testLabel = TextView(this).apply {
-            text = "試打測試區（點下方輸入框驗證鍵盤與候選字）"
+            text = "試打測試區（點下方輸入框驗證鍵盤、聯想詞、簡體與貼上）"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#1A1C1E"))
@@ -151,28 +299,72 @@ class SettingsActivity : Activity() {
         }
         root.addView(testLabel)
 
-        val testInput = EditText(this).apply {
+        testInput = EditText(this).apply {
             hint = "點這裡開始試打善解嘸蝦米…"
             minLines = 3
             setBackgroundColor(Color.WHITE)
             setPadding(dp(12), dp(12), dp(12), dp(12))
         }
-        root.addView(testInput, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
+        root.addView(
+            testInput,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
 
         scroll.addView(root)
         return scroll
     }
 
-    private fun launchCinPicker() {
+    private fun launchFilePicker(requestCode: Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
         }
         @Suppress("DEPRECATION")
-        startActivityForResult(intent, REQ_PICK_CIN)
+        startActivityForResult(intent, requestCode)
+    }
+
+    private fun addPhrasesFromInput() {
+        val raw = phraseInput.text?.toString().orEmpty().trim()
+        if (raw.isEmpty()) {
+            showMessage("請先輸入至少一個兩字以上的詞條。")
+            return
+        }
+        val added = userPhraseStore.addPhrases(raw)
+        phraseInput.setText("")
+        if (added > 0) {
+            showMessage("已加入 $added 筆自訂詞條，切回鍵盤將自動套用。")
+            Toast.makeText(this, "已加入 $added 筆詞條", Toast.LENGTH_SHORT).show()
+        } else {
+            showMessage("沒有新詞條加入（請確認詞長至少 2 字且尚未重複）。")
+        }
+        refreshStatus()
+    }
+
+    private fun importPhrasesFromUri(uri: Uri) {
+        setBusy(true, "正在匯入自訂詞庫…")
+        ioExecutor.execute {
+            val result = runCatching {
+                val stream = contentResolver.openInputStream(uri)
+                    ?: error("無法讀取選取的檔案")
+                userPhraseStore.importFromStream(stream)
+            }
+            mainHandler.post {
+                setBusy(false, null)
+                result.fold(
+                    onSuccess = { added ->
+                        showMessage("詞庫匯入完成！新增 $added 筆自訂詞條，切回鍵盤將自動生效。")
+                        Toast.makeText(this, "新增 $added 筆詞條", Toast.LENGTH_SHORT).show()
+                    },
+                    onFailure = { err ->
+                        showMessage("詞庫匯入失敗：${err.message ?: "讀取錯誤"}")
+                    },
+                )
+                refreshStatus()
+            }
+        }
     }
 
     private fun importCinFromUri(uri: Uri) {
@@ -203,7 +395,7 @@ class SettingsActivity : Activity() {
                     },
                     onFailure = { err ->
                         showMessage("匯入失敗：${err.message ?: "讀取錯誤"}")
-                    }
+                    },
                 )
                 refreshStatus()
             }
@@ -229,7 +421,7 @@ class SettingsActivity : Activity() {
                     },
                     onFailure = { err ->
                         showMessage("資料包解壓失敗：${err.message ?: "未知錯誤"}")
-                    }
+                    },
                 )
                 refreshStatus()
             }
@@ -266,8 +458,104 @@ class SettingsActivity : Activity() {
         } else {
             "詞庫與語言模型：尚未解壓（首次啟用或按下方按鈕自動解壓）"
         }
+
+        val phrases = userPhraseStore.loadPhrases()
+        phraseStatusText.text = "自訂聯想詞庫：已儲存 ${phrases.size} 筆（另含內建常用詞庫）"
+        phrasePreviewText.text = if (phrases.isEmpty()) {
+            "目前尚無自訂詞條（內建已包含「早安、早餐、早點」等常用聯想詞）。"
+        } else {
+            val sample = phrases.take(12).joinToString("、")
+            val suffix = if (phrases.size > 12) " …共 ${phrases.size} 筆" else ""
+            "最近詞條：$sample$suffix"
+        }
+
+        val voiceCaps = VoiceInputManager.probeCapabilities(this)
+        voiceStatusText.text = voiceCaps.summaryLines().joinToString("\n")
+        voicePermButton.text = if (voiceCaps.hasMicPermission) {
+            "麥克風權限已開啟（可直接使用語音）"
+        } else {
+            "開啟麥克風權限（鍵盤內直接語音收音）"
+        }
+        val useSystemIntent = getSharedPreferences(ShanjieImeService.PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(ShanjieImeService.PREF_VOICE_USE_INTENT, ShanjieImeService.DEFAULT_VOICE_USE_INTENT)
+        voiceModeButton.text = if (useSystemIntent) {
+            "語音模式：直接開系統語音視窗（點此切回自動輪詢）"
+        } else {
+            "語音模式：自動輪詢（點此改為直接開系統語音視窗）"
+        }
+
         importButton.isEnabled = !busy
         extractButton.isEnabled = !busy
+        addPhraseButton.isEnabled = !busy
+        importPhraseButton.isEnabled = !busy
+        clearPhraseButton.isEnabled = !busy && phrases.isNotEmpty()
+    }
+
+    private var settingsVoiceManager: VoiceInputManager? = null
+
+    private fun testVoiceFromSettings() {
+        settingsVoiceManager?.destroy()
+        val mgr = VoiceInputManager(
+            context = this,
+            onListeningChanged = { active ->
+                mainHandler.post {
+                    if (active) showMessage("正在收音中，請開始說話…")
+                    refreshStatus()
+                }
+            },
+            onTextRecognized = { text ->
+                mainHandler.post {
+                    showMessage("語音測試成功：$text")
+                    refreshStatus()
+                }
+            },
+            onSwitchVoiceIme = { _, _ -> false },
+            onStatusMessage = { msg ->
+                mainHandler.post {
+                    if (msg.isNotEmpty()) showMessage("語音狀態：$msg")
+                    refreshStatus()
+                }
+            },
+        )
+        settingsVoiceManager = mgr
+        awaitingSettingsVoiceDialog = true
+        mgr.toggle(simplified = false)
+        refreshStatus()
+    }
+
+    private fun testSystemVoiceDialogFromSettings() {
+        settingsVoiceManager?.destroy()
+        val mgr = VoiceInputManager(
+            context = this,
+            onListeningChanged = { _ -> mainHandler.post { refreshStatus() } },
+            onTextRecognized = { text ->
+                mainHandler.post {
+                    showMessage("系統語音視窗測試成功：$text")
+                    refreshStatus()
+                }
+            },
+            onSwitchVoiceIme = { _, _ -> false },
+            onStatusMessage = { msg ->
+                mainHandler.post {
+                    if (msg.isNotEmpty()) showMessage("語音狀態：$msg")
+                    refreshStatus()
+                }
+            },
+        )
+        settingsVoiceManager = mgr
+        awaitingSettingsVoiceDialog = true
+        mgr.launchSystemVoiceDialog(simplified = false)
+        refreshStatus()
+    }
+
+    private fun openGoogleSpeechInPlayStore() {
+        val market = Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.google.android.tts"))
+        val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://play.google.com/store/apps/details?id=com.google.android.tts"))
+        runCatching { startActivity(market) }.onFailure {
+            runCatching { startActivity(web) }.onFailure {
+                showMessage("無法開啟 Play 商店，請手動在商店搜尋「Google 語音服務 (Speech Services by Google)」。")
+            }
+        }
     }
 
     private fun setBusy(isBusy: Boolean, statusMsg: String?) {
@@ -275,6 +563,9 @@ class SettingsActivity : Activity() {
         importButton.isEnabled = !isBusy
         clearButton.isEnabled = !isBusy && tableStore.isImported()
         extractButton.isEnabled = !isBusy
+        addPhraseButton.isEnabled = !isBusy
+        importPhraseButton.isEnabled = !isBusy
+        clearPhraseButton.isEnabled = !isBusy && userPhraseStore.loadPhrases().isNotEmpty()
         if (statusMsg != null) showMessage(statusMsg)
     }
 
@@ -315,12 +606,12 @@ class SettingsActivity : Activity() {
 
     private fun cardParams() = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT
+        LinearLayout.LayoutParams.WRAP_CONTENT,
     ).apply { bottomMargin = dp(12) }
 
     private fun buttonParams() = LinearLayout.LayoutParams(
         LinearLayout.LayoutParams.MATCH_PARENT,
-        dp(48)
+        dp(48),
     ).apply { bottomMargin = dp(10) }
 
     private fun dp(v: Int): Int =

@@ -1,5 +1,6 @@
 package com.shanjie.ime
 
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
@@ -24,6 +25,10 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         private const val TAG = "ShanjieIme"
         const val BUNDLE_VERSION = "and-002-v1"
         const val ACTION_OPEN_IMPORT_SETTINGS = "com.shanjie.ime.ACTION_IMPORT_LIU"
+        const val PREFS_NAME = "shanjie_ime_prefs"
+        private const val PREF_SIMPLIFIED = "simplified_output"
+        const val PREF_VOICE_USE_INTENT = "voice_use_system_intent"
+        const val DEFAULT_VOICE_USE_INTENT = true
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -33,30 +38,92 @@ class ShanjieImeService : InputMethodService(), ImeHost {
 
     private lateinit var controller: ImeController
     private lateinit var tableStore: LiuTableStore
+    private lateinit var userPhraseStore: UserPhraseStore
+    private lateinit var phrasePredictor: PhrasePredictor
+    private lateinit var voiceInputManager: VoiceInputManager
     private var rootContainer: LinearLayout? = null
     private var candidateBar: CandidateBarView? = null
+    private var hardwareCandidateBar: CandidateBarView? = null
     private var keyboardView: KeyboardCanvasView? = null
     private var nativeEngine: NativeImeEngine? = null
     private var loadedTableStamp: TableStamp? = null
+    private var loadedPhraseStamp: TableStamp? = null
+    private val handledHardwareKeys = HashSet<Int>()
+    private var hardwareInputActive: Boolean = false
+    private var forceSoftKeyboard: Boolean = false
+    private var inputSessionActive: Boolean = false
+    private var clearVoiceNoticeRunnable: Runnable? = null
+    private val pendingVoiceDeliveryRunnables = mutableListOf<Runnable>()
     private var lastInsetLeft: Int = 0
     private var lastInsetRight: Int = 0
     private var lastInsetBottom: Int = 0
+    @Volatile private var lexiconLoaded = false
     @Volatile private var loadingEngine = false
     @Volatile private var destroyed = false
 
     override fun onCreate() {
         super.onCreate()
         tableStore = LiuTableStore(filesDir)
-        controller = ImeController(this)
+        userPhraseStore = UserPhraseStore(filesDir)
+        phrasePredictor = PhrasePredictor(userPhrases = userPhraseStore.loadPhrases())
+        loadedPhraseStamp = userPhraseStore.stamp()
+        controller = ImeController(this, phrasePredictor)
+        voiceInputManager = VoiceInputManager(
+            context = this,
+            onListeningChanged = { active ->
+                mainHandler.post {
+                    if (!destroyed) controller.setVoiceListening(active)
+                }
+            },
+            onTextRecognized = { text ->
+                mainHandler.post {
+                    if (!destroyed) controller.onVoiceResult(text)
+                }
+            },
+            onSwitchVoiceIme = { imeId, subtypeHash -> switchToVoiceIme(imeId, subtypeHash) },
+            onStatusMessage = { msg -> showVoiceNotice(msg) },
+        )
+        VoiceResultBus.onProxyFinished = {
+            schedulePendingVoiceDelivery()
+        }
+        val savedSimplified = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getBoolean(PREF_SIMPLIFIED, false)
+        controller.setSimplified(savedSimplified)
         syncEngineWithTable()
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
 
+    override fun onEvaluateInputViewShown(): Boolean {
+        super.onEvaluateInputViewShown()
+        // Always allow showing the InputView so Bluetooth / physical keyboards reliably display
+        // the compact candidate bar (CandidateBarView) even on OEM ROMs (e.g. Lenovo ZUI)
+        // that suppress standalone CandidatesView windows.
+        return true
+    }
+
+    private fun isPhysicalKeyboardAttached(): Boolean {
+        val cfg = resources.configuration
+        return cfg.keyboard != Configuration.KEYBOARD_NOKEYS &&
+            cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+    }
+
+    private fun isCompactHardwareMode(): Boolean =
+        (hardwareInputActive || isPhysicalKeyboardAttached()) && !forceSoftKeyboard
+
+    private fun updateKeyboardVisibility() {
+        val compact = isCompactHardwareMode()
+        keyboardView?.visibility = if (compact) View.GONE else View.VISIBLE
+        candidateBar?.setCompactHardwareMode(compact)
+        applyContainerPadding()
+        rootContainer?.requestLayout()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        applyContainerPadding()
+        updateKeyboardVisibility()
         candidateBar?.refreshOrientation()
+        hardwareCandidateBar?.refreshOrientation()
         keyboardView?.refreshOrientation()
         rootContainer?.requestLayout()
     }
@@ -73,22 +140,49 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         ).toInt()
     }
 
+    private fun dpPx(dp: Float): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        dp,
+        resources.displayMetrics,
+    ).toInt()
+
     private fun applyContainerPadding() {
+        val extraBottom = if (isCompactHardwareMode()) dpPx(8f) else extraBottomBufferPx()
         rootContainer?.setPadding(
             lastInsetLeft,
             0,
             lastInsetRight,
-            lastInsetBottom + extraBottomBufferPx(),
+            lastInsetBottom + extraBottom,
         )
     }
 
-    override fun onCreateInputView(): View {
-        val bar = CandidateBarView(this).apply {
-            onCandidateClick = { idx -> controller.onCandidateClick(idx) }
-            onImportBannerClick = { controller.onImportBannerClick() }
+    private fun buildCandidateBar(): CandidateBarView = CandidateBarView(this).apply {
+        onCandidateClick = { idx -> controller.onCandidateClick(idx) }
+        onImportBannerClick = { controller.onImportBannerClick() }
+        onToggleEnglishMode = { controller.onToggleEnglishMode() }
+        onToggleSimplified = {
+            val enabled = controller.onToggleSimplified()
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_SIMPLIFIED, enabled)
+                .apply()
         }
+        onPasteClick = { controller.onPasteClick() }
+        onVoiceClick = { controller.onVoiceClick() }
+        onToggleSoftKeyboard = {
+            forceSoftKeyboard = true
+            hardwareInputActive = false
+            updateKeyboardVisibility()
+        }
+    }
+
+    override fun onCreateInputView(): View {
+        val bar = buildCandidateBar()
         val kb = KeyboardCanvasView(this).apply {
-            onKeyAction = { action -> controller.onKeyAction(action) }
+            onKeyAction = { action ->
+                hardwareInputActive = false
+                controller.onKeyAction(action)
+            }
             onGlobeLongPress = { controller.onGlobeLongPress() }
         }
         val container = LinearLayout(this).apply {
@@ -119,35 +213,179 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         candidateBar = bar
         keyboardView = kb
         rootContainer = container
-        applyContainerPadding()
+        updateKeyboardVisibility()
         onUiStateChanged(controller.currentState())
+        container.post { container.requestApplyInsets() }
         return container
+    }
+
+    override fun onCreateCandidatesView(): View {
+        val bar = buildCandidateBar()
+        hardwareCandidateBar = bar
+        bar.render(controller.currentState())
+        return bar
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        inputSessionActive = true
+        handledHardwareKeys.clear()
+        hardwareInputActive = isPhysicalKeyboardAttached()
+        forceSoftKeyboard = false
         controller.onReset()
+        if (!deliverPendingVoiceResult() && VoiceResultBus.peekResult() != null) {
+            schedulePendingVoiceDelivery()
+        }
+        syncUserPhrases()
         syncEngineWithTable()
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        applyContainerPadding()
+        inputSessionActive = true
+        updateKeyboardVisibility()
         candidateBar?.refreshOrientation()
+        hardwareCandidateBar?.refreshOrientation()
         keyboardView?.refreshOrientation()
+        setCandidatesViewShown(false)
+        if (!deliverPendingVoiceResult() && VoiceResultBus.peekResult() != null) {
+            schedulePendingVoiceDelivery()
+        }
+        syncUserPhrases()
         syncEngineWithTable()
     }
 
+    override fun onWindowShown() {
+        super.onWindowShown()
+        deliverPendingVoiceResult()
+    }
+
     override fun onFinishInput() {
+        inputSessionActive = false
+        handledHardwareKeys.clear()
+        hardwareInputActive = false
         controller.onReset()
+        setCandidatesViewShown(false)
         super.onFinishInput()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && event.action == KeyEvent.ACTION_DOWN && !event.isSystem) {
+            if (!hardwareInputActive && controller.currentState().preedit.isNotEmpty()) {
+                currentInputConnection?.setComposingText("", 1)
+            }
+            val wasCompact = isCompactHardwareMode()
+            hardwareInputActive = true
+            forceSoftKeyboard = false
+            if (!wasCompact) {
+                updateKeyboardVisibility()
+            }
+            val hasModifier = event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
+            val consumed = controller.onHardwareKeyDown(
+                keyCode = keyCode,
+                unicodeChar = event.unicodeChar,
+                isShiftPressed = event.isShiftPressed,
+                hasCtrlAltMeta = hasModifier,
+                isCtrlPressed = event.isCtrlPressed,
+            )
+            if (consumed) {
+                handledHardwareKeys.add(keyCode)
+                if (!isInputViewShown) {
+                    requestShowSelf(0)
+                }
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (handledHardwareKeys.remove(keyCode)) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     override fun onDestroy() {
         destroyed = true
+        cancelPendingVoiceDeliveries()
+        VoiceResultBus.onProxyFinished = null
+        voiceInputManager.destroy()
         initExecutor.shutdownNow()
         closeEngine()
         super.onDestroy()
+    }
+
+    private fun cancelPendingVoiceDeliveries() {
+        pendingVoiceDeliveryRunnables.forEach { mainHandler.removeCallbacks(it) }
+        pendingVoiceDeliveryRunnables.clear()
+    }
+
+    private fun schedulePendingVoiceDelivery() {
+        mainHandler.post {
+            if (destroyed) return@post
+            cancelPendingVoiceDeliveries()
+            if (deliverPendingVoiceResult()) return@post
+            val delays = longArrayOf(150L, 450L, 900L)
+            delays.forEach { delayMs ->
+                val r = Runnable {
+                    if (!destroyed && deliverPendingVoiceResult()) {
+                        cancelPendingVoiceDeliveries()
+                    }
+                }
+                pendingVoiceDeliveryRunnables.add(r)
+                mainHandler.postDelayed(r, delayMs)
+            }
+        }
+    }
+
+    private fun deliverPendingVoiceResult(): Boolean {
+        if (destroyed || VoiceResultBus.proxyActive || !inputSessionActive) return false
+        val pending = VoiceResultBus.peekResult() ?: return false
+        val ic = currentInputConnection ?: return false
+        val simplified = controller.currentState().simplified
+        val output = if (simplified) TraditionalToSimplified.convert(pending) else pending
+        val committed = runCatching { ic.commitText(output, 1) }.getOrDefault(false)
+        if (!committed) return false
+        VoiceResultBus.consumeResult()
+        controller.onVoiceCommittedExternally(pending)
+        val preview = if (output.length > 16) output.take(16) + "…" else output
+        VoiceResultBus.lastDiagnostic = "系統語音視窗已上字：「$preview」"
+        showVoiceNotice("語音已上字：$preview")
+        return true
+    }
+
+    private fun switchToVoiceIme(imeId: String, subtypeHashCode: Int): Boolean {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager ?: return false
+        val imi = imm.enabledInputMethodList.firstOrNull { it.id == imeId } ?: return false
+        var targetSubtype: android.view.inputmethod.InputMethodSubtype? = null
+        for (i in 0 until imi.subtypeCount) {
+            val sub = imi.getSubtypeAt(i)
+            if (sub.hashCode() == subtypeHashCode || sub.mode.equals("voice", ignoreCase = true)) {
+                targetSubtype = sub
+                if (sub.hashCode() == subtypeHashCode) break
+            }
+        }
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                switchInputMethod(imeId, targetSubtype)
+                true
+            } else {
+                @Suppress("DEPRECATION")
+                val token = window?.window?.attributes?.token ?: return false
+                @Suppress("DEPRECATION")
+                imm.setInputMethodAndSubtype(token, imeId, targetSubtype)
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    private fun syncUserPhrases() {
+        val currentStamp = userPhraseStore.stamp()
+        if (currentStamp != loadedPhraseStamp) {
+            loadedPhraseStamp = currentStamp
+            phrasePredictor.updateUserPhrases(userPhraseStore.loadPhrases())
+        }
     }
 
     private fun syncEngineWithTable() {
@@ -183,6 +421,17 @@ class ShanjieImeService : InputMethodService(), ImeHost {
                 Log.e(TAG, "Failed to initialize native IME engine", err)
             }.getOrNull()
 
+            if (!lexiconLoaded && !destroyed) {
+                val mcbpmf = File(dataDir, "lexicon/mcbpmf-data.txt")
+                if (mcbpmf.isFile) {
+                    val idx = PhrasePredictor.loadLexiconIndex(mcbpmf)
+                    if (idx.isNotEmpty()) {
+                        phrasePredictor.updateLexiconIndex(idx)
+                        lexiconLoaded = true
+                    }
+                }
+            }
+
             mainHandler.post {
                 loadingEngine = false
                 if (destroyed) {
@@ -212,7 +461,28 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     }
 
     override fun setComposingText(text: String) {
+        if (hardwareInputActive || !isInputViewShown) {
+            // In physical / Bluetooth keyboard mode, render preedit only in CandidateBarView
+            // so apps or OEM InputConnection implementations that drop composing spans
+            // cannot leave raw root codes (e.g. "ae鍵") behind on commit.
+            return
+        }
         currentInputConnection?.setComposingText(text, 1)
+    }
+
+    private fun showVoiceNotice(msg: String) {
+        mainHandler.post {
+            if (destroyed) return@post
+            clearVoiceNoticeRunnable?.let { mainHandler.removeCallbacks(it) }
+            controller.setVoiceNotice(msg)
+            if (msg.isNotEmpty()) {
+                val r = Runnable {
+                    if (!destroyed) controller.setVoiceNotice("")
+                }
+                clearVoiceNoticeRunnable = r
+                mainHandler.postDelayed(r, 5_000L)
+            }
+        }
     }
 
     override fun deleteSurroundingChar() {
@@ -229,6 +499,25 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         val ic = currentInputConnection ?: return
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+    }
+
+    override fun startVoiceInput() {
+        voiceInputManager.toggle(controller.currentState().simplified)
+    }
+
+    override fun pasteFromClipboard() {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val clip = cm.primaryClip
+        if (clip == null || clip.itemCount == 0) {
+            Toast.makeText(this, "剪貼簿沒有可貼上的文字", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val text = clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        if (text.isEmpty()) {
+            Toast.makeText(this, "剪貼簿沒有可貼上的文字", Toast.LENGTH_SHORT).show()
+            return
+        }
+        currentInputConnection?.commitText(text, 1)
     }
 
     override fun switchToNextIme() {
@@ -268,8 +557,18 @@ class ShanjieImeService : InputMethodService(), ImeHost {
 
     override fun onUiStateChanged(state: UiState) {
         candidateBar?.render(state)
-        keyboardView?.updateMode(state.mode, state.shifted)
-        val weights = if (state.preedit.isNotEmpty() && state.mode == KeyboardMode.ALPHA && !state.shifted) {
+        hardwareCandidateBar?.render(state)
+        val needFloatingBar = !isInputViewShown &&
+            (state.preedit.isNotEmpty() || state.candidates.isNotEmpty() || state.voiceListening || state.voiceNotice.isNotEmpty())
+        setCandidatesViewShown(needFloatingBar)
+
+        keyboardView?.updateMode(state.mode, state.shifted, state.englishMode)
+        val weights = if (
+            state.preedit.isNotEmpty() &&
+            state.mode == KeyboardMode.ALPHA &&
+            !state.shifted &&
+            !state.englishMode
+        ) {
             nativeEngine?.nextKeyWeights()
         } else {
             null

@@ -80,14 +80,15 @@ object KeyboardLayout {
             return KeyboardDimensions(
                 keyboardHeightDp = 276f,
                 candidateBarHeightDp = 48,
-                extraBottomBufferDp = 12f,
+                extraBottomBufferDp = 40f,
             )
         }
         val kbHeight = (screenHeightDp * 0.38f).coerceIn(124f, 160f)
+        val extraBottom = if (screenHeightDp >= 500f) 28f else 12f
         return KeyboardDimensions(
             keyboardHeightDp = kbHeight,
             candidateBarHeightDp = 34,
-            extraBottomBufferDp = 4f,
+            extraBottomBufferDp = extraBottom,
         )
     }
 
@@ -110,6 +111,7 @@ object KeyboardLayout {
         shifted: Boolean,
         widthPx: Float,
         heightPx: Float,
+        englishMode: Boolean = false,
     ): List<KeySpec> {
         if (widthPx <= 0f || heightPx <= 0f) return emptyList()
         val rows: List<List<WeightedKey>> = when (mode) {
@@ -146,9 +148,9 @@ object KeyboardLayout {
                     add(WeightedKey("⌫", KeyAction.Backspace, weight = 1.5f, isFunctional = true))
                 },
                 listOf(
-                    WeightedKey(",", KeyAction.CharKey(','), weight = 1.15f),
                     WeightedKey("123", KeyAction.ToggleMode, weight = 1.55f, isFunctional = true),
-                    WeightedKey("空白", KeyAction.Space, weight = 4.5f),
+                    WeightedKey(",", KeyAction.CharKey(','), weight = 1.15f),
+                    WeightedKey(if (englishMode) "ENG" else "空白", KeyAction.Space, weight = 4.5f),
                     WeightedKey(".", KeyAction.CharKey('.'), weight = 1.15f),
                     WeightedKey("↵", KeyAction.Enter, weight = 1.65f, isFunctional = true),
                 ),
@@ -162,8 +164,8 @@ object KeyboardLayout {
                     add(WeightedKey("⌫", KeyAction.Backspace, weight = 1.75f, isFunctional = true))
                 },
                 listOf(
-                    WeightedKey(",", KeyAction.CharKey(','), weight = 1.15f),
                     WeightedKey("ABC", KeyAction.ToggleMode, weight = 1.55f, isFunctional = true),
+                    WeightedKey(",", KeyAction.CharKey(','), weight = 1.15f),
                     WeightedKey("空白", KeyAction.Space, weight = 4.5f),
                     WeightedKey(".", KeyAction.CharKey('.'), weight = 1.15f),
                     WeightedKey("↵", KeyAction.Enter, weight = 1.65f, isFunctional = true),
