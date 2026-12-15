@@ -2507,10 +2507,9 @@ impl TinyLm {
         Ok((pick_masked_penalized(&ng[..n], &ll, alpha, tau, delta, masked, &term, broken), Some(ll)))
     }
 
-    /// What `rerank` and `rerank_colloquial` share: the LLs of the (already cut to `TOPK`) candidates under the key (`key_for`; for versions
-    /// 1 to 4 its `SENTINEL` is the empty k, as in tinylm.row_key, while a declared-length key is used as it is), or `None` when there are
-    /// fewer than two and the model does not run.
-    fn rerank_ll(&self, cands: &[&str], key: &str) -> Result<Option<Vec<f64>>, TinyLmError> {
+    /// Batch LLs of the supplied candidates under the key, with no `TOPK` cutoff here. For versions 1 to 4, `SENTINEL` means
+    /// the empty key, as in tinylm.row_key. With fewer than two candidates, returns `None` without running the model.
+    pub(crate) fn rerank_ll(&self, cands: &[&str], key: &str) -> Result<Option<Vec<f64>>, TinyLmError> {
         if cands.len() < 2 {
             return Ok(None);
         }
