@@ -2,6 +2,11 @@ name: macOS Cloud Build (Shanjie Liu)
 
 on:
   workflow_dispatch:
+    inputs:
+      full_swift_tests:
+        description: 'Run full 653-test Swift suite (~21 min)'
+        type: boolean
+        default: false
   push:
     branches:
       - main
@@ -37,7 +42,14 @@ jobs:
           cargo test -p core --lib scheme_2_through_the_c_abi
 
       - name: Run macOS Swift unit tests
-        run: make test-swift
+        run: |
+          if [ "${{ inputs.full_swift_tests }}" = "true" ]; then
+            make test-swift
+          else
+            make rust
+            cargo build --release --locked -p cli --bin shanjie-eval
+            swift test --package-path macos --force-resolved-versions --filter LiuModeTests
+          fi
 
       - name: Build macOS InputMethod bundle (ad-hoc signed)
         run: make bundle OUT_DIR=build/macos

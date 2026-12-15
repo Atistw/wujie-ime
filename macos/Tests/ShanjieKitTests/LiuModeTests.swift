@@ -56,7 +56,7 @@ final class LiuModeTests: XCTestCase {
 
     func testValidateLiuTableAcceptsValidCinAndRejectsEmptyOrGarbage() {
         XCTAssertEqual(CoreEngine.validateLiuTable(LiuTableData(Array(validCin))), 0)
-        XCTAssertEqual(CoreEngine.validateLiuTable(LiuTableData([])), 1)
+        XCTAssertEqual(CoreEngine.validateLiuTable(LiuTableData([])), 2)
         XCTAssertEqual(CoreEngine.validateLiuTable(LiuTableData(Array("not a cin table".utf8))), 2)
         XCTAssertEqual(CoreEngine.validateLiuTable(LiuTableData([0xFF, 0xFE])), 2)
     }

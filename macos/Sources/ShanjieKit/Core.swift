@@ -424,7 +424,8 @@ final class CoreEngine {
     nonisolated static let liuTableMaxBytes = Int(SHANJIE_LIU_TABLE_MAX_BYTES)
 
     nonisolated static func validateLiuTable(_ data: LiuTableData) -> Int32 {
-        data.bytes.withUnsafeBufferPointer { shanjie_liu_validate($0.baseAddress, $0.count) }
+        if data.bytes.isEmpty { return Int32(SHANJIE_ERR_INVALID) }
+        return data.bytes.withUnsafeBufferPointer { shanjie_liu_validate($0.baseAddress, $0.count) }
     }
 
     /// `shanjie_engine_set_liu_table`: installs a validated Liu table without changing `key_scheme`.
