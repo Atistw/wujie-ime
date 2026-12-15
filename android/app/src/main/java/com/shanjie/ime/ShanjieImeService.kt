@@ -1,11 +1,12 @@
 package com.shanjie.ime
 
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.graphics.Color
 import android.util.Log
 import android.util.TypedValue
 import android.view.KeyEvent
@@ -37,6 +38,9 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     private var keyboardView: KeyboardCanvasView? = null
     private var nativeEngine: NativeImeEngine? = null
     private var loadedTableStamp: TableStamp? = null
+    private var lastInsetLeft: Int = 0
+    private var lastInsetRight: Int = 0
+    private var lastInsetBottom: Int = 0
     @Volatile private var loadingEngine = false
     @Volatile private var destroyed = false
 
@@ -45,6 +49,37 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         tableStore = LiuTableStore(filesDir)
         controller = ImeController(this)
         syncEngineWithTable()
+    }
+
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyContainerPadding()
+        candidateBar?.refreshOrientation()
+        keyboardView?.refreshOrientation()
+        rootContainer?.requestLayout()
+    }
+
+    private fun extraBottomBufferPx(): Int {
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val dm = resources.displayMetrics
+        val screenHeightDp = dm.heightPixels / dm.density.coerceAtLeast(1f)
+        val dims = KeyboardLayout.computeDimensions(landscape, screenHeightDp)
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            dims.extraBottomBufferDp,
+            dm,
+        ).toInt()
+    }
+
+    private fun applyContainerPadding() {
+        rootContainer?.setPadding(
+            lastInsetLeft,
+            0,
+            lastInsetRight,
+            lastInsetBottom + extraBottomBufferPx(),
+        )
     }
 
     override fun onCreateInputView(): View {
@@ -56,31 +91,35 @@ class ShanjieImeService : InputMethodService(), ImeHost {
             onKeyAction = { action -> controller.onKeyAction(action) }
             onGlobeLongPress = { controller.onGlobeLongPress() }
         }
-        val extraBottomBufferPx = TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            12f,
-            resources.displayMetrics,
-        ).toInt()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#D8DEE9"))
-            setPadding(0, 0, 0, extraBottomBufferPx)
             addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(kb, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            setOnApplyWindowInsetsListener { v, insets ->
-                val bottomInset = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    insets.getInsets(WindowInsets.Type.navigationBars()).bottom
+            setOnApplyWindowInsetsListener { _, insets ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val sys = insets.getInsets(
+                        WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout(),
+                    )
+                    lastInsetLeft = sys.left
+                    lastInsetRight = sys.right
+                    lastInsetBottom = sys.bottom
                 } else {
                     @Suppress("DEPRECATION")
-                    insets.systemWindowInsetBottom
+                    lastInsetLeft = insets.systemWindowInsetLeft
+                    @Suppress("DEPRECATION")
+                    lastInsetRight = insets.systemWindowInsetRight
+                    @Suppress("DEPRECATION")
+                    lastInsetBottom = insets.systemWindowInsetBottom
                 }
-                v.setPadding(0, 0, 0, bottomInset + extraBottomBufferPx)
+                applyContainerPadding()
                 insets
             }
         }
         candidateBar = bar
         keyboardView = kb
         rootContainer = container
+        applyContainerPadding()
         onUiStateChanged(controller.currentState())
         return container
     }
@@ -93,6 +132,9 @@ class ShanjieImeService : InputMethodService(), ImeHost {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        applyContainerPadding()
+        candidateBar?.refreshOrientation()
+        keyboardView?.refreshOrientation()
         syncEngineWithTable()
     }
 

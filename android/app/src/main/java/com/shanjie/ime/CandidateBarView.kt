@@ -1,6 +1,7 @@
 package com.shanjie.ime
 
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.util.TypedValue
@@ -18,14 +19,12 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
     private val preeditView: TextView
     private val scrollView: HorizontalScrollView
     private val candidateRow: LinearLayout
+    private var lastState: UiState? = null
 
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setBackgroundColor(Color.parseColor("#ECEFF4"))
-        val padH = dp(8)
-        setPadding(padH, dp(4), padH, dp(4))
-        minimumHeight = dp(48)
 
         bannerView = TextView(context).apply {
             text = "尚未匯入 liu.cin，點此前往匯入"
@@ -61,9 +60,27 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         addView(bannerView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(preeditView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         addView(scrollView, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        refreshOrientation()
+    }
+
+    private fun isLandscape(): Boolean =
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    fun refreshOrientation() {
+        val landscape = isLandscape()
+        val dm = resources.displayMetrics
+        val screenHeightDp = dm.heightPixels / dm.density.coerceAtLeast(1f)
+        val dims = KeyboardLayout.computeDimensions(landscape, screenHeightDp)
+        minimumHeight = dp(dims.candidateBarHeightDp)
+        val padH = dp(8)
+        val padV = dp(if (landscape) 2 else 4)
+        setPadding(padH, padV, padH, padV)
+        lastState?.let { render(it) }
+        requestLayout()
     }
 
     fun render(state: UiState) {
+        lastState = state
         if (state.showImportBanner) {
             bannerView.visibility = View.VISIBLE
             bannerView.text = "尚未匯入 liu.cin，點此前往匯入"
@@ -87,14 +104,18 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         preeditView.text = state.preedit
         scrollView.visibility = View.VISIBLE
 
+        val landscape = isLandscape()
+        val candTextSp = if (landscape) 16f else 19f
+        val candPadV = dp(if (landscape) 2 else 6)
+
         candidateRow.removeAllViews()
         state.candidates.forEachIndexed { idx, word ->
             val tv = TextView(context).apply {
                 text = "${idx + 1}. $word"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, candTextSp)
                 setTextColor(if (idx == 0) Color.parseColor("#111827") else Color.parseColor("#374151"))
                 typeface = if (idx == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setPadding(dp(12), candPadV, dp(12), candPadV)
                 gravity = Gravity.CENTER
                 setOnClickListener { onCandidateClick?.invoke(idx) }
             }

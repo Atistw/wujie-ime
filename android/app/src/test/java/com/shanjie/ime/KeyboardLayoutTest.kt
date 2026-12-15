@@ -3,6 +3,7 @@ package com.shanjie.ime
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -20,6 +21,52 @@ class KeyboardLayoutTest {
         assertTrue(keys.any { it.action == KeyAction.Space })
         assertTrue(keys.any { it.action == KeyAction.Backspace })
         assertTrue(keys.any { it.action == KeyAction.Enter })
+    }
+
+    @Test
+    fun alphaLayoutAssignsSwipeUpDigitsAndSwipeDownSymbols() {
+        val keys = KeyboardLayout.buildKeys(KeyboardMode.ALPHA, shifted = false, widthPx = 1080f, heightPx = 600f)
+        val byChar = keys.mapNotNull { k ->
+            val ch = (k.action as? KeyAction.CharKey)?.ch
+            if (ch != null) ch to k else null
+        }.toMap()
+
+        assertEquals('1', byChar['q']?.swipeUpChar)
+        assertEquals('0', byChar['p']?.swipeUpChar)
+        assertEquals('!', byChar['q']?.swipeDownChar)
+        assertEquals(')', byChar['p']?.swipeDownChar)
+        assertNull(byChar['a']?.swipeUpChar)
+        assertEquals('，', byChar['a']?.swipeDownChar)
+        assertEquals('。', byChar['s']?.swipeDownChar)
+        assertEquals('-', byChar['z']?.swipeDownChar)
+        assertEquals('\'', byChar['m']?.swipeDownChar)
+    }
+
+    @Test
+    fun detectSwipeHandlesUpDownAndIgnoresHorizontalOrShortDrag() {
+        val keys = KeyboardLayout.buildKeys(KeyboardMode.ALPHA, shifted = false, widthPx = 1080f, heightPx = 600f)
+        val qKey = keys.first { it.action == KeyAction.CharKey('q') }
+        val aKey = keys.first { it.action == KeyAction.CharKey('a') }
+
+        assertEquals(SwipeDirection.UP, KeyboardLayout.detectSwipe(qKey, dx = 5f, dy = -30f, thresholdPx = 22f))
+        assertEquals(SwipeDirection.DOWN, KeyboardLayout.detectSwipe(qKey, dx = -4f, dy = 30f, thresholdPx = 22f))
+        assertEquals(SwipeDirection.NONE, KeyboardLayout.detectSwipe(qKey, dx = 5f, dy = -10f, thresholdPx = 22f))
+        assertEquals(SwipeDirection.NONE, KeyboardLayout.detectSwipe(qKey, dx = 45f, dy = -30f, thresholdPx = 22f))
+        assertEquals(SwipeDirection.NONE, KeyboardLayout.detectSwipe(aKey, dx = 0f, dy = -30f, thresholdPx = 22f))
+        assertEquals(SwipeDirection.DOWN, KeyboardLayout.detectSwipe(aKey, dx = 0f, dy = 30f, thresholdPx = 22f))
+    }
+
+    @Test
+    fun computeDimensionsShrinksKeyboardInLandscapeToAvoidCoveringScreen() {
+        val portrait = KeyboardLayout.computeDimensions(isLandscape = false, screenHeightDp = 873f)
+        assertEquals(276f, portrait.keyboardHeightDp, 0.01f)
+        assertEquals(48, portrait.candidateBarHeightDp)
+        assertEquals(12f, portrait.extraBottomBufferDp, 0.01f)
+
+        val landscape = KeyboardLayout.computeDimensions(isLandscape = true, screenHeightDp = 393f)
+        assertTrue("Landscape keyboard should be <= 160dp", landscape.keyboardHeightDp <= 160f)
+        val totalLandscapeDp = landscape.keyboardHeightDp + landscape.candidateBarHeightDp + landscape.extraBottomBufferDp
+        assertTrue("Landscape IME total ($totalLandscapeDp dp) should stay under 50% of 393dp screen", totalLandscapeDp < 196.5f)
     }
 
     @Test

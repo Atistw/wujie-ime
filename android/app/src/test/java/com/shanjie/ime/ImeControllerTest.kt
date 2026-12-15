@@ -127,4 +127,21 @@ class ImeControllerTest {
         assertEquals(1, host.switchedIme)
         assertEquals(1, host.showedPicker)
     }
+
+    @Test
+    fun directCharBypassesBoshiamyAndClearsPreedit() {
+        val host = FakeHost()
+        val eng = FakeEngine()
+        val ctrl = ImeController(host)
+        ctrl.setTableStatus(imported = true, engine = eng)
+
+        ctrl.onKeyAction(KeyAction.CharKey('i'))
+        assertEquals("i", host.composing)
+
+        ctrl.onKeyAction(KeyAction.DirectChar('1'))
+        ctrl.onKeyAction(KeyAction.DirectChar('，'))
+        assertEquals(listOf("1", "，"), host.committed)
+        assertEquals("", host.composing)
+        assertTrue(eng.resetCount >= 1)
+    }
 }
