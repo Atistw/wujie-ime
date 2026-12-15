@@ -18,6 +18,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
 
     private var mode: KeyboardMode = KeyboardMode.ALPHA
     private var shifted: Boolean = false
+    private var englishMode: Boolean = false
     private var keys: List<KeySpec> = emptyList()
     private var nextKeyWeights: FloatArray? = null
     private var activeKey: KeySpec? = null
@@ -67,10 +68,11 @@ class KeyboardCanvasView(context: Context) : View(context) {
         }
     }
 
-    fun updateMode(mode: KeyboardMode, shifted: Boolean) {
-        if (this.mode == mode && this.shifted == shifted) return
+    fun updateMode(mode: KeyboardMode, shifted: Boolean, englishMode: Boolean = false) {
+        if (this.mode == mode && this.shifted == shifted && this.englishMode == englishMode) return
         this.mode = mode
         this.shifted = shifted
+        this.englishMode = englishMode
         rebuildKeys()
         invalidate()
     }
@@ -105,7 +107,7 @@ class KeyboardCanvasView(context: Context) : View(context) {
     }
 
     private fun rebuildKeys() {
-        keys = KeyboardLayout.buildKeys(mode, shifted, width.toFloat(), height.toFloat())
+        keys = KeyboardLayout.buildKeys(mode, shifted, width.toFloat(), height.toFloat(), englishMode)
     }
 
     override fun onDraw(canvas: Canvas) {

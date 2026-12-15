@@ -5,5 +5,5 @@
     <subtype
         android:imeSubtypeLocale="zh_TW"
         android:imeSubtypeMode="keyboard"
-        android:label="善解嘸蝦米" />
+        android:label="嘸界輸入法" />
 </input-method>

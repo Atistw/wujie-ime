@@ -27,9 +27,11 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.shanjie.ime"
+        applicationId = "io.github.atistw.wujie.ime"
         minSdk = 26
         targetSdk = 35
+        versionCode = 10000
+        versionName = "1.0.0"
     }
 
     compileOptions {

@@ -14,6 +14,7 @@ class ImeControllerTest {
         var switchedIme = 0
         var showedPicker = 0
         var openedSettings = 0
+        var pastes = 0
         var leftContext = "你好"
         var lastState = UiState()
 
@@ -24,6 +25,7 @@ class ImeControllerTest {
         override fun switchToNextIme() { switchedIme++ }
         override fun showImePicker() { showedPicker++ }
         override fun openImportSettings() { openedSettings++ }
+        override fun pasteFromClipboard() { pastes++ }
         override fun getLeftContext(maxChars: Int): String = leftContext.takeLast(maxChars)
         override fun onUiStateChanged(state: UiState) { lastState = state }
     }
@@ -44,11 +46,11 @@ class ImeControllerTest {
         override fun key(kind: Int, ch: Int): EngineOutput = when (kind) {
             KeyKind.CHAR -> {
                 buf += ch.toChar()
-                val cands = if (buf == "ix") arrayOf("我", "義") else arrayOf(buf)
+                val cands = when (buf) { "ix" -> arrayOf("我", "義"); "ao" -> arrayOf("早", "草"); else -> arrayOf(buf) }
                 EngineOutput(commit = "", preedit = buf, candidates = cands, handled = true)
             }
             KeyKind.SPACE -> {
-                val word = if (buf == "ix") "我" else buf
+                val word = when (buf) { "ix" -> "我"; "ao" -> "早"; else -> buf }
                 buf = ""
                 EngineOutput(commit = word, preedit = "", candidates = emptyArray(), handled = true)
             }
@@ -65,7 +67,7 @@ class ImeControllerTest {
         }
 
         override fun pick(idx: Int): EngineOutput? {
-            val cands = if (buf == "ix") listOf("我", "義") else return null
+            val cands = when (buf) { "ix" -> listOf("我", "義"); "ao" -> listOf("早", "草"); else -> return null }
             val chosen = cands.getOrNull(idx) ?: return null
             buf = ""
             return EngineOutput(commit = chosen, preedit = "", candidates = emptyArray(), handled = true)
@@ -179,5 +181,133 @@ class ImeControllerTest {
         controller.onKeyAction(KeyAction.CharKey('o', altCh = 'i', altRatio = 0.88f))
         assertEquals('i'.code, engine.lastAltCh)
         assertEquals(0.88f, engine.lastAltRatio)
+    }
+
+    @Test
+    fun hardwareKeyboardComposesPicksByDigitAndPassesShortcutsThrough() {
+        val host = FakeHost()
+        val eng = FakeEngine()
+        val ctrl = ImeController(host)
+        ctrl.setTableStatus(imported = true, engine = eng)
+
+        // Ctrl+C must NOT be intercepted
+        assertFalse(ctrl.onHardwareKeyDown(keyCode = 31, unicodeChar = 'c'.code, isShiftPressed = false, hasCtrlAltMeta = true))
+        // Shift+A (uppercase) when not composing must NOT be intercepted
+        assertFalse(ctrl.onHardwareKeyDown(keyCode = 29, unicodeChar = 'A'.code, isShiftPressed = true, hasCtrlAltMeta = false))
+
+        // Lowercase 'i' + 'x' -> composing "ix", candidates ["我", "義"]
+        assertTrue(ctrl.onHardwareKeyDown(keyCode = 37, unicodeChar = 'i'.code, isShiftPressed = false, hasCtrlAltMeta = false))
+        assertTrue(ctrl.onHardwareKeyDown(keyCode = 52, unicodeChar = 'x'.code, isShiftPressed = false, hasCtrlAltMeta = false))
+        assertEquals("ix", host.lastState.preedit)
+        assertEquals(listOf("我", "義"), host.lastState.candidates)
+
+        // Digit '2' picks second candidate "義"
+        assertTrue(ctrl.onHardwareKeyDown(keyCode = 9, unicodeChar = '2'.code, isShiftPressed = false, hasCtrlAltMeta = false))
+        assertEquals(listOf("義"), host.committed)
+        assertEquals("", host.lastState.preedit)
+
+        // Compose 'i', then ESC cancels composition
+        assertTrue(ctrl.onHardwareKeyDown(keyCode = 37, unicodeChar = 'i'.code, isShiftPressed = false, hasCtrlAltMeta = false))
+        assertEquals("i", host.lastState.preedit)
+        assertTrue(ctrl.onHardwareKeyDown(keyCode = HardwareKeyCodes.KEYCODE_ESCAPE, unicodeChar = 0, isShiftPressed = false, hasCtrlAltMeta = false))
+        assertEquals("", host.lastState.preedit)
+    }
+
+    @Test
+    fun committingCharShowsPhrasePredictionsAndClickingCommitsCompletionOnly() {
+        val host = FakeHost()
+        val eng = FakeEngine()
+        val predictor = PhrasePredictor(userPhrases = listOf("早起鳥"))
+        val ctrl = ImeController(host, predictor)
+        ctrl.setTableStatus(imported = true, engine = eng)
+
+        // Type 'ao' + Space -> commits "早"
+        ctrl.onKeyAction(KeyAction.CharKey('a'))
+        ctrl.onKeyAction(KeyAction.CharKey('o'))
+        ctrl.onKeyAction(KeyAction.Space)
+
+        assertEquals(listOf("早"), host.committed)
+        assertTrue(host.lastState.isPrediction)
+        assertEquals("早起鳥", host.lastState.candidates.first())
+        assertTrue(host.lastState.candidates.contains("早安"))
+        assertTrue(host.lastState.candidates.contains("早餐"))
+        assertTrue(host.lastState.candidates.contains("早點"))
+
+        // Clicking "早安" commits only "安"
+        val idxAn = host.lastState.candidates.indexOf("早安")
+        ctrl.onCandidateClick(idxAn)
+        assertEquals(listOf("早", "安"), host.committed)
+    }
+
+    @Test
+    fun simplifiedToggleConvertsCandidatesAndCommittedText() {
+        val host = FakeHost()
+        val eng = FakeEngine()
+        val ctrl = ImeController(host)
+        ctrl.setTableStatus(imported = true, engine = eng)
+
+        assertTrue(ctrl.onToggleSimplified())
+        assertTrue(host.lastState.simplified)
+
+        ctrl.onKeyAction(KeyAction.CharKey('i'))
+        ctrl.onKeyAction(KeyAction.CharKey('x'))
+        assertEquals(listOf("我", "义"), host.lastState.candidates)
+
+        ctrl.onCandidateClick(1)
+        assertEquals(listOf("义"), host.committed)
+    }
+
+    @Test
+    fun pasteClearsPreeditAndDelegatesToHost() {
+        val host = FakeHost()
+        val eng = FakeEngine()
+        val ctrl = ImeController(host)
+        ctrl.setTableStatus(imported = true, engine = eng)
+
+        ctrl.onKeyAction(KeyAction.CharKey('i'))
+        assertEquals("i", host.lastState.preedit)
+
+        ctrl.onPasteClick()
+        assertEquals("", host.lastState.preedit)
+        assertEquals(1, host.pastes)
+    }
+
+    @Test
+    fun englishModeCommitsDirectlyOnSoftAndPassesThroughOnHardwareKeyboard() {
+        val host = FakeHost()
+        val eng = FakeEngine()
+        val ctrl = ImeController(host)
+        ctrl.setTableStatus(imported = true, engine = eng)
+
+        // Start composing in Chinese mode, then toggle to English mode -> clears preedit
+        ctrl.onKeyAction(KeyAction.CharKey('i'))
+        assertEquals("i", host.lastState.preedit)
+        assertTrue(ctrl.onToggleEnglishMode())
+        assertTrue(host.lastState.englishMode)
+        assertEquals("", host.lastState.preedit)
+
+        // Soft keyboard types letters and punctuation directly without Boshiamy composition
+        ctrl.onKeyAction(KeyAction.CharKey('a'))
+        ctrl.onKeyAction(KeyAction.CharKey('o'))
+        ctrl.onKeyAction(KeyAction.CharKey(','))
+        assertEquals(listOf("a", "o", ","), host.committed)
+        assertEquals("", host.lastState.preedit)
+        assertFalse(host.lastState.isPrediction)
+
+        // Hardware keyboard passes lowercase letters through in English mode
+        assertFalse(ctrl.onHardwareKeyDown(keyCode = 37, unicodeChar = 'i'.code, isShiftPressed = false, hasCtrlAltMeta = false))
+
+        // Shift+Space toggles back to Chinese mode
+        assertTrue(ctrl.onHardwareKeyDown(keyCode = HardwareKeyCodes.KEYCODE_SPACE, unicodeChar = ' '.code, isShiftPressed = true, hasCtrlAltMeta = false))
+        assertFalse(host.lastState.englishMode)
+
+        // Back in Chinese mode: hardware lowercase 'i' composes again
+        assertTrue(ctrl.onHardwareKeyDown(keyCode = 37, unicodeChar = 'i'.code, isShiftPressed = false, hasCtrlAltMeta = false))
+        assertEquals("i", host.lastState.preedit)
+
+        // Ctrl+Space also toggles to English mode
+        assertTrue(ctrl.onHardwareKeyDown(keyCode = HardwareKeyCodes.KEYCODE_SPACE, unicodeChar = ' '.code, isShiftPressed = false, hasCtrlAltMeta = true, isCtrlPressed = true))
+        assertTrue(host.lastState.englishMode)
+        assertEquals("", host.lastState.preedit)
     }
 }

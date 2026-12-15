@@ -17,7 +17,9 @@ class KeyboardLayoutTest {
         }
         assertFalse(keys.any { it.action == KeyAction.Globe })
         val toggle = keys.first { it.action == KeyAction.ToggleMode && it.label == "123" }
-        assertTrue("123 should not hug bottom-left corner", toggle.left > 0f)
+        val comma = keys.first { it.action == KeyAction.CharKey(',') }
+        assertEquals(0f, toggle.left, 0.01f)
+        assertEquals(toggle.right, comma.left, 0.01f)
         assertTrue(keys.any { it.action == KeyAction.Space })
         assertTrue(keys.any { it.action == KeyAction.Backspace })
         assertTrue(keys.any { it.action == KeyAction.Enter })
@@ -61,7 +63,10 @@ class KeyboardLayoutTest {
         val portrait = KeyboardLayout.computeDimensions(isLandscape = false, screenHeightDp = 873f)
         assertEquals(276f, portrait.keyboardHeightDp, 0.01f)
         assertEquals(48, portrait.candidateBarHeightDp)
-        assertEquals(12f, portrait.extraBottomBufferDp, 0.01f)
+        assertEquals(40f, portrait.extraBottomBufferDp, 0.01f)
+
+        val tabletLandscape = KeyboardLayout.computeDimensions(isLandscape = true, screenHeightDp = 640f)
+        assertEquals(28f, tabletLandscape.extraBottomBufferDp, 0.01f)
 
         val landscape = KeyboardLayout.computeDimensions(isLandscape = true, screenHeightDp = 393f)
         assertTrue("Landscape keyboard should be <= 160dp", landscape.keyboardHeightDp <= 160f)
@@ -78,7 +83,9 @@ class KeyboardLayoutTest {
         }
         assertFalse(keys.any { it.action == KeyAction.Globe })
         val toggle = keys.first { it.action == KeyAction.ToggleMode && it.label == "ABC" }
-        assertTrue("ABC should not hug bottom-left corner", toggle.left > 0f)
+        val comma = keys.first { it.action == KeyAction.CharKey(',') }
+        assertEquals(0f, toggle.left, 0.01f)
+        assertEquals(toggle.right, comma.left, 0.01f)
     }
 
     @Test
@@ -133,5 +140,13 @@ class KeyboardLayoutTest {
         assertEquals(KeyAction.CharKey('o'), edgeHit?.key?.action)
         assertEquals('i', edgeHit?.altChar)
         assertTrue((edgeHit?.altRatio ?: 0f) > 0.75f)
+    }
+
+    @Test
+    fun englishModeShowsEngLabelOnSpaceKey() {
+        val zhKeys = KeyboardLayout.buildKeys(KeyboardMode.ALPHA, shifted = false, widthPx = 1080f, heightPx = 600f, englishMode = false)
+        val enKeys = KeyboardLayout.buildKeys(KeyboardMode.ALPHA, shifted = false, widthPx = 1080f, heightPx = 600f, englishMode = true)
+        assertEquals("空白", zhKeys.first { it.action == KeyAction.Space }.label)
+        assertEquals("ENG", enKeys.first { it.action == KeyAction.Space }.label)
     }
 }
