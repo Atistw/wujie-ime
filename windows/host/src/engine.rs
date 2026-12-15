@@ -211,7 +211,7 @@ impl EngineBox {
         if scheme != 3 {
             self.liu = None;
         } else if self.liu.is_none() {
-            self.liu = self.install_dir.as_deref().and_then(|dir| LiuMode::load(dir, scheme));
+            self.liu = self.install_dir.as_deref().and_then(|dir| LiuMode::load(dir, scheme, s.english));
             if self.liu.is_some() {
                 // SAFETY: discard the old Zhuyin composition so it cannot reappear when Liu is disabled.
                 let _ = unsafe { reset(e) };
@@ -1056,6 +1056,9 @@ fn apply_changed_setters(eng: &mut EngineBox, old: &Settings, new: &Settings) {
         }
         if old.english != new.english {
             let _ = snap(|o| core_ffi::shanjie_engine_set_english(e, u32::from(new.english), o));
+            if let Some(liu) = &mut eng.liu {
+                let _ = liu.engine.set_english(new.english);
+            }
         }
         if old.english_reversal_guard != new.english_reversal_guard {
             let _ = snap(|o| core_ffi::shanjie_engine_set_english_reversal_guard(e, u32::from(new.english_reversal_guard), o));
@@ -1522,7 +1525,7 @@ struct LiuMode {
 }
 
 impl LiuMode {
-    fn load(install_dir: &Path, scheme: u32) -> Option<Self> {
+    fn load(install_dir: &Path, scheme: u32, english: bool) -> Option<Self> {
         let data = install_dir.join("data");
         let text = std::fs::read_to_string(data.join("liu").join("liu.cin")).ok()?;
         if text.contains('\0') {
@@ -1542,6 +1545,7 @@ impl LiuMode {
         }
         engine.set_liu_table(Arc::new(table));
         engine.set_key_scheme(scheme).ok()??;
+        engine.set_english(english).ok()?;
         Some(Self { engine })
     }
 
@@ -2856,7 +2860,7 @@ mod tests {
         eng.install_dir = Some(dir);
         let mut g = Shared { eng: Some(eng), ..INITIAL_SHARED };
         let base = Settings { rerank: false, prediction: false, ..Settings::default() };
-        let liu = Settings { liu_mode: true, ..base.clone() };
+        let liu = Settings { liu_mode: true, english: true, ..base.clone() };
         check(affects_in_place_setter(&base, &liu), "Liu mode alone triggers a reload");
         check(apply_active_setters(g.eng.as_mut().unwrap(), &liu), "missing table must not fail engine configuration");
         check(live_client_config(&g, &liu).key_scheme == 1, "fallback advertises the Zhuyin key scheme");
@@ -2871,6 +2875,7 @@ mod tests {
         let liu_dir = data.join("liu");
         std::fs::create_dir(&liu_dir).need("create installed Liu directory");
         let table = liu_dir.join("liu.cin");
+        std::fs::write(lexicon_dir.join("english.tsv"), "T\t100\nN\t4\nE\tthe\t3\n").need("write installed English table");
         std::fs::write(&table, b"\xff").need("write invalid UTF-8 table");
         apply_changed_setters(g.eng.as_mut().unwrap(), &mac_fallback, &base);
         apply_changed_setters(g.eng.as_mut().unwrap(), &base, &liu);
@@ -2895,6 +2900,23 @@ mod tests {
         eng.discard_liu_composition();
         let out = eng.send_key(kind(ENTER), policy, &[]).need("route Enter to Liu");
         check(out.commit.is_empty() && out.preedit.is_empty() && out.candidates.is_empty(), "discarded Liu composition cannot carry to the next owner");
+
+        let shift_a = Key { modifiers: shanjie_core::engine::MOD_SHIFT, ..chr('a') };
+        let out = eng.send_key(shift_a, policy, &[]).need("route Shift+A to Liu");
+        check(out.handled && out.preedit == "A" && out.english_run_utf16_len == 1, "Liu loads with English enabled");
+        check(shanjie_win_proto::out_ok(&wire(1, false, Some(out), false, false)), "Liu English span passes the TIP wire contract");
+        eng.discard_liu_composition();
+        for ch in "the".chars() {
+            eng.send_key(chr(ch), policy, &[]).need("route English roots to Liu");
+        }
+        let space = kind(crate::testkit::SPACE);
+        check(eng.send_key(space, policy, &[]).need("commit via installed English table").commit == "the", "Liu uses the installed English table");
+
+        let liu_off = Settings { english: false, ..liu.clone() };
+        apply_changed_setters(eng, &liu, &liu_off);
+        check(!eng.send_key(shift_a, policy, &[]).need("route Shift+A with English off").handled, "Liu hot-disables English");
+        apply_changed_setters(eng, &liu_off, &liu);
+        check(eng.send_key(shift_a, policy, &[]).need("route Shift+A with English on").handled, "Liu hot-enables English");
         apply_changed_setters(g.eng.as_mut().unwrap(), &liu, &base);
         check(live_client_config(&g, &base).key_scheme == 1, "disabling Liu restores the original scheme");
         check(send_key(e, kind(ENTER)).commit.is_empty(), "switching back cannot revive the old Zhuyin composition");

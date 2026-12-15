@@ -538,6 +538,20 @@ mod tests {
     }
 
     #[test]
+    fn liu_spacing_applies_in_both_directions_across_commits() {
+        let blocked = privacy_gate::ScopeVerdict::NORMAL.blocks_cjk_spacing();
+        for spacing_on in [false, true] {
+            let mut last_kind = LastCharKind::Unknown;
+            // Scheme 3 emits separate commits for a Han candidate, an English run, and the next Han candidate.
+            for (commit, spaced) in [("好", "好"), ("Ai2", " Ai2"), ("對", " 對")] {
+                let o = Out { commit: commit.encode_utf16().collect(), ..base_out(&[]) };
+                let text = spaced_commit_or_reset(&o.commit, spacing_on, blocked, &mut last_kind);
+                assert_eq!(String::from_utf16(&text).unwrap(), if spacing_on { spaced } else { commit });
+            }
+        }
+    }
+
+    #[test]
     fn cjk_spacing_gate_blocks_fail_closed_private_and_password_and_resets_last_kind() {
         let commit: Vec<u16> = "GPT中文".encode_utf16().collect();
 
