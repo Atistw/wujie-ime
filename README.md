@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/wujie-logo.png" alt="嘸界輸入法 Wujie IME" width="160" />
+</p>
+
 # 嘸界輸入法（Wujie IME）
 
 繁體中文 · [English](README.en.md)
