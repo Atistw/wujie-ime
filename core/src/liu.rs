@@ -38,36 +38,35 @@ impl LiuTable {
             .map_or(&[], Vec::as_slice)
     }
 
-    /// Look up codes that differ by one horizontal QWERTY neighbor, in lookup order.
+    /// Look up codes that differ by one 2D QWERTY neighbor (horizontal first, then vertical/adjacent-row).
     pub fn adjacent_key_candidates(&self, code: &str, max_cands: usize) -> Vec<String> {
-        const ROWS: &[&[u8]] = &[b"qwertyuiop", b"asdfghjkl", b"zxcvbnm", b",."];
         if !(2..=4).contains(&code.len()) || !code.is_ascii() || max_cands == 0 {
             return Vec::new();
         }
         let code = code.to_ascii_lowercase();
         let mut alt = code.as_bytes().to_vec();
         let mut result = Vec::new();
-        for (i, key) in code.bytes().enumerate() {
-            let Some((row, col)) = ROWS.iter().find_map(|row| {
-                row.iter().position(|&b| b == key).map(|col| (*row, col))
-            }) else {
-                continue;
-            };
-            for neighbor in [col.checked_sub(1).and_then(|j| row.get(j)), row.get(col + 1)]
-                .into_iter().flatten()
-            {
-                alt[i] = *neighbor;
-                // The original code and all neighbor keys are ASCII.
-                for cand in self.candidates(std::str::from_utf8(&alt).unwrap()) {
-                    if !result.contains(cand) {
-                        result.push(cand.clone());
-                        if result.len() == max_cands {
-                            return result;
+        for vertical in [false, true] {
+            for (i, key) in code.bytes().enumerate() {
+                let neighbors = if vertical {
+                    qwerty_vertical_neighbors(key)
+                } else {
+                    qwerty_horizontal_neighbors(key)
+                };
+                for &neighbor in neighbors {
+                    alt[i] = neighbor;
+                    // The original code and all neighbor keys are ASCII.
+                    for cand in self.candidates(std::str::from_utf8(&alt).unwrap()) {
+                        if !result.contains(cand) {
+                            result.push(cand.clone());
+                            if result.len() == max_cands {
+                                return result;
+                            }
                         }
                     }
                 }
+                alt[i] = key;
             }
-            alt[i] = key;
         }
         result
     }
@@ -75,6 +74,74 @@ impl LiuTable {
     /// Return the number of distinct codes.
     pub fn len(&self) -> usize {
         self.by_code.len()
+    }
+}
+
+fn qwerty_horizontal_neighbors(key: u8) -> &'static [u8] {
+    match key {
+        b'q' => b"w",
+        b'w' => b"qe",
+        b'e' => b"wr",
+        b'r' => b"et",
+        b't' => b"ry",
+        b'y' => b"tu",
+        b'u' => b"yi",
+        b'i' => b"uo",
+        b'o' => b"ip",
+        b'p' => b"o",
+        b'a' => b"s",
+        b's' => b"ad",
+        b'd' => b"sf",
+        b'f' => b"dg",
+        b'g' => b"fh",
+        b'h' => b"gj",
+        b'j' => b"hk",
+        b'k' => b"jl",
+        b'l' => b"k",
+        b'z' => b"x",
+        b'x' => b"zc",
+        b'c' => b"xv",
+        b'v' => b"cb",
+        b'b' => b"vn",
+        b'n' => b"bm",
+        b'm' => b"n,",
+        b',' => b"m.",
+        b'.' => b",",
+        _ => b"",
+    }
+}
+
+fn qwerty_vertical_neighbors(key: u8) -> &'static [u8] {
+    match key {
+        b'q' => b"a",
+        b'w' => b"as",
+        b'e' => b"sd",
+        b'r' => b"df",
+        b't' => b"fg",
+        b'y' => b"gh",
+        b'u' => b"hj",
+        b'i' => b"jk",
+        b'o' => b"kl",
+        b'p' => b"l",
+        b'a' => b"qwz",
+        b's' => b"wezx",
+        b'd' => b"erxc",
+        b'f' => b"rtcv",
+        b'g' => b"tyvb",
+        b'h' => b"yubn",
+        b'j' => b"uinm",
+        b'k' => b"iom,",
+        b'l' => b"op,.",
+        b'z' => b"as",
+        b'x' => b"sd",
+        b'c' => b"df",
+        b'v' => b"fg",
+        b'b' => b"gh",
+        b'n' => b"hj",
+        b'm' => b"jk",
+        b',' => b"kl",
+        b'.' => b"l",
+        _ => b"",
     }
 }
 
@@ -101,11 +168,11 @@ pub struct TouchHint {
 }
 
 /// Minimum `alt_ratio` before a secondary neighbor key is eligible for touch-coordinate rescue.
-pub const LIU_TOUCH_RATIO_MIN: f32 = 0.45;
+pub const LIU_TOUCH_RATIO_MIN: f32 = 0.38;
 /// Spatial penalty multiplier (in log10-like score units) applied to alternative-key candidates.
-pub const LIU_TOUCH_SPATIAL_WEIGHT: f64 = 2.5;
+pub const LIU_TOUCH_SPATIAL_WEIGHT: f64 = 1.8;
 /// Semantic+spatial margin an alternative-key candidate must beat the primary top candidate by to take #1.
-pub const LIU_TOUCH_DELTA: f64 = 1.2;
+pub const LIU_TOUCH_DELTA: f64 = 0.8;
 
 /// Precomputed prefix -> next-key conditional probability distribution (`P(next_key | prefix)`).
 #[derive(Debug, Default, Clone)]
@@ -353,7 +420,7 @@ mod tests {
             "a. 標\na, 點\nz 字\nnb 南\nabcd 四\nabcde 五\n",
             "%chardef end\n",
         ));
-        assert_eq!(table.adjacent_key_candidates("AV", 10), ["甲", "乙", "丙"]);
+        assert_eq!(table.adjacent_key_candidates("AV", 10), ["甲", "乙", "丙", "戊"]);
         assert_eq!(table.adjacent_key_candidates("av", 2), ["甲", "乙"]);
         assert_eq!(table.adjacent_key_candidates("a,", 1), ["標"]);
         assert_eq!(table.adjacent_key_candidates("a.", 1), ["點"]);

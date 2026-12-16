@@ -2,6 +2,7 @@ package com.shanjie.ime
 
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.sqrt
 
 enum class KeyboardMode {
     ALPHA,
@@ -50,6 +51,14 @@ data class TouchHit(
     val key: KeySpec,
     val altChar: Char? = null,
     val altRatio: Float = 0f,
+    val geoKey: KeySpec = key,
+    val hitboxShifted: Boolean = false,
+    val dxNorm: Float = 0f,
+    val dyNorm: Float = 0f,
+    val nearestAltChar: Char? = null,
+    val nearestAltRatio: Float = 0f,
+    val geoWeight: Float = 0f,
+    val primaryWeight: Float = 0f,
 )
 
 object KeyboardLayout {
@@ -205,10 +214,10 @@ object KeyboardLayout {
     }
 
     const val LIU_ROOT_KEYS = "abcdefghijklmnopqrstuvwxyz,.'[]"
-    private const val MAX_HITBOX_BOOST = 0.35f
+    private const val MAX_HITBOX_BOOST = 0.56f
     private const val DEAD_CENTER_RATIO = 0.25f
-    private const val AMBIGUOUS_ZONE_RATIO = 0.30f
-    private const val ALT_RATIO_MIN = 0.45f
+    private const val AMBIGUOUS_ZONE_RATIO = 0.22f
+    private const val ALT_RATIO_MIN = 0.38f
 
     fun rootKeyIndex(ch: Char): Int = LIU_ROOT_KEYS.indexOf(ch.lowercaseChar())
 
@@ -217,11 +226,14 @@ object KeyboardLayout {
 
     fun hitTestWithTouch(
         keys: List<KeySpec>,
-        x: Float,
-        y: Float,
+        rawX: Float,
+        rawY: Float,
         nextKeyWeights: FloatArray? = null,
+        hitboxScale: Float = 1f,
+        calibration: TouchCalibration? = null,
     ): TouchHit? {
         if (keys.isEmpty()) return null
+        val (x, y) = calibration?.applyToPoint(keys, rawX, rawY) ?: (rawX to rawY)
         val geo = keys.firstOrNull { it.contains(x, y) } ?: keys.minByOrNull { k ->
             val cx = (k.left + k.right) * 0.5f
             val cy = (k.top + k.bottom) * 0.5f
@@ -230,28 +242,55 @@ object KeyboardLayout {
             dx * dx + dy * dy
         } ?: return null
 
-        val hasWeights = nextKeyWeights != null &&
+        val effectiveScale = hitboxScale.coerceIn(0f, 1f)
+        val hasWeights = effectiveScale > 0f &&
+            nextKeyWeights != null &&
             nextKeyWeights.size == LIU_ROOT_KEYS.length &&
             nextKeyWeights.any { it > 0f }
 
         val primary = if (hasWeights && geo.action is KeyAction.CharKey) {
-            applyDynamicHitbox(keys, geo, x, y, nextKeyWeights!!)
+            applyDynamicHitbox(keys, geo, x, y, nextKeyWeights!!, effectiveScale)
         } else {
             geo
         }
 
+        val gw = (geo.right - geo.left).coerceAtLeast(1f)
+        val gh = (geo.bottom - geo.top).coerceAtLeast(1f)
+        val gcx = (geo.left + geo.right) * 0.5f
+        val gcy = (geo.top + geo.bottom) * 0.5f
+        val dxNorm = (x - gcx) / gw
+        val dyNorm = (y - gcy) / gh
+        val shifted = primary !== geo
+        val geoW = if (hasWeights && geo.action is KeyAction.CharKey) {
+            val idx = rootKeyIndex(geo.action.ch)
+            if (idx >= 0) nextKeyWeights!![idx].coerceIn(0f, 1f) else 0f
+        } else {
+            0f
+        }
+        val primW = if (hasWeights && primary.action is KeyAction.CharKey) {
+            val idx = rootKeyIndex(primary.action.ch)
+            if (idx >= 0) nextKeyWeights!![idx].coerceIn(0f, 1f) else 0f
+        } else {
+            0f
+        }
+
         val pAction = primary.action
         if (pAction !is KeyAction.CharKey) {
-            return TouchHit(primary)
+            return TouchHit(
+                key = primary,
+                geoKey = geo,
+                hitboxShifted = shifted,
+                dxNorm = dxNorm,
+                dyNorm = dyNorm,
+                geoWeight = geoW,
+                primaryWeight = primW,
+            )
         }
         val pw = (primary.right - primary.left).coerceAtLeast(1f)
         val ph = (primary.bottom - primary.top).coerceAtLeast(1f)
         val pcx = (primary.left + primary.right) * 0.5f
         val pcy = (primary.top + primary.bottom) * 0.5f
         val normDist = hypot((x - pcx) / pw, (y - pcy) / ph)
-        if (normDist <= AMBIGUOUS_ZONE_RATIO) {
-            return TouchHit(primary)
-        }
 
         val dPrimary = hypot(x - pcx, y - pcy)
         var bestAltChar: Char? = null
@@ -268,13 +307,53 @@ object KeyboardLayout {
                 bestAltChar = act.ch
             }
         }
-        if (bestAltChar != null && bestAltDist > 0f && bestAltDist <= pw * 1.45f) {
-            val ratio = (dPrimary / bestAltDist).coerceIn(0f, 1f)
-            if (ratio >= ALT_RATIO_MIN) {
-                return TouchHit(primary, altChar = bestAltChar, altRatio = ratio)
-            }
+        val nearRatio = if (bestAltChar != null && bestAltDist > 0f && bestAltDist <= pw * 1.45f) {
+            (dPrimary / bestAltDist).coerceIn(0f, 1f)
+        } else {
+            0f
         }
-        return TouchHit(primary)
+        val nearChar = if (nearRatio > 0f) bestAltChar else null
+
+        if (normDist > AMBIGUOUS_ZONE_RATIO && nearChar != null && nearRatio >= ALT_RATIO_MIN) {
+            return TouchHit(
+                key = primary,
+                altChar = nearChar,
+                altRatio = nearRatio,
+                geoKey = geo,
+                hitboxShifted = shifted,
+                dxNorm = dxNorm,
+                dyNorm = dyNorm,
+                nearestAltChar = nearChar,
+                nearestAltRatio = nearRatio,
+                geoWeight = geoW,
+                primaryWeight = primW,
+            )
+        }
+        return TouchHit(
+            key = primary,
+            geoKey = geo,
+            hitboxShifted = shifted,
+            dxNorm = dxNorm,
+            dyNorm = dyNorm,
+            nearestAltChar = nearChar,
+            nearestAltRatio = nearRatio,
+            geoWeight = geoW,
+            primaryWeight = primW,
+        )
+    }
+
+    /**
+     * Compute dynamic hitbox damping factor from the highest touch-ambiguity ratio
+     * seen on earlier roots of the current composition. When an earlier root was a
+     * borderline edge tap, the prefix itself may be wrong; damping prevents the
+     * hitbox from pulling a clean subsequent tap onto a false continuation (e.g.
+     * turning "地" yal into "憂" hak).
+     */
+    fun hitboxScaleForPrefixAmbiguity(maxPriorAltRatio: Float): Float {
+        if (maxPriorAltRatio < 0.55f) return 1f
+        if (maxPriorAltRatio >= 0.70f) return 0.20f
+        val t = (maxPriorAltRatio - 0.55f) / 0.15f
+        return 1f - t * 0.80f
     }
 
     private fun applyDynamicHitbox(
@@ -283,6 +362,7 @@ object KeyboardLayout {
         x: Float,
         y: Float,
         weights: FloatArray,
+        hitboxScale: Float,
     ): KeySpec {
         val gw = (geo.right - geo.left).coerceAtLeast(1f)
         val gh = (geo.bottom - geo.top).coerceAtLeast(1f)
@@ -297,10 +377,20 @@ object KeyboardLayout {
         if (inDeadCenter && geoWeight > 0f) {
             return geo
         }
+        // When an earlier root had strong ambiguity, protect a confident inner tap
+        // even if the current (possibly wrong) prefix has zero weight on this key,
+        // leaving space for core touch-coordinate rescue.
+        if (hitboxScale < 0.5f) {
+            val inProtectedCore = abs(x - gcx) <= gw * 0.325f && abs(y - gcy) <= gh * 0.325f
+            if (inProtectedCore) {
+                return geo
+            }
+        }
 
+        val boost = MAX_HITBOX_BOOST * hitboxScale
         var bestKey = geo
-        var bestEffDist = hypot(x - gcx, y - gcy) - gw * MAX_HITBOX_BOOST * geoWeight
-        val maxReach = gw * 1.25f
+        var bestEffDist = hypot(x - gcx, y - gcy) - gw * boost * sqrt(geoWeight)
+        val maxReach = gw * 1.35f
 
         for (k in keys) {
             val act = k.action as? KeyAction.CharKey ?: continue
@@ -312,7 +402,7 @@ object KeyboardLayout {
             val cy = (k.top + k.bottom) * 0.5f
             val rawDist = hypot(x - cx, y - cy)
             if (rawDist > maxReach) continue
-            val effDist = rawDist - gw * MAX_HITBOX_BOOST * w
+            val effDist = rawDist - gw * boost * sqrt(w)
             if (effDist < bestEffDist) {
                 bestEffDist = effDist
                 bestKey = k
