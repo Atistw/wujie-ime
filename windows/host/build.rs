@@ -27,10 +27,10 @@ fn main() {
                 version_str: &ver_str,
                 is_dll: false,
                 product_name: &product_name,
-                file_description: "善解輸入法常駐程式",
+                file_description: "嘸界輸入法常駐程式",
                 internal_name: "shanjie-host.exe",
                 original_filename: "shanjie-host.exe",
-                company_name: "善解輸入法",
+                company_name: "嘸界輸入法",
             },
             include_bytes!("../assets/shanjie.ico"),
         );

@@ -102,15 +102,15 @@ done
 [ "${#BUNDLED[@]}" -gt 0 ] || fail "scripts/bundled-data.txt lists no file"
 [ -f LICENSES/Sparkle-MIT.txt ] || fail "LICENSES/Sparkle-MIT.txt is missing"
 
-SHIPPING_ID=com.nyanako.inputmethod.shanjie
-BUNDLE_ID="${BUNDLE_ID:-$SHIPPING_ID.dev}"
+SHIPPING_ID=io.github.atistw.inputmethod.wujie
+BUNDLE_ID="${BUNDLE_ID:-$SHIPPING_ID}"
 [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] || fail "BUNDLE_ID '$BUNDLE_ID' is not a reverse-DNS identifier"
 # docs/spec/install-and-update.md §2.1, §2.6, §6.1: the names by ID (scripts/check-app.sh and install-ime.sh use the same table). The base display
 # name must equal the folder name.
 if [ "$BUNDLE_ID" = "$SHIPPING_ID" ]; then
-  NAME_ZH=善解輸入法 NAME_EN=BopoMola
+  NAME_ZH=嘸界輸入法 NAME_EN="Wujie IME"
 else
-  NAME_ZH=善解（開發版） NAME_EN="BopoMola (Dev)"
+  NAME_ZH=嘸界輸入法（開發版） NAME_EN="Wujie IME (Dev)"
 fi
 OUT_DIR="${OUT_DIR:-build}"
 # rm -rf below acts on $OUT_DIR/<name>.app: keep it inside the repository.
@@ -178,7 +178,7 @@ touch "$ROOT/$OUT_DIR/.metadata_never_index"
 APP="$ROOT/$OUT_DIR/$NAME_ZH.app"
 # Both folder names, not only this ID's: a bundle left from a build with the other ID would otherwise sit next to this one
 # and be checked, wrapped by `make installer` or run by mistake.
-rm -rf "$ROOT/$OUT_DIR/善解輸入法.app" "$ROOT/$OUT_DIR/善解（開發版）.app"
+rm -rf "$ROOT/$OUT_DIR/善解輸入法.app" "$ROOT/$OUT_DIR/善解（開發版）.app" "$ROOT/$OUT_DIR/嘸界輸入法.app" "$ROOT/$OUT_DIR/嘸界輸入法（開發版）.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/zh-Hant.lproj" "$APP/Contents/Resources/en.lproj" \
   "$APP/Contents/Resources/LICENSES"
 cp "$BIN" "$APP/Contents/MacOS/shanjie"
@@ -207,7 +207,7 @@ rm -rf "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPAR
 # 善解更新.app (docs/spec/install-and-update.md §4.1–§4.5, §2.4, §2.5, §7.2): not sandboxed, not LSUIElement, and no SUFeedURL, SUPublicEDKey or
 # SUEnable* key: Sparkle reads those from the host, the input method that contains it. Its own Sparkle.framework has no XPC
 # services either.
-HELPER="$APP/Contents/Helpers/善解更新.app"
+HELPER="$APP/Contents/Helpers/嘸界更新.app"
 [ -x "$BIN_DIR/ShanjieUpdater" ] || fail "the Swift build produced no ShanjieUpdater executable"
 mkdir -p "$HELPER/Contents/MacOS" "$HELPER/Contents/Resources" "$HELPER/Contents/Frameworks"
 cp "$BIN_DIR/ShanjieUpdater" "$HELPER/Contents/MacOS/shanjie-updater"
@@ -253,8 +253,8 @@ cat > "$HELPER/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>shanjie-updater</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID.updater</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>善解更新</string>
-  <key>CFBundleDisplayName</key><string>善解更新</string>
+  <key>CFBundleName</key><string>嘸界更新</string>
+  <key>CFBundleDisplayName</key><string>嘸界更新</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
@@ -367,7 +367,7 @@ plutil -lint "$APP/Contents/Info.plist" >/dev/null
 # the user's data into a development or throwaway build's container (an inference; CI asserts it,
 # scripts/test-sandbox-migration.sh). Preferences are not listed: the system moved them by itself
 # (the same test asserts it). New-word learning lives in the same learning.tsv, so it moves with the folder.
-if [ "$BUNDLE_ID" = "$SHIPPING_ID" ]; then
+if [ "${SHANJIE_CONTAINER_MIGRATION:-}" = "1" ] && [ "$BUNDLE_ID" = "$SHIPPING_ID" ]; then
   cat > "$RES/container-migration.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

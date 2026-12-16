@@ -12,7 +12,7 @@ final class EnglishNoticeAdapter: NSObject, EnglishNoticePanel, NSWindowDelegate
     private static let width: CGFloat = 400
     private lazy var window: PanelWindow = {
         let w = PanelWindow(contentRect: .zero, styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: true)
-        w.title = "善解"
+        w.title = "嘸界輸入法"
         w.level = .floating
         w.hidesOnDeactivate = false
         w.isReleasedWhenClosed = false

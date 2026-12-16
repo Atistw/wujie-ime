@@ -4580,9 +4580,9 @@ impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
 #[cfg(windows)]
 fn configure_display_name() -> &'static str {
     if cfg!(feature = "release-ids") {
-        "善解輸入法設定"
+        "嘸界輸入法設定"
     } else {
-        "善解輸入法（開發版）設定"
+        "嘸界輸入法（開發版）設定"
     }
 }
 

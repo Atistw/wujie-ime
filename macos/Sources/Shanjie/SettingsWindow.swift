@@ -180,7 +180,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let w = SettingsNSWindow(contentRect: .zero, styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true
         w.contentView = container
-        w.title = "善解設定"
+        w.title = "嘸界設定"
         w.isOpaque = false
         w.backgroundColor = .clear
         w.isReleasedWhenClosed = false
@@ -307,7 +307,7 @@ struct SidebarFooter: View {
     private static var appName: String {
         let localized = (Bundle.main.localizedInfoDictionary?["CFBundleDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let plain = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        return localized ?? plain ?? "善解"
+        return localized ?? plain ?? "嘸界輸入法"
     }
 
     var body: some View {
@@ -527,7 +527,7 @@ struct SettingsPageForm: View {
                         .font(.caption).foregroundStyle(.secondary)
                     Text("個別設定的 App")
                     if model.appProfiles.isEmpty {
-                        Text("在 App 裡打開善解選單，勾選「\(MenuEntry.Text.appChat)」，就會列在這裡。")
+                        Text("在 App 裡打開嘸界選單，勾選「\(MenuEntry.Text.appChat)」，就會列在這裡。")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         ForEach(appLabels.sorted(model.appProfiles), id: \.row.bundle) { item in
@@ -747,13 +747,13 @@ struct SettingsPageForm: View {
 /// decisions behind it (what the version reads, when a check runs, what the result says) are `Updates`, in ShanjieKit.
 private struct AboutSections: View {
     /// The site's front page, also the cask's homepage (packaging/Casks/bopomola.rb).
-    private static let site = URL(string: "https://bopomola.dev/")!
+    private static let site = URL(string: "https://github.com/Atistw/wujie-ime")!
     /// The bundled models (docs/spec/models.md §1), read once; empty (no section) when models.tsv is missing or unreadable.
     private static let models = ModelList.load(from: Bundle.main.url(forResource: "models", withExtension: "tsv"))
     @ObservedObject var updates: Updates
 
     var body: some View {
-        Section("善解輸入法") {
+        Section("嘸界輸入法（Wujie IME）") {
             LabeledContent("版本", value: updates.versionText)
         }
         if !Self.models.isEmpty {
@@ -789,8 +789,8 @@ private struct AboutSections: View {
             }
         }
         Section {
-            Link("bopomola.dev", destination: Self.site)
-            Text("程式以 Apache-2.0 授權釋出，內含的 Sparkle 是 MIT；詞庫與模型的授權與出處在 App 的 Resources/LICENSES。")
+            Link("github.com/Atistw/wujie-ime", destination: Self.site)
+            Text("基於善解輸入法（BopoMola，Apache-2.0）衍生，內含 Sparkle（MIT）；詞庫與模型的授權與出處在 App 的 Resources/LICENSES。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

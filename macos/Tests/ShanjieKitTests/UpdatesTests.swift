@@ -30,14 +30,14 @@ final class UpdatesTests: XCTestCase {
     /// password, and (with U2) points to the installer's 「這台 Mac」.
     func testLocationNote() {
         XCTAssertEqual(UpdateText.location(bundleURL: URL(fileURLWithPath: "/Library/Input Methods/善解輸入法.app")), UpdateText.locationSystem)
-        XCTAssertTrue(UpdateText.locationSystem.contains("善解更新 wants permission to update 善解輸入法."))
+        XCTAssertTrue(UpdateText.locationSystem.contains("嘸界更新 wants permission to update 嘸界輸入法."))
         // The dialog itself is the system's (Chinese on a Chinese system); only that line is Sparkle's fixed English.
         XCTAssertTrue(UpdateText.locationSystem.contains("請你輸入密碼來允許更新；框裡有一行說明固定是英文"))
         for path in ["/Users/a/Library/Input Methods/善解輸入法.app", "/Users/a/Desktop/善解輸入法.app",
                      "/Library/Input Methods/sub/善解輸入法.app"] {
             XCTAssertEqual(UpdateText.location(bundleURL: URL(fileURLWithPath: path)), UpdateText.locationUser, path)
         }
-        XCTAssertTrue(UpdateText.locationUser.contains("系統會暫時停用善解"))
+        XCTAssertTrue(UpdateText.locationUser.contains("系統會暫時停用嘸界輸入法"))
         XCTAssertTrue(UpdateText.locationUser.hasSuffix("請重新下載安裝程式並選「這台 Mac」。"), "U2 ships the installer's 這台 Mac")
     }
 
@@ -382,9 +382,9 @@ final class UpdatesTests: XCTestCase {
 
     /// The fixed strings of the notification and the 關於 page.
     func testNotificationText() {
-        XCTAssertEqual(UpdateText.notificationTitle("0.8.0"), "善解有新版本 0.8.0")
+        XCTAssertEqual(UpdateText.notificationTitle("0.8.0"), "嘸界輸入法有新版本 0.8.0")
         XCTAssertEqual(UpdateText.notificationBody, "按這裡更新；也可以從輸入選單更新。")
-        XCTAssertEqual(UpdateText.permissionOff, "系統設定裡關閉了善解的通知")
+        XCTAssertEqual(UpdateText.permissionOff, "系統設定裡關閉了嘸界輸入法的通知")
         XCTAssertEqual(UpdateText.openNotificationSettings, "打開通知設定")
     }
 }

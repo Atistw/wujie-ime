@@ -5,7 +5,7 @@ import Foundation
 /// tests reach the decisions without Sparkle.
 public enum UpdateHost {
     /// The folder names scripts/build-app.sh gives the shipping and the development ID.
-    public static let appNames = ["善解輸入法.app", "善解（開發版）.app"]
+    public static let appNames = ["嘸界輸入法.app", "嘸界輸入法（開發版）.app"]
 
     /// The two places an input method bundle may be installed: the system's and the user's Input Methods folder. The home
     /// (`pw_dir`) is resolved with realpath first, so a home given through a symlink, with other letter case or a trailing

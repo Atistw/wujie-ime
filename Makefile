@@ -7,11 +7,11 @@ SWIFT_OUT := macos/.build/out
 # The bundle folders (docs/spec/macos-shell.md §1.3, docs/spec/install-and-update.md §2.1, §2.6, §6.1): APP_NAME for the shipping bundle ID,
 # DEV_APP_NAME for any other (the default local build and the selftest's throwaway IDs). LEGACY_APP_NAME is the earlier name,
 # still cleaned up by clean-bundle.
-APP_NAME := 善解輸入法.app
-DEV_APP_NAME := 善解（開發版）.app
+APP_NAME := 嘸界輸入法.app
+DEV_APP_NAME := 嘸界輸入法（開發版）.app
 LEGACY_APP_NAME := shanjie.app
 INSTALLER_NAME := 安裝善解輸入法.app
-SHIPPING_ID := com.nyanako.inputmethod.shanjie
+SHIPPING_ID := io.github.atistw.inputmethod.wujie
 LSREGISTER := /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 rust:
