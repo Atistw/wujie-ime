@@ -18,7 +18,10 @@ val stageJniLibs = tasks.register<Sync>("stageShanjieJniLibs") {
 val stageBundleAssets = tasks.register<Sync>("stageShanjieBundleAssets") {
     into(layout.buildDirectory.dir("generated/shanjieAssets/shanjie-data"))
     if (!skipBundleData && packedDataDir.isDirectory) {
-        from(packedDataDir)
+        from(packedDataDir) {
+            // Never bundle proprietary/user-supplied .cin tables into APK assets.
+            exclude("liu/**", "**/*.cin")
+        }
     }
 }
 
