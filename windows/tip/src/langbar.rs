@@ -387,7 +387,7 @@ pub const fn icon_glyph(ascii: bool) -> &'static str {
     if ascii {
         "英"
     } else {
-        "解"
+        "嘸"
     }
 }
 
@@ -2038,6 +2038,12 @@ mod tests {
         assert!(!build_menu_spec(&c_upd, tim_inp).iter().any(|e| matches!(e, MenuEntry::Item { label, .. } if label.starts_with("有新版本"))));
         c_upd.update_avail = (1, 0, 0);
         assert!(!build_menu_spec(&c_upd, default_inputs()).iter().any(|e| matches!(e, MenuEntry::Item { label, .. } if label.starts_with("有新版本"))));
+    }
+
+    #[test]
+    fn icon_glyph_uses_wujie_character() {
+        assert_eq!(icon_glyph(false), "嘸");
+        assert_eq!(icon_glyph(true), "英");
     }
 
     #[test]
