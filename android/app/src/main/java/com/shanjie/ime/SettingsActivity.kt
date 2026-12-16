@@ -2,8 +2,10 @@ package com.shanjie.ime
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.pm.PackageManager
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -41,6 +43,10 @@ class SettingsActivity : Activity() {
 
     private lateinit var tableStore: LiuTableStore
     private lateinit var userPhraseStore: UserPhraseStore
+    private lateinit var calibrationStore: TouchCalibrationStore
+    private lateinit var calibrationStatusText: TextView
+    private lateinit var calibrationToggleButton: Button
+    private lateinit var calibrationResetButton: Button
     private lateinit var imeStatusText: TextView
     private lateinit var tableStatusText: TextView
     private lateinit var dataStatusText: TextView
@@ -63,6 +69,11 @@ class SettingsActivity : Activity() {
     private lateinit var checkUpdateButton: Button
     private lateinit var installUpdateButton: Button
     private lateinit var autoCheckUpdateButton: Button
+    private var telemetryCard: LinearLayout? = null
+    private var telemetryBadgeText: TextView? = null
+    private var telemetryStatusText: TextView? = null
+    private var telemetryToggleButton: Button? = null
+    private var telemetryClearButton: Button? = null
     private var latestAvailableRelease: ReleaseInfo? = null
     private var pendingInstallApk: File? = null
     private var updateBusy = false
@@ -72,6 +83,7 @@ class SettingsActivity : Activity() {
         super.onCreate(savedInstanceState)
         tableStore = LiuTableStore(filesDir)
         userPhraseStore = UserPhraseStore(filesDir)
+        calibrationStore = TouchCalibrationStore(this)
         setContentView(buildContentView())
         UpdateStatusBus.onInstallStatusChanged = { msg ->
             mainHandler.post {
@@ -299,6 +311,52 @@ class SettingsActivity : Activity() {
         voiceCard.addView(playStoreVoiceButton, buttonParams())
         root.addView(voiceCard, cardParams())
 
+        val calCard = makeCard()
+        val calTitle = TextView(this).apply {
+            text = "盲打習慣配適（個人觸控校準）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1A1C1E"))
+            setPadding(0, 0, 0, dp(6))
+        }
+        val calDesc = TextView(this).apply {
+            text = "每個人手機寬度與大拇指落點習慣不同。花 30 秒自然打完 30 鍵，系統會自動學習你各排的偏移中心並即時套用（直式與橫式分開記憶）。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#4B5563"))
+            setPadding(0, 0, 0, dp(6))
+        }
+        calibrationStatusText = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor("#1D4ED8"))
+            setPadding(0, 0, 0, dp(8))
+        }
+        val startCalButton = makeButton("開始 30 秒盲打配適", primary = true) {
+            startActivity(Intent(this, TouchCalibrationActivity::class.java))
+        }
+        calibrationToggleButton = makeButton("個人配適：停用", primary = false) {
+            val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            val current = calibrationStore.load(landscape)
+            if (current.sampleCount >= TouchCalibration.MIN_SAMPLES) {
+                val next = !current.enabled
+                calibrationStore.setEnabled(landscape, next)
+                showMessage(if (next) "已啟用個人盲打配適，切回鍵盤立即生效。" else "已暫時停用個人盲打配適（保留資料）。")
+                refreshStatus()
+            }
+        }
+        calibrationResetButton = makeButton("重設目前方向配適（恢復預設）", primary = false) {
+            val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            calibrationStore.reset(landscape)
+            showMessage("已清除目前方向的盲打配適，恢復預設鍵盤幾何判定。")
+            refreshStatus()
+        }
+        calCard.addView(calTitle)
+        calCard.addView(calDesc)
+        calCard.addView(calibrationStatusText)
+        calCard.addView(startCalButton, buttonParams())
+        calCard.addView(calibrationToggleButton, buttonParams())
+        calCard.addView(calibrationResetButton, buttonParams())
+        root.addView(calCard, cardParams())
+
         val updateCard = makeCard()
         val updateTitle = TextView(this).apply {
             text = "版本與自動更新（GitHub Releases）"
@@ -339,6 +397,108 @@ class SettingsActivity : Activity() {
         updateCard.addView(autoCheckUpdateButton, buttonParams())
         updateCard.addView(openReleasesButton, buttonParams())
         root.addView(updateCard, cardParams())
+
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val orientLabel = if (landscape) "橫式" else "直式"
+        val cal = calibrationStore.load(landscape)
+        calibrationStatusText.text = "目前（$orientLabel）：${cal.formatSummary()}"
+        val hasCal = cal.sampleCount >= TouchCalibration.MIN_SAMPLES
+        calibrationToggleButton.isEnabled = hasCal
+        calibrationToggleButton.text = when {
+            !hasCal -> "個人配適：尚未建立（請先按上方開始配適）"
+            cal.enabled -> "個人配適：已啟用（點此暫停）"
+            else -> "個人配適：已暫停（點此啟用）"
+        }
+        calibrationResetButton.isEnabled = hasCal
+
+        if (TouchTelemetryLogger.isDebuggable(this)) {
+            val card = makeCard()
+            telemetryCard = card
+
+            val devPill = TextView(this).apply {
+                text = "⚠ 開發人員偵錯功能（預設關閉）"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#92400E"))
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#FDE68A"))
+                    cornerRadius = dp(6).toFloat()
+                }
+            }
+            val telemetryTitle = TextView(this).apply {
+                text = "打字熱區與盲打習慣紀錄"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#7C2D12"))
+                setPadding(0, dp(8), 0, dp(6))
+            }
+            val telemetryNotice = TextView(this).apply {
+                text = "聲明：此為給開發人員使用的偵錯功能，專門用於分析觸控落點、適配個人打字熱區與盲打習慣。\n" +
+                    "開啟後會在本機紀錄您按下的按鍵座標、組字碼與上字內容（密碼欄自動跳過，資料僅存於本機私有目錄、絕不上傳網路）。非偵錯需求請保持關閉，分析完畢請立即停用並清空。"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(Color.parseColor("#451A03"))
+                setPadding(0, 0, 0, dp(8))
+            }
+            telemetryBadgeText = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+            }
+            telemetryStatusText = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#57534E"))
+                setPadding(0, dp(6), 0, dp(10))
+            }
+            telemetryToggleButton = makeButton("開啟開發人員偵錯紀錄（預設關閉）", primary = false) {
+                val currentlyOn = TouchTelemetryLogger.isEnabled(this)
+                if (currentlyOn) {
+                    TouchTelemetryLogger.setEnabled(this, false)
+                    showMessage("已停止開發人員偵錯紀錄。")
+                    refreshStatus()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("開啟開發人員偵錯紀錄？")
+                        .setMessage(
+                            "此為開發人員專用偵錯功能，用於分析並適配個人打字熱區與盲打習慣。\n\n" +
+                                "開啟期間會在本機紀錄您按下的按鍵座標、組字碼與上字內容（自動跳過密碼欄，絕不上傳網路）。\n\n" +
+                                "確定要暫時開啟嗎？建議測試完畢後立即關閉並清空紀錄。",
+                        )
+                        .setPositiveButton("確認開啟") { _, _ ->
+                            TouchTelemetryLogger.setEnabled(this, true)
+                            showMessage("已開啟開發人員偵錯紀錄（自動跳過密碼欄，測完請立即關閉）。")
+                            refreshStatus()
+                        }
+                        .setNegativeButton("維持關閉", null)
+                        .show()
+                }
+            }
+            telemetryClearButton = makeButton("清空本機偵錯紀錄", primary = false) {
+                TouchTelemetryLogger.clear(this)
+                showMessage("已清空本機開發人員偵錯紀錄。")
+                refreshStatus()
+            }
+            card.addView(
+                devPill,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            card.addView(telemetryTitle)
+            card.addView(telemetryNotice)
+            card.addView(
+                telemetryBadgeText,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            card.addView(telemetryStatusText)
+            card.addView(telemetryToggleButton, buttonParams())
+            card.addView(telemetryClearButton, buttonParams())
+            root.addView(card, cardParams())
+        }
 
         val enableBtn = makeButton("1. 前往系統啟用嘸界輸入法", primary = false) {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -561,6 +721,49 @@ class SettingsActivity : Activity() {
         addPhraseButton.isEnabled = !busy
         importPhraseButton.isEnabled = !busy
         clearPhraseButton.isEnabled = !busy && phrases.isNotEmpty()
+
+        if (TouchTelemetryLogger.isDebuggable(this)) {
+            val enabled = TouchTelemetryLogger.isEnabled(this)
+            val stats = TouchTelemetryLogger.readStats(this)
+            val kb = stats.sizeBytes / 1024.0
+
+            telemetryCard?.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (enabled) "#FEF2F2" else "#FFFBEB"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(2), Color.parseColor(if (enabled) "#DC2626" else "#D97706"))
+            }
+            telemetryBadgeText?.apply {
+                text = if (enabled) {
+                    "● 偵錯紀錄開啟中！正在紀錄按鍵與上字內容（測完請立即停止）"
+                } else {
+                    "○ 目前狀態：已關閉（預設安全狀態）"
+                }
+                setTextColor(Color.parseColor(if (enabled) "#991B1B" else "#78350F"))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (enabled) "#FEE2E2" else "#FEF3C7"))
+                    cornerRadius = dp(8).toFloat()
+                }
+            }
+            telemetryStatusText?.text = String.format(
+                "本機已存紀錄：%d 筆（%.1f KB）｜正式發佈版自動鎖定停用。",
+                stats.lineCount,
+                kb,
+            )
+            telemetryToggleButton?.apply {
+                text = if (enabled) {
+                    "立即停止開發人員偵錯紀錄"
+                } else {
+                    "開啟開發人員偵錯紀錄（預設關閉）"
+                }
+                setTextColor(if (enabled) Color.WHITE else Color.parseColor("#7C2D12"))
+                background = GradientDrawable().apply {
+                    setColor(if (enabled) Color.parseColor("#DC2626") else Color.WHITE)
+                    cornerRadius = dp(10).toFloat()
+                    if (!enabled) setStroke(dp(1), Color.parseColor("#D97706"))
+                }
+            }
+            telemetryClearButton?.isEnabled = stats.lineCount > 0
+        }
     }
 
     private var settingsVoiceManager: VoiceInputManager? = null

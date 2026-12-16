@@ -267,7 +267,7 @@ impl LiuComposer {
                         }
                     }
                 }
-                for cand in self.table.adjacent_key_candidates(&self.buf, 24) {
+                for cand in self.table.adjacent_key_candidates(&self.buf, 36) {
                     if !neighbors.contains(&cand) {
                         neighbors.push(cand);
                     }
@@ -289,8 +289,11 @@ impl LiuComposer {
     }
 
 
-    /// Collect alternative candidates from single-key touch ambiguity substitutions along `self.buf`,
+    /// Collect alternative candidates from touch ambiguity substitutions along `self.buf`,
     /// paired with their spatial penalty `LIU_TOUCH_SPATIAL_WEIGHT * (1.0 - alt_ratio)`.
+    /// When the exact code has zero hits (`primary_cands.is_empty()`) and length is 3..=4,
+    /// also checks pairwise combinations of high-confidence ambiguous keys (`alt_ratio >= 0.55`)
+    /// so simultaneous edge taps (e.g. "onca" -> "pncq") can still be rescued cleanly.
     fn collect_touch_alt_candidates(&self, primary_cands: &[String]) -> Vec<(String, f64)> {
         if !(2..=4).contains(&self.buf.len())
             || self.touch_alts.len() != self.buf.len()
@@ -301,12 +304,8 @@ impl LiuComposer {
         }
         let mut alt_bytes = self.buf.as_bytes().to_vec();
         let mut out: Vec<(String, f64)> = Vec::new();
-        for (i, hint) in self.touch_alts.iter().enumerate() {
-            let Some(h) = hint else { continue };
-            let orig = alt_bytes[i];
-            alt_bytes[i] = h.alt_ch as u8;
-            let penalty = LIU_TOUCH_SPATIAL_WEIGHT * (1.0 - f64::from(h.alt_ratio));
-            if let Ok(alt_code) = std::str::from_utf8(&alt_bytes) {
+        let mut push_code = |bytes: &[u8], penalty: f64| {
+            if let Ok(alt_code) = std::str::from_utf8(bytes) {
                 for cand in self.table.candidates(alt_code) {
                     if primary_cands.contains(cand) {
                         continue;
@@ -320,7 +319,40 @@ impl LiuComposer {
                     }
                 }
             }
+        };
+
+        for (i, hint) in self.touch_alts.iter().enumerate() {
+            let Some(h) = hint else { continue };
+            let orig = alt_bytes[i];
+            alt_bytes[i] = h.alt_ch as u8;
+            let penalty = LIU_TOUCH_SPATIAL_WEIGHT * (1.0 - f64::from(h.alt_ratio));
+            push_code(&alt_bytes, penalty);
             alt_bytes[i] = orig;
+        }
+
+        if primary_cands.is_empty() && (3..=4).contains(&self.buf.len()) {
+            const PAIR_MIN_RATIO: f32 = 0.55;
+            let strong: Vec<(usize, TouchHint)> = self
+                .touch_alts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, h)| h.filter(|x| x.alt_ratio >= PAIR_MIN_RATIO).map(|x| (i, x)))
+                .collect();
+            for a in 0..strong.len() {
+                for b in (a + 1)..strong.len() {
+                    let (i, hi) = strong[a];
+                    let (j, hj) = strong[b];
+                    let orig_i = alt_bytes[i];
+                    let orig_j = alt_bytes[j];
+                    alt_bytes[i] = hi.alt_ch as u8;
+                    alt_bytes[j] = hj.alt_ch as u8;
+                    let penalty = LIU_TOUCH_SPATIAL_WEIGHT * (1.0 - f64::from(hi.alt_ratio))
+                        + LIU_TOUCH_SPATIAL_WEIGHT * (1.0 - f64::from(hj.alt_ratio));
+                    push_code(&alt_bytes, penalty);
+                    alt_bytes[i] = orig_i;
+                    alt_bytes[j] = orig_j;
+                }
+            }
         }
         out
     }
@@ -810,6 +842,55 @@ mod tests {
         assert_eq!(w[idx_a], 0.0);
         let sum: f32 = w.iter().sum();
         assert!((sum - 1.0).abs() < 1e-4, "sum should normalize to 1.0, got {sum}");
+    }
+
+    #[test]
+    fn liu_touch_rescue_dual_key_ambiguous_invalid_code_rescues_target() {
+        let cin = "%chardef begin\npncq 像\n%chardef end\n";
+        let mut c = LiuComposer::new(Arc::new(LiuTable::parse(cin)));
+        let scorer = |_: &str, cs: &[String]| -> Vec<f64> {
+            cs.iter().map(|s| if s == "像" { 2.0 } else { 0.0 }).collect()
+        };
+        let step1 = c.key_full_with_touch(
+            &Key::ch('o', 0), "想像", scorer, false, |_| false, |_| false, |_| Vec::new(),
+            Some(TouchHint { alt_ch: 'p', alt_ratio: 0.70 }),
+        );
+        assert!(step1.handled);
+        c.key_full_with_touch(
+            &Key::ch('n', 0), "想像", scorer, false, |_| false, |_| false, |_| Vec::new(), None,
+        );
+        c.key_full_with_touch(
+            &Key::ch('c', 0), "想像", scorer, false, |_| false, |_| false, |_| Vec::new(), None,
+        );
+        c.key_full_with_touch(
+            &Key::ch('a', 0), "想像", scorer, false, |_| false, |_| false, |_| Vec::new(),
+            Some(TouchHint { alt_ch: 'q', alt_ratio: 0.85 }),
+        );
+        assert_eq!(c.candidates().first().map(String::as_str), Some("像"));
+    }
+
+    #[test]
+    fn liu_touch_rescue_dual_key_does_not_fire_when_exact_code_valid() {
+        let cin = "%chardef begin\nonca 舊\npncq 像\n%chardef end\n";
+        let mut c = LiuComposer::new(Arc::new(LiuTable::parse(cin)));
+        let scorer = |_: &str, cs: &[String]| -> Vec<f64> {
+            cs.iter().map(|s| if s == "像" { 2.0 } else { 0.0 }).collect()
+        };
+        c.key_full_with_touch(
+            &Key::ch('o', 0), "想像", scorer, false, |_| false, |_| false, |_| Vec::new(),
+            Some(TouchHint { alt_ch: 'p', alt_ratio: 0.70 }),
+        );
+        c.key_full_with_touch(
+            &Key::ch('n', 0), "想像", scorer, false, |_| false, |_| false, |_| Vec::new(), None,
+        );
+        c.key_full_with_touch(
+            &Key::ch('c', 0), "想像", scorer, false, |_| false, |_| false, |_| Vec::new(), None,
+        );
+        c.key_full_with_touch(
+            &Key::ch('a', 0), "想像", scorer, false, |_| false, |_| false, |_| Vec::new(),
+            Some(TouchHint { alt_ch: 'q', alt_ratio: 0.85 }),
+        );
+        assert_eq!(c.candidates(), &["舊".to_string()]);
     }
 
     #[test]

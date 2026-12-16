@@ -41,6 +41,10 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     private lateinit var userPhraseStore: UserPhraseStore
     private lateinit var phrasePredictor: PhrasePredictor
     private lateinit var voiceInputManager: VoiceInputManager
+    private lateinit var telemetryLogger: TouchTelemetryLogger
+    private lateinit var calibrationStore: TouchCalibrationStore
+    private val preeditAltRatios = ArrayDeque<Float>()
+    private var activeCommitCapture: StringBuilder? = null
     private var rootContainer: LinearLayout? = null
     private var candidateBar: CandidateBarView? = null
     private var hardwareCandidateBar: CandidateBarView? = null
@@ -67,6 +71,8 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         userPhraseStore = UserPhraseStore(filesDir)
         phrasePredictor = PhrasePredictor(userPhrases = userPhraseStore.loadPhrases())
         loadedPhraseStamp = userPhraseStore.stamp()
+        telemetryLogger = TouchTelemetryLogger(this)
+        calibrationStore = TouchCalibrationStore(this)
         controller = ImeController(this, phrasePredictor)
         voiceInputManager = VoiceInputManager(
             context = this,
@@ -125,7 +131,18 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         candidateBar?.refreshOrientation()
         hardwareCandidateBar?.refreshOrientation()
         keyboardView?.refreshOrientation()
+        refreshTouchCalibration()
         rootContainer?.requestLayout()
+    }
+
+    private fun refreshTouchCalibration() {
+        val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        keyboardView?.updateCalibration(calibrationStore.load(landscape))
+    }
+
+    private fun updateHitboxDamping() {
+        val maxAlt = preeditAltRatios.maxOrNull() ?: 0f
+        keyboardView?.updateHitboxScale(KeyboardLayout.hitboxScaleForPrefixAmbiguity(maxAlt))
     }
 
     private fun extraBottomBufferPx(): Int {
@@ -157,7 +174,25 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     }
 
     private fun buildCandidateBar(): CandidateBarView = CandidateBarView(this).apply {
-        onCandidateClick = { idx -> controller.onCandidateClick(idx) }
+        onCandidateClick = { idx ->
+            val before = controller.currentState()
+            val ctxBefore = getLeftContext(4)
+            val capture = StringBuilder()
+            activeCommitCapture = capture
+            try {
+                controller.onCandidateClick(idx)
+            } finally {
+                activeCommitCapture = null
+            }
+            telemetryLogger.logCandidatePick(
+                index = idx,
+                isPrediction = before.isPrediction,
+                preBefore = before.preedit,
+                committed = capture.toString(),
+                candidatesBefore = before.candidates,
+                leftContext = ctxBefore,
+            )
+        }
         onImportBannerClick = { controller.onImportBannerClick() }
         onToggleEnglishMode = { controller.onToggleEnglishMode() }
         onToggleSimplified = {
@@ -179,9 +214,85 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     override fun onCreateInputView(): View {
         val bar = buildCandidateBar()
         val kb = KeyboardCanvasView(this).apply {
-            onKeyAction = { action ->
+            onTouchAction = { action, snap ->
                 hardwareInputActive = false
-                controller.onKeyAction(action)
+                val before = controller.currentState()
+                val ctxBefore = getLeftContext(4)
+                val capture = StringBuilder()
+                activeCommitCapture = capture
+                try {
+                    controller.onKeyAction(action)
+                } finally {
+                    activeCommitCapture = null
+                }
+                val after = controller.currentState()
+                if (after.preedit.isEmpty()) {
+                    preeditAltRatios.clear()
+                } else if (action is KeyAction.CharKey && after.preedit.length > before.preedit.length) {
+                    preeditAltRatios.addLast(action.altRatio)
+                } else if (action is KeyAction.Backspace && after.preedit.length < before.preedit.length) {
+                    if (preeditAltRatios.isNotEmpty()) preeditAltRatios.removeLast()
+                }
+                while (preeditAltRatios.size > after.preedit.length) {
+                    preeditAltRatios.removeFirst()
+                }
+                updateHitboxDamping()
+                val hit = snap.hit
+                val geoKey = hit?.geoKey
+                val primKey = hit?.key
+                val actName = when {
+                    snap.swipeDir == SwipeDirection.UP -> "swipe_up"
+                    snap.swipeDir == SwipeDirection.DOWN -> "swipe_down"
+                    action is KeyAction.CharKey -> "char"
+                    action is KeyAction.DirectChar -> "direct"
+                    action is KeyAction.Space -> "space"
+                    action is KeyAction.Backspace -> "bs"
+                    action is KeyAction.Enter -> "enter"
+                    action is KeyAction.Shift -> "shift"
+                    action is KeyAction.ToggleMode -> "mode"
+                    action is KeyAction.Globe -> "globe"
+                    else -> "other"
+                }
+                val keyW = if (geoKey != null) (geoKey.right - geoKey.left).toInt() else 0
+                val keyH = if (geoKey != null) (geoKey.bottom - geoKey.top).toInt() else 0
+                telemetryLogger.logTap(
+                    TouchTapEvent(
+                        ts = System.currentTimeMillis(),
+                        action = actName,
+                        geoLabel = geoKey?.label ?: "",
+                        hitLabel = primKey?.label ?: "",
+                        hitboxShifted = hit?.hitboxShifted ?: false,
+                        dxNorm = hit?.dxNorm ?: 0f,
+                        dyNorm = hit?.dyNorm ?: 0f,
+                        downX = snap.downX.toInt(),
+                        downY = snap.downY.toInt(),
+                        upX = snap.upX.toInt(),
+                        upY = snap.upY.toInt(),
+                        keyW = keyW,
+                        keyH = keyH,
+                        altChar = hit?.altChar,
+                        altRatio = hit?.altRatio ?: 0f,
+                        nearestAltChar = hit?.nearestAltChar,
+                        nearestAltRatio = hit?.nearestAltRatio ?: 0f,
+                        geoWeight = hit?.geoWeight ?: 0f,
+                        primaryWeight = hit?.primaryWeight ?: 0f,
+                        preBefore = before.preedit,
+                        preAfter = after.preedit,
+                        candidates = after.candidates,
+                        isPrediction = after.isPrediction,
+                        committed = capture.toString(),
+                        leftContext = ctxBefore,
+                    ),
+                )
+            }
+            onPointerOverlap = { activeLbl, secondLbl, px, py ->
+                telemetryLogger.logMultiTouch(
+                    activeKey = activeLbl,
+                    secondKey = secondLbl,
+                    x = px.toInt(),
+                    y = py.toInt(),
+                    preedit = controller.currentState().preedit,
+                )
             }
             onGlobeLongPress = { controller.onGlobeLongPress() }
         }
@@ -213,6 +324,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         candidateBar = bar
         keyboardView = kb
         rootContainer = container
+        refreshTouchCalibration()
         updateKeyboardVisibility()
         onUiStateChanged(controller.currentState())
         container.post { container.requestApplyInsets() }
@@ -228,6 +340,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        telemetryLogger.updateInputField(attribute)
         inputSessionActive = true
         handledHardwareKeys.clear()
         hardwareInputActive = isPhysicalKeyboardAttached()
@@ -242,11 +355,13 @@ class ShanjieImeService : InputMethodService(), ImeHost {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        telemetryLogger.updateInputField(info)
         inputSessionActive = true
         updateKeyboardVisibility()
         candidateBar?.refreshOrientation()
         hardwareCandidateBar?.refreshOrientation()
         keyboardView?.refreshOrientation()
+        refreshTouchCalibration()
         setCandidatesViewShown(false)
         if (!deliverPendingVoiceResult() && VoiceResultBus.peekResult() != null) {
             schedulePendingVoiceDelivery()
@@ -311,6 +426,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         cancelPendingVoiceDeliveries()
         VoiceResultBus.onProxyFinished = null
         voiceInputManager.destroy()
+        telemetryLogger.close()
         initExecutor.shutdownNow()
         closeEngine()
         super.onDestroy()
@@ -457,6 +573,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     }
 
     override fun commitText(text: String) {
+        activeCommitCapture?.append(text)
         currentInputConnection?.commitText(text, 1)
     }
 
@@ -573,6 +690,10 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         } else {
             null
         }
+        if (state.preedit.isEmpty()) {
+            preeditAltRatios.clear()
+        }
         keyboardView?.updateNextKeyWeights(weights)
+        updateHitboxDamping()
     }
 }

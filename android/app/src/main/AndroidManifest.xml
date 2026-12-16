@@ -43,6 +43,11 @@
         </activity>
 
         <activity
+            android:name=".TouchCalibrationActivity"
+            android:exported="false"
+            android:label="盲打習慣配適" />
+
+        <activity
             android:name=".VoiceInputProxyActivity"
             android:excludeFromRecents="true"
             android:exported="false"
