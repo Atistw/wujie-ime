@@ -16,10 +16,10 @@ final class UpdateHostTests: XCTestCase {
 
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: tmp) }
 
-    /// Makes `<dir>/<name>/Contents/Helpers/善解更新.app` and returns the helper's URL.
+    /// Makes `<dir>/<name>/Contents/Helpers/嘸界更新.app` and returns the helper's URL.
     @discardableResult
     private func helper(in dir: String, _ name: String) throws -> URL {
-        let h = URL(fileURLWithPath: dir).appendingPathComponent(name + "/Contents/Helpers/善解更新.app")
+        let h = URL(fileURLWithPath: dir).appendingPathComponent(name + "/Contents/Helpers/嘸界更新.app")
         try FileManager.default.createDirectory(at: h, withIntermediateDirectories: true)
         return h
     }
@@ -36,8 +36,8 @@ final class UpdateHostTests: XCTestCase {
     }
 
     func testACopyElsewhereIsRejected() throws {
-        XCTAssertNil(UpdateHost.host(helper: try helper(in: tmp.path + "/Desktop", "善解輸入法.app"), roots: [root]))
-        XCTAssertNil(UpdateHost.host(helper: try helper(in: root + "/sub", "善解輸入法.app"), roots: [root]), "not directly in the folder")
+        XCTAssertNil(UpdateHost.host(helper: try helper(in: tmp.path + "/Desktop", "嘸界輸入法.app"), roots: [root]))
+        XCTAssertNil(UpdateHost.host(helper: try helper(in: root + "/sub", "嘸界輸入法.app"), roots: [root]), "not directly in the folder")
     }
 
     func testAnotherAppNameInTheRightFolderIsRejected() throws {
@@ -45,22 +45,22 @@ final class UpdateHostTests: XCTestCase {
     }
 
     func testAHelperThatIsNotNestedThreeDeepIsRejected() throws {
-        let h = URL(fileURLWithPath: root + "/善解輸入法.app")  // the host itself as "helper": three levels up is not the folder
+        let h = URL(fileURLWithPath: root + "/嘸界輸入法.app")  // the host itself as "helper": three levels up is not the folder
         try FileManager.default.createDirectory(at: h, withIntermediateDirectories: true)
         XCTAssertNil(UpdateHost.host(helper: h, roots: [root]))
     }
 
     func testASymlinkIsResolvedByRealpath() throws {
         // A link in the allowed folder that leads out of it: the real path is elsewhere.
-        let real = try helper(in: tmp.path + "/elsewhere", "善解輸入法.app").deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        try FileManager.default.createSymbolicLink(atPath: root + "/善解輸入法.app", withDestinationPath: real.path)
-        let viaLink = URL(fileURLWithPath: root + "/善解輸入法.app/Contents/Helpers/善解更新.app")
+        let real = try helper(in: tmp.path + "/elsewhere", "嘸界輸入法.app").deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        try FileManager.default.createSymbolicLink(atPath: root + "/嘸界輸入法.app", withDestinationPath: real.path)
+        let viaLink = URL(fileURLWithPath: root + "/嘸界輸入法.app/Contents/Helpers/嘸界更新.app")
         XCTAssertNil(UpdateHost.host(helper: viaLink, roots: [root]))
         // A link from elsewhere that leads into the allowed folder resolves to the allowed path.
-        let h = try helper(in: root, "善解（開發版）.app")
-        try FileManager.default.createSymbolicLink(atPath: tmp.path + "/link.app", withDestinationPath: root + "/善解（開發版）.app")
-        let via = URL(fileURLWithPath: tmp.path + "/link.app/Contents/Helpers/善解更新.app")
-        XCTAssertEqual(UpdateHost.host(helper: via, roots: [root])?.path, root + "/善解（開發版）.app")
+        let h = try helper(in: root, "嘸界輸入法（開發版）.app")
+        try FileManager.default.createSymbolicLink(atPath: tmp.path + "/link.app", withDestinationPath: root + "/嘸界輸入法（開發版）.app")
+        let via = URL(fileURLWithPath: tmp.path + "/link.app/Contents/Helpers/嘸界更新.app")
+        XCTAssertEqual(UpdateHost.host(helper: via, roots: [root])?.path, root + "/嘸界輸入法（開發版）.app")
         _ = h
     }
 
@@ -81,16 +81,16 @@ final class UpdateHostTests: XCTestCase {
         let roots = UpdateHost.roots(home: home)
         for dir in [home + "/Library/Containers/com.nyanako.inputmethod.shanjie/Data/Library/Input Methods",
                     home + "/Library/Containers/com.nyanako.inputmethod.shanjie/Data", home + "/Desktop"] {
-            XCTAssertNil(UpdateHost.host(helper: try helper(in: dir, "善解輸入法.app"), roots: roots), dir)
+            XCTAssertNil(UpdateHost.host(helper: try helper(in: dir, "嘸界輸入法.app"), roots: roots), dir)
         }
-        XCTAssertEqual(UpdateHost.host(helper: try helper(in: home + "/Library/Input Methods", "善解輸入法.app"), roots: roots)?.path,
-                       home + "/Library/Input Methods/善解輸入法.app", "the control: the same home's real folder passes")
+        XCTAssertEqual(UpdateHost.host(helper: try helper(in: home + "/Library/Input Methods", "嘸界輸入法.app"), roots: roots)?.path,
+                       home + "/Library/Input Methods/嘸界輸入法.app", "the control: the same home's real folder passes")
     }
 
     /// A home that is a prefix of another (`/Users/a` and `/Users/ab`) gives the other no way in.
     func testHomePrefixBoundary() throws {
         let a = tmp.path + "/a", ab = tmp.path + "/ab"
-        let h = try helper(in: ab + "/Library/Input Methods", "善解輸入法.app")
+        let h = try helper(in: ab + "/Library/Input Methods", "嘸界輸入法.app")
         XCTAssertNil(UpdateHost.host(helper: h, roots: UpdateHost.roots(home: a)))
         XCTAssertNotNil(UpdateHost.host(helper: h, roots: UpdateHost.roots(home: ab)))
     }
@@ -143,14 +143,14 @@ final class UpdateHostTests: XCTestCase {
             XCTAssertEqual(UpdateHost.roots(home: given), ["/Library/Input Methods", home + "/Library/Input Methods"], given)
         }
         XCTAssertEqual(UpdateHost.roots(home: "/nonexistent/x/"), ["/Library/Input Methods", "/nonexistent/x/Library/Input Methods"])
-        let h = try helper(in: home + "/Library/Input Methods", "善解輸入法.app")
+        let h = try helper(in: home + "/Library/Input Methods", "嘸界輸入法.app")
         XCTAssertNotNil(UpdateHost.host(helper: h, roots: UpdateHost.roots(home: tmp.path + "/linkhome")))
     }
 
     /// A translocated helper is mapped to its original before the path check; anything else is left alone.
     func testTranslocationIsResolvedToTheOriginal() throws {
-        let orig = try helper(in: root, "善解輸入法.app")
-        let moved = URL(fileURLWithPath: "/private/var/folders/x/AppTranslocation/ABCD/d/善解輸入法.app/Contents/Helpers/善解更新.app")
+        let orig = try helper(in: root, "嘸界輸入法.app")
+        let moved = URL(fileURLWithPath: "/private/var/folders/x/AppTranslocation/ABCD/d/嘸界輸入法.app/Contents/Helpers/嘸界更新.app")
         var asked: [URL] = []
         let resolver: (URL) -> URL? = { asked.append($0); return orig }
         XCTAssertEqual(UpdateHost.untranslocated(moved, original: resolver), orig)
@@ -159,7 +159,7 @@ final class UpdateHostTests: XCTestCase {
         XCTAssertNil(UpdateHost.untranslocated(moved, original: { _ in nil }), "no original: no host")
         XCTAssertNil(UpdateHost.host(helper: moved, roots: [root]), "the mount itself is never a host")
         XCTAssertEqual(UpdateHost.host(helper: try XCTUnwrap(UpdateHost.untranslocated(moved, original: resolver)), roots: [root])?.path,
-                       root + "/善解輸入法.app")
+                       root + "/嘸界輸入法.app")
     }
 
     func testOnlyApplicationUpdatesProceed() {

@@ -32,7 +32,7 @@ func draw(pixels: Int) -> NSBitmapImageRep {
 
     // 解, centred on its glyph bounds.
     let font = CTFontCreateUIFontForLanguage(.system, 10.5, "zh-Hant" as CFString)!
-    let text = NSAttributedString(string: "解", attributes: [
+    let text = NSAttributedString(string: "嘸", attributes: [
         .font: font, .foregroundColor: NSColor.black,
     ])
     let line = CTLineCreateWithAttributedString(text)

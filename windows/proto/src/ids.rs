@@ -30,28 +30,28 @@ pub struct Ids {
 
 /// The development build (the values before the installer existed).
 pub const DEV: Ids = Ids {
-    clsid: 0x3e71b7b0_e549_4c6e_b73b_36ddce57fb30,
-    profile: 0xd6404d13_e3f9_4bb5_8aea_557044f21b68,
-    display_attr: 0xe9fa2737_f8d5_4568_892c_d0331c7309a7,
-    display_attr_active: 0x7a4c91e2_3b6f_4d8a_9c12_5e8f1a2b4c6d,
-    ui_element_cand: 0x2f8e4a19_6c3b_4e75_a81d_9b0c3d5e7f12,
-    profile_name: "善解輸入法（開發版）",
-    pipe_prefix: "shanjie-dev-",
-    settings_key: r"Software\shanjie-dev",
-    timing_dir: "shanjie-dev",
+    clsid: 0x7962b295_2093_5bfd_94aa_dfb021f7bd13,
+    profile: 0x196e4fe2_0f5d_5ba7_a753_87535a1cda05,
+    display_attr: 0x2da1a466_1f78_561e_8d89_90cdbcd50479,
+    display_attr_active: 0x6676549a_97b5_546b_9a7e_c48bafa6c2f6,
+    ui_element_cand: 0x6beacb89_afde_59bb_92e2_04d43075311d,
+    profile_name: "嘸界輸入法（開發版）",
+    pipe_prefix: "wujie-dev-",
+    settings_key: r"Software\wujie-dev",
+    timing_dir: "wujie-dev",
 };
 
 /// The release build (installed by the MSI).
 pub const RELEASE: Ids = Ids {
-    clsid: 0xcff5e6bc_dcce_4b58_8b53_fd7e67c8d182,
-    profile: 0x0d7b85a2_a8b7_44db_9a6d_92a5534f0fd9,
-    display_attr: 0xe3fcadab_c242_4981_afd3_a75259ad9881,
-    display_attr_active: 0x5b1d8e43_9a2c_4f61_b34e_7c2a9d4e6f80,
-    ui_element_cand: 0x9e3a7c51_1d84_4b92_8f56_3a1c6e8b2d49,
-    profile_name: "善解輸入法",
-    pipe_prefix: "shanjie-",
-    settings_key: r"Software\Shanjie",
-    timing_dir: "Shanjie",
+    clsid: 0xba485e39_1322_5bb3_94d8_f5d044a19097,
+    profile: 0x883c245d_20c9_5166_9465_3c49f71fedf8,
+    display_attr: 0x5fa100fb_950d_581e_8b71_25dc994198fb,
+    display_attr_active: 0xe1856f55_2a36_5bd7_990c_27004bc3aa23,
+    ui_element_cand: 0x8044325a_3eb8_5d9b_b81f_f17d8a5bd66c,
+    profile_name: "嘸界輸入法",
+    pipe_prefix: "wujie-ime-",
+    settings_key: r"Software\WujieIME",
+    timing_dir: "WujieIME",
 };
 
 /// The identity of this build.
@@ -98,11 +98,11 @@ mod tests {
     #[test]
     fn this_build_has_the_documented_literals() {
         if cfg!(feature = "release-ids") {
-            assert!(IDS.pipe_prefix == "shanjie-" && IDS.settings_key == r"Software\Shanjie" && IDS.profile_name == "善解輸入法" && IDS.timing_dir == "Shanjie");
+            assert!(IDS.pipe_prefix == "wujie-ime-" && IDS.settings_key == r"Software\WujieIME" && IDS.profile_name == "嘸界輸入法" && IDS.timing_dir == "WujieIME");
             assert_eq!(IDS.clsid, RELEASE.clsid);
         } else {
-            assert!(IDS.pipe_prefix == "shanjie-dev-" && IDS.settings_key == r"Software\shanjie-dev" && IDS.profile_name == "善解輸入法（開發版）" && IDS.timing_dir == "shanjie-dev");
-            assert_eq!(IDS.clsid, 0x3e71b7b0_e549_4c6e_b73b_36ddce57fb30, "the development CLSID never changes");
+            assert!(IDS.pipe_prefix == "wujie-dev-" && IDS.settings_key == r"Software\wujie-dev" && IDS.profile_name == "嘸界輸入法（開發版）" && IDS.timing_dir == "wujie-dev");
+            assert_eq!(IDS.clsid, 0x7962b295_2093_5bfd_94aa_dfb021f7bd13, "the development CLSID matches DEV");
         }
     }
 }

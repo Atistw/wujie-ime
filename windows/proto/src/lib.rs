@@ -1475,7 +1475,7 @@ mod tests {
 
     #[test]
     fn the_pipe_name_has_no_version() {
-        let prefix = if cfg!(feature = "release-ids") { "shanjie-" } else { "shanjie-dev-" };
+        let prefix = if cfg!(feature = "release-ids") { "wujie-ime-" } else { "wujie-dev-" };
         assert!(pipe_name("S-1-5-21-1-2-3-1001", 1) == format!(r"\\.\pipe\{prefix}S-1-5-21-1-2-3-1001-1"));
     }
 

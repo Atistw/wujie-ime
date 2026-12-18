@@ -82,7 +82,7 @@ final class Updater: NSObject, SPUUpdaterDelegate {
     /// (a sandboxed caller's are ignored anyway); the helper works out its host itself and shows Sparkle's dialogs. A press
     /// while it already runs just activates it (LaunchServices).
     private func launchHelper() {
-        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/善解更新.app")
+        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/嘸界更新.app")
         let c = NSWorkspace.OpenConfiguration()
         c.activates = true
         let log = Self.log

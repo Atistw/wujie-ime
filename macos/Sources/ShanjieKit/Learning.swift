@@ -192,7 +192,7 @@ public struct MenuEntry: Equatable, Sendable {
         public static let liuMode = "嘸蝦米模式"
         public static let liuImport = "匯入 liu.cin…"
         public static let liuClear = "清除碼表"
-        public static let liuNote = "請匯入自備的 UTF-8 編碼 liu.cin 碼表（4 MB 以內）。開啟後以嘸蝦米輸入，並套用善解詞庫與語意重排；關閉即切回原本的鍵盤排列。"
+        public static let liuNote = "請匯入自備的 UTF-8 編碼 liu.cin 碼表（4 MB 以內）。開啟後以嘸蝦米輸入，並套用本機詞庫與語意重排；關閉即切回原本的鍵盤排列。"
         public static func liuTableFile(_ name: String) -> String { "已匯入碼表：\(name)" }
         public static func liuError(_ f: LiuImportFailure) -> String {
             switch f {
@@ -205,7 +205,7 @@ public struct MenuEntry: Equatable, Sendable {
         public static let halfPunctPinyinNote = "漢語拼音下 = 用於候選翻頁（組字區空時直接送出半形）。"
         /// The spacing toggle in the settings window and the line under it (docs/spec/english-mixed.md §9, §11).
         public static let spacing = "中英文之間自動加空格"
-        public static let spacingNote = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字。"
+        public static let spacingNote = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改嘸界輸入法送出的文字。"
         public static let abbreviation = "可省略韻母"
         /// The line under the settings toggle (docs/spec/prediction.md §6; English mixing does not act while it is on: no shadow, ASCII
         /// is not sent to the core).
@@ -230,7 +230,7 @@ public struct MenuEntry: Equatable, Sendable {
         public static let packsHeader = "已開啟的詞包"
         /// No app name in the title (docs/spec/macos-shell.md §5.3).
         public static let appChat = "這個 App 用聊天設定"
-        public static let settings = "善解設定…"
+        public static let settings = "嘸界設定…"
         public static let clear = "清除選字記憶…"
         public static let excludeBackup = "不要備份選字記憶"
         public static let unavailable = "選字記憶無法存檔"

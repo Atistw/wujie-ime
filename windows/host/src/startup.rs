@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn the_key_scheme_is_read_from_this_builds_settings_key() {
         assert_eq!(settings_subkey(), IDS.settings_key);
-        assert_eq!(settings_subkey(), if cfg!(feature = "release-ids") { r"Software\Shanjie" } else { r"Software\shanjie-dev" });
+        assert_eq!(settings_subkey(), if cfg!(feature = "release-ids") { r"Software\WujieIME" } else { r"Software\wujie-dev" });
     }
 
     #[test]

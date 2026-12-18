@@ -217,7 +217,7 @@ final class CJKSpacingShellTests: XCTestCase {
         shell.setSpacing(true)
         XCTAssertTrue(model.spacing)
         XCTAssertEqual(MenuEntry.Text.spacing, "中英文之間自動加空格")
-        XCTAssertEqual(MenuEntry.Text.spacingNote, "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字。")
+        XCTAssertEqual(MenuEntry.Text.spacingNote, "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改嘸界輸入法送出的文字。")
     }
 }
 

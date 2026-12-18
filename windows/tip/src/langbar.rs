@@ -343,7 +343,7 @@ pub fn build_menu_spec(cfg: &ClientConfig, inp: MenuInputs) -> Vec<MenuEntry> {
     // 12. 善解輸入法設定…
     items.push(MenuEntry::Item {
         id: MenuCmd::OpenSettings.id(),
-        label: "善解輸入法設定…".to_owned(),
+        label: "嘸界輸入法設定…".to_owned(),
         checked: false,
         enabled: act,
     });
@@ -382,12 +382,12 @@ pub fn alloc_cookie(next: &mut u32, is_used: impl Fn(u32) -> bool) -> Option<u32
     None
 }
 
-/// Static mode glyph for taskbar icon and `GetText` (`"解"` Chinese / `"英"` English).
+/// Static mode glyph for taskbar icon and `GetText` (`"嘸"` Chinese / `"英"` English).
 pub const fn icon_glyph(ascii: bool) -> &'static str {
     if ascii {
         "英"
     } else {
-        "解"
+        "嘸"
     }
 }
 
@@ -395,14 +395,14 @@ pub const fn icon_glyph(ascii: bool) -> &'static str {
 pub const fn tooltip_text(ascii: bool) -> &'static str {
     if cfg!(feature = "release-ids") {
         if ascii {
-            "善解輸入法（英文）"
+            "嘸界輸入法（英文）"
         } else {
-            "善解輸入法（中文）"
+            "嘸界輸入法（中文）"
         }
     } else if ascii {
-        "善解輸入法（開發版）（英文）"
+        "嘸界輸入法（開發版）（英文）"
     } else {
-        "善解輸入法（開發版）（中文）"
+        "嘸界輸入法（開發版）（中文）"
     }
 }
 
@@ -1905,7 +1905,7 @@ mod tests {
                 "---",
                 "這個 App 用聊天設定",
                 "有新版本 1.2.3，按此更新…",
-                "善解輸入法設定…",
+                "嘸界輸入法設定…",
                 "清除選字記憶…",
                 "選字記憶無法存檔",
             ]
@@ -2038,6 +2038,12 @@ mod tests {
         assert!(!build_menu_spec(&c_upd, tim_inp).iter().any(|e| matches!(e, MenuEntry::Item { label, .. } if label.starts_with("有新版本"))));
         c_upd.update_avail = (1, 0, 0);
         assert!(!build_menu_spec(&c_upd, default_inputs()).iter().any(|e| matches!(e, MenuEntry::Item { label, .. } if label.starts_with("有新版本"))));
+    }
+
+    #[test]
+    fn icon_glyph_uses_wujie_character() {
+        assert_eq!(icon_glyph(false), "嘸");
+        assert_eq!(icon_glyph(true), "英");
     }
 
     #[test]
