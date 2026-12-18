@@ -47,6 +47,19 @@ impl CommitTail {
         }
     }
 
+    /// Backspace passed to the app deletes the character before the caret: forget only the last remembered one.
+    pub fn pop_char(&mut self) {
+        let len = self.units.len();
+        let n = if len >= 2 && (0xDC00..=0xDFFF).contains(&self.units[len - 1]) && (0xD800..=0xDBFF).contains(&self.units[len - 2]) { 2 } else { len.min(1) };
+        for unit in &mut self.units[len - n..] {
+            // SAFETY: each unit is a valid, uniquely borrowed element of the vector.
+            unsafe { std::ptr::write_volatile(unit, 0) };
+        }
+        self.units.truncate(len - n);
+    }
+
+    pub fn is_empty(&self) -> bool { self.units.is_empty() }
+
     pub fn clear(&mut self) {
         self.units.fill(0);
         std::hint::black_box(&self.units);
@@ -232,6 +245,21 @@ pub fn sanitize_left_context(raw_utf16: &[u16], is_terminal: bool) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pop_char_forgets_only_the_last_character() {
+        let mut tail = CommitTail::default();
+        tail.push_commit(&[0x516C, 0x5712]); // 公園
+        tail.pop_char();
+        assert_eq!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false), vec![0x516C]);
+        tail.push_commit(&[0xD840, 0xDC00]); // a surrogate pair
+        tail.pop_char();
+        assert_eq!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false), vec![0x516C]);
+        tail.pop_char();
+        assert!(tail.is_empty());
+        tail.pop_char();
+        assert!(tail.is_empty());
+    }
     use shanjie_win_proto::{line_text_ok, LEFT_MAX_UTF16};
 
     fn w(s: &str) -> Vec<u16> {
