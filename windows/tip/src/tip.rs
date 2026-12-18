@@ -6439,6 +6439,8 @@ mod tests {
 
         #[test]
         fn liu_passthrough_keep_kind_and_shift_clear_tail() {
+            // Creates TextService window objects: serialize with the USER/GDI leak-count tests.
+            let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
             let ctx: ITfContext = ComObject::new(MockContext::new(dim)).to_interface();
             let svc = ComObject::new(TextService::new());
