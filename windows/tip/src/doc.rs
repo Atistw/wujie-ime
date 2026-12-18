@@ -236,47 +236,51 @@ impl Drop for SelGuard {
 /// - Performs a single fixed-buffer `GetText` (257 UTF-16 units, no loop, no `TF_TF_MOVESTART`), clamps `fetched`,
 ///   sanitizes via `leftctx::sanitize_left_context`, and zeroes the stack buffer before returning.
 /// - Any TSF failure silently degrades to empty left context.
-pub fn read_left_context(ec: u32, ctx: &ITfContext, is_terminal: bool) -> Vec<u16> {
+pub fn read_left_context(ec: u32, ctx: &ITfContext, is_terminal: bool) -> leftctx::LeftRead {
+    use leftctx::LeftRead;
     // SAFETY: live TSF context and edit cookie `ec` of the active synchronous edit session.
     unsafe {
         let allow_e_fail = match privacy_gate::classify_context_edit(ctx) {
-            privacy_gate::HwndEditKind::Password => return Vec::new(),
+            privacy_gate::HwndEditKind::Password => return LeftRead::Unavailable,
             privacy_gate::HwndEditKind::RichEditNonPassword => true,
             privacy_gate::HwndEditKind::Other => false,
         };
         let mut sel = SelGuard([TF_SELECTION::default()]);
         let mut fetched = 0u32;
         if ctx.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel.0, &mut fetched).is_err() || fetched == 0 {
-            return Vec::new();
+            return LeftRead::Unavailable;
         }
         let Some(range) = sel.0[0].range.as_ref() else {
-            return Vec::new();
+            return LeftRead::Unavailable;
         };
         if privacy_gate::range_is_sensitive(ec, ctx, range, allow_e_fail) {
-            return Vec::new();
+            return LeftRead::Unavailable;
         }
         let Ok(cloned) = range.Clone() else {
-            return Vec::new();
+            return LeftRead::Unavailable;
         };
         if cloned.Collapse(ec, TF_ANCHOR_START).is_err() {
-            return Vec::new();
+            return LeftRead::Unavailable;
         }
         let mut moved = 0i32;
-        if cloned.ShiftStart(ec, -(leftctx::FETCH_UTF16 as i32), &mut moved, ptr::null()).is_err() || moved == 0 {
-            return Vec::new();
+        if cloned.ShiftStart(ec, -(leftctx::FETCH_UTF16 as i32), &mut moved, ptr::null()).is_err() {
+            return LeftRead::Unavailable;
+        }
+        if moved == 0 {
+            return LeftRead::ZeroBeforeCaret;
         }
         let mut buf = [0u16; leftctx::FETCH_UTF16];
         let mut got = 0u32;
         if cloned.GetText(ec, 0, &mut buf, &mut got).is_err() {
             buf.fill(0);
             std::hint::black_box(&buf);
-            return Vec::new();
+            return LeftRead::Unavailable;
         }
         let n = (got as usize).min(buf.len());
         let cleaned = leftctx::sanitize_left_context(&buf[..n], is_terminal);
         buf.fill(0);
         std::hint::black_box(&buf);
-        cleaned
+        LeftRead::Text(cleaned)
     }
 }
 /// The composition after a rerank (docs/spec/windows-tip.md §5.4), in an edit session on `c`'s own context: the text of the open composition `c`, its underline and the

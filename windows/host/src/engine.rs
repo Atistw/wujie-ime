@@ -211,7 +211,9 @@ impl EngineBox {
         if scheme != 3 {
             self.liu = None;
         } else if self.liu.is_none() {
-            self.liu = self.install_dir.as_deref().and_then(|dir| LiuMode::load(dir, scheme, self.loaded_packs_mask, s.english));
+            // SAFETY: self uniquely owns the live engine and no mutable access overlaps this borrow.
+            let shared = unsafe { (*e).engine().share() };
+            self.liu = self.install_dir.as_deref().and_then(|dir| LiuMode::load(dir, scheme, self.loaded_packs_mask, s.english, shared.as_ref()));
             if self.liu.is_some() {
                 // SAFETY: discard the old Zhuyin composition so it cannot reappear when Liu is disabled.
                 let _ = unsafe { reset(e) };
@@ -1525,7 +1527,7 @@ struct LiuMode {
 }
 
 impl LiuMode {
-    fn load(install_dir: &Path, scheme: u32, packs_mask: u8, english: bool) -> Option<Self> {
+    fn load(install_dir: &Path, scheme: u32, packs_mask: u8, english: bool, shared: Option<&shanjie_core::engine::Shared>) -> Option<Self> {
         let data = install_dir.join("data");
         let text = std::fs::read_to_string(data.join("liu").join("liu.cin")).ok()?;
         if text.contains('\0') {
@@ -1539,12 +1541,19 @@ impl LiuMode {
         // rather than moving the user table or mutating the opaque Zhuyin handle.
         let packs_dir = data.join("packs");
         let packs = (packs_mask != 0 && packs_dir.is_dir()).then_some((packs_dir.as_path(), u32::from(packs_mask)));
-        let mut engine = Box::new(CoreEngine::new_with_packs(&data.join("lexicon"), Layout::Standard, packs).ok()?);
-        // ponytail: use the core's ordinary model pairing; without it, only lexicon bonuses apply.
-        let lm = data.join("lm");
-        if engine.load_lm(&lm.join("bigram.sjlm")).is_ok() {
-            let _ = engine.load_tinylm(&lm.join("tinylm.sjtl"));
-        }
+        // ponytail: reuse the Zhuyin parts when available; fall back to the original file loading on any failure.
+        let mut engine = Box::new(match shared.and_then(|s| CoreEngine::new_shared(s, Layout::Standard, packs).ok()) {
+            Some(engine) => engine,
+            None => {
+                let mut engine = CoreEngine::new_with_packs(&data.join("lexicon"), Layout::Standard, packs).ok()?;
+                // ponytail: use the core's ordinary model pairing; without it, only lexicon bonuses apply.
+                let lm = data.join("lm");
+                if engine.load_lm(&lm.join("bigram.sjlm")).is_ok() {
+                    let _ = engine.load_tinylm(&lm.join("tinylm.sjtl"));
+                }
+                engine
+            }
+        });
         engine.set_liu_table(Arc::new(table));
         engine.set_key_scheme(scheme).ok()??;
         engine.set_english(english).ok()?;
@@ -2825,6 +2834,36 @@ mod tests {
         let out = unsafe { copy_out(e, o) };
         check(rc == 0, "core accepts key");
         out.need("non-NULL output")
+    }
+
+    #[test]
+    fn liu_shares_loaded_language_model_and_produces_candidates() {
+        let root = repo_root();
+        let dir = root.join("target").join(format!("liu-shared-test-{}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(dir.join("data/liu")).need("create Liu table directory");
+        std::fs::write(dir.join("data/liu/liu.cin"), "%chardef begin\na 對\n%chardef end\n").need("write Liu table");
+        let lexicon = CString::new(root.join("data/lexicon").to_str().need("lexicon path")).need("lexicon CString");
+        let lm = CString::new(root.join("data/lm/bigram.sjlm").to_str().need("LM path")).need("LM CString");
+        let mut raw = ptr::null_mut();
+        // SAFETY: paths and output pointer are valid, and the returned handle is owned by this test.
+        check(unsafe { core_ffi::shanjie_engine_new(lexicon.as_ptr(), 0, &mut raw) } == 0 && !raw.is_null(), "create Zhuyin engine");
+        // SAFETY: raw is a live, uniquely owned engine.
+        let mut eng = unsafe { EngineBox::from_raw(raw) };
+        // SAFETY: raw is live and lm is a NUL-terminated path.
+        check(unsafe { core_ffi::shanjie_engine_load_lm(raw, lm.as_ptr()) } == 0, "load language model");
+        eng.install_dir = Some(dir);
+        check(eng.set_key_scheme(&Settings { liu_mode: true, ..Settings::default() }), "enable Liu");
+        // SAFETY: raw remains owned by eng and is not mutably accessed during this borrow.
+        let source_lm = unsafe { (*raw).engine().part_ptrs().lm };
+        let liu = eng.liu.as_mut().need("active Liu engine");
+        check(source_lm != 0 && source_lm == liu.engine.part_ptrs().lm, "same language model allocation");
+        let out = liu.engine.key(CoreKey::ch('a', 0)).ok().need("type Liu root");
+        check(out.candidates.iter().any(|c| c == "對"), "Liu root produces candidate");
     }
 
     #[test]

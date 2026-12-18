@@ -7,6 +7,92 @@
 
 use crate::keys::{self, Key};
 
+pub const LIU_FALLBACK_CHARS: usize = 2;
+/// Remembered beyond what is sent, so a few passed-through Backspaces still leave two characters to send.
+const LIU_FALLBACK_KEEP: usize = 8;
+
+pub enum LeftRead {
+    Text(Vec<u16>),
+    ZeroBeforeCaret,
+    Unavailable,
+}
+
+pub struct CommitTail {
+    units: Vec<u16>,
+}
+
+impl Default for CommitTail {
+    fn default() -> Self { Self { units: Vec::with_capacity(LIU_FALLBACK_KEEP * 2) } }
+}
+
+impl CommitTail {
+    pub fn push_commit(&mut self, commit_utf16: &[u16]) {
+        // Keep a fixed-sized buffer so discarded text never survives a reallocation.
+        for decoded in char::decode_utf16(commit_utf16.iter().copied()) {
+            let Ok(c) = decoded else { continue };
+            let mut buf = [0u16; 2];
+            let encoded = c.encode_utf16(&mut buf);
+            let count = char::decode_utf16(self.units.iter().copied()).count();
+            if count >= LIU_FALLBACK_KEEP {
+                let n = if (0xD800..=0xDBFF).contains(&self.units[0]) { 2 } else { 1 };
+                self.units.copy_within(n.., 0);
+                let len = self.units.len();
+                for unit in &mut self.units[len - n..] {
+                    // SAFETY: each unit is a valid, uniquely borrowed element of the vector.
+                    unsafe { std::ptr::write_volatile(unit, 0) };
+                }
+                self.units.truncate(len - n);
+            }
+            self.units.extend_from_slice(encoded);
+            buf.fill(0);
+            std::hint::black_box(&buf);
+        }
+    }
+
+    /// Backspace passed to the app deletes the character before the caret: forget only the last remembered one.
+    pub fn pop_char(&mut self) {
+        let len = self.units.len();
+        let n = if len >= 2 && (0xDC00..=0xDFFF).contains(&self.units[len - 1]) && (0xD800..=0xDBFF).contains(&self.units[len - 2]) { 2 } else { len.min(1) };
+        for unit in &mut self.units[len - n..] {
+            // SAFETY: each unit is a valid, uniquely borrowed element of the vector.
+            unsafe { std::ptr::write_volatile(unit, 0) };
+        }
+        self.units.truncate(len - n);
+    }
+
+    pub fn is_empty(&self) -> bool { self.units.is_empty() }
+
+    pub fn clear(&mut self) {
+        self.units.fill(0);
+        std::hint::black_box(&self.units);
+        self.units.clear();
+    }
+}
+
+impl Drop for CommitTail {
+    fn drop(&mut self) { self.clear(); }
+}
+
+pub fn liu_record_allowed(liu: bool, allowed: bool, process_allowed: bool, sensitive: bool) -> bool {
+    liu && allowed && process_allowed && !sensitive
+}
+
+pub fn choose_left_context(read: LeftRead, tail: &CommitTail, liu: bool, is_terminal: bool) -> Vec<u16> {
+    match read {
+        LeftRead::Text(v) => v,
+        LeftRead::ZeroBeforeCaret if liu && !tail.units.is_empty() => {
+            let mut start = tail.units.len();
+            for _ in 0..LIU_FALLBACK_CHARS {
+                if start == 0 { break; }
+                start -= 1;
+                if start > 0 && (0xDC00..=0xDFFF).contains(&tail.units[start]) && (0xD800..=0xDBFF).contains(&tail.units[start - 1]) { start -= 1; }
+            }
+            sanitize_left_context(&tail.units[start..], is_terminal)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// `SECURITY_MANDATORY_MEDIUM_RID`.
 pub const MEDIUM_RID: u32 = 0x2000;
 /// Maximum Unicode scalar values sent for non-terminal left context (aligned with macOS / core).
@@ -169,6 +255,30 @@ pub fn sanitize_left_context(raw_utf16: &[u16], is_terminal: bool) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pop_char_forgets_only_the_last_character() {
+        let mut tail = CommitTail::default();
+        tail.push_commit(&[0x516C, 0x5712]); // 公園
+        tail.pop_char();
+        assert_eq!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false), vec![0x516C]);
+        tail.push_commit(&[0xD840, 0xDC00]); // a surrogate pair
+        tail.pop_char();
+        assert_eq!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false), vec![0x516C]);
+        tail.pop_char();
+        assert!(tail.is_empty());
+        tail.pop_char();
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn backspace_after_a_third_character_still_sends_the_two_before_it() {
+        let mut tail = CommitTail::default();
+        tail.push_commit(&[0x516C, 0x5712, 0x8457]); // 公園著
+        assert_eq!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false), vec![0x5712, 0x8457]);
+        tail.pop_char();
+        assert_eq!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false), vec![0x516C, 0x5712]);
+    }
     use shanjie_win_proto::{line_text_ok, LEFT_MAX_UTF16};
 
     fn w(s: &str) -> Vec<u16> {
@@ -177,6 +287,49 @@ mod tests {
 
     fn s(u: &[u16]) -> String {
         String::from_utf16(u).expect("valid utf-16")
+    }
+
+    #[test]
+    fn liu_evicted_surrogate_storage_is_zeroed() {
+        let mut tail = CommitTail::default();
+        tail.push_commit(&w("𠀀甲乙丙丁戊己庚"));
+        tail.push_commit(&w("辛"));
+        assert_eq!(s(&tail.units), "甲乙丙丁戊己庚辛");
+        assert_eq!(s(&choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false)), "庚辛");
+        // SAFETY: index 8 was initialized by the first commit and remains allocated.
+        assert_eq!(unsafe { *tail.units.as_ptr().add(8) }, 0);
+        tail.clear();
+        // SAFETY: indices 0..9 were initialized and the allocation is retained after clear.
+        assert_eq!(unsafe { std::slice::from_raw_parts(tail.units.as_ptr(), 9) }, &[0; 9]);
+    }
+
+    #[test]
+    fn liu_sensitive_and_privacy_gates() {
+        assert!(liu_record_allowed(true, true, true, false));
+        assert!(!liu_record_allowed(true, true, true, true));
+        assert!(!liu_record_allowed(false, true, true, false));
+        assert!(!liu_record_allowed(true, false, true, false));
+        assert!(!liu_record_allowed(true, true, false, false));
+    }
+
+    #[test]
+    fn liu_fallback_contract() {
+        let mut tail = CommitTail::default();
+        assert!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false).is_empty());
+        tail.push_commit(&w("自"));
+        assert_eq!(s(&choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false)), "自");
+        assert_eq!(s(&choose_left_context(LeftRead::Text(w("今天自")), &tail, true, false)), "今天自");
+        assert!(choose_left_context(LeftRead::Unavailable, &tail, true, false).is_empty());
+        assert!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, false, false).is_empty());
+        tail.clear();
+        assert!(choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false).is_empty());
+        tail.push_commit(&w("今天"));
+        tail.push_commit(&w("自"));
+        assert_eq!(s(&choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false)), "天自");
+        tail.push_commit(&w("。"));
+        assert_eq!(s(&choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false)), "自。");
+        tail.push_commit(&w("𠀀好"));
+        assert_eq!(s(&choose_left_context(LeftRead::ZeroBeforeCaret, &tail, true, false)), "𠀀好");
     }
 
     #[test]
