@@ -821,6 +821,8 @@ pub struct TextService {
     last_focus_dim: RefCell<Option<ITfDocumentMgr>>,
     /// Cached per-field privacy verdict from the latest key in the current focus; cleared on focus change / Deactivate.
     last_field_sensitive: Cell<bool>,
+    commit_tail: RefCell<leftctx::CommitTail>,
+    commit_tail_ctx: RefCell<Option<ITfContext>>,
     /// Native TSF taskbar input-indicator button (`GUID_LBI_INPUTMODE`, WIN-W12).
     langbar: RefCell<Option<ComObject<LangBarButton>>>,
     /// Lone Shift tap state machine (`shift_tap.rs`).
@@ -1104,6 +1106,7 @@ impl poll::Port for PollSession<'_> {
         client::close();
         self.svc.page_keys_open.set(false);
         self.svc.sel_open.set(false);
+        self.svc.clear_commit_tail();
         self.svc.last_char_kind.set(LastCharKind::Unknown);
         self.svc.invalidate_presentation();
         self.svc.kill_inertia_timer();
@@ -1143,6 +1146,8 @@ impl TextService {
             ascii_dims: RefCell::new(Vec::new()),
             last_focus_dim: RefCell::new(None),
             last_field_sensitive: Cell::new(false),
+            commit_tail: RefCell::new(leftctx::CommitTail::default()),
+            commit_tail_ctx: RefCell::new(None),
             langbar: RefCell::new(None),
             shift_tap: RefCell::new(ShiftTap::default()),
             idle_hint: RefCell::new(IdleModeHintTracker::default()),
@@ -1236,7 +1241,42 @@ impl TextService {
             self.clear_anchor_cache();
         }
         let plan = self.compute_doc_edit_plan(ctx, out);
-        doc::apply(ec, ctx, &self.comp, sink, atoms, out, plan, spacing_on, last_kind)
+        let result = doc::apply(ec, ctx, &self.comp, sink, atoms, out, plan, spacing_on, last_kind);
+        if result.is_err() || client::scheme() != Some(3) {
+            self.clear_commit_tail();
+        } else if !out.commit.is_empty() {
+            let allowed = leftctx::liu_record_allowed(
+                self.active.get() && client::scheme() == Some(3),
+                client::allows_left_context(),
+                appinfo::process_info().is_some_and(|info| !info.privacy_blocked && !info.is_terminal),
+                self.last_field_sensitive.get(),
+            );
+            if allowed {
+                self.ensure_tail_context(ctx);
+                self.commit_tail.borrow_mut().push_commit(&out.commit);
+            } else {
+                self.clear_commit_tail();
+            }
+        }
+        result
+    }
+
+    fn clear_commit_tail(&self) {
+        self.commit_tail.borrow_mut().clear();
+        *self.commit_tail_ctx.borrow_mut() = None;
+    }
+
+    fn ensure_tail_context(&self, ctx: &ITfContext) {
+        if !self.commit_tail_ctx.borrow().as_ref().is_some_and(|old| same_com_identity(old, ctx)) {
+            self.clear_commit_tail();
+            *self.commit_tail_ctx.borrow_mut() = Some(ctx.clone());
+        }
+    }
+
+    fn choose_context(&self, ctx: &ITfContext, read: leftctx::LeftRead, terminal: bool) -> Vec<u16> {
+        if client::scheme() != Some(3) { self.clear_commit_tail(); }
+        self.ensure_tail_context(ctx);
+        leftctx::choose_left_context(read, &self.commit_tail.borrow(), client::scheme() == Some(3), terminal)
     }
 
     fn doc_mgr_for(&self, ctx: &ITfContext) -> Option<ITfDocumentMgr> {
@@ -1468,6 +1508,7 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         self.svc.sel_open.get()
     }
     fn reset_last_char_kind(&mut self) {
+        self.svc.clear_commit_tail();
         self.svc.last_char_kind.set(LastCharKind::Unknown);
     }
     fn end_stale_comp(&mut self) {
@@ -1512,6 +1553,7 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         ok
     }
     fn insert_passthrough_ascii(&mut self, ch: char, vk: u32, mods: Mods) -> bool {
+        self.svc.clear_commit_tail();
         let mut kind = self.svc.last_char_kind.get();
         let res = if self.spacing_on && kind == LastCharKind::Han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
             doc::insert_spaced_ascii(self.ec, self.ctx, ch, &mut kind)
@@ -1526,11 +1568,13 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
             self.svc.last_char_kind.set(kind);
             true
         } else {
+            self.svc.clear_commit_tail();
             self.svc.last_char_kind.set(LastCharKind::Unknown);
             false
         }
     }
     fn note_unhandled_passthrough(&mut self, vk: u32, mods: Mods) {
+        self.svc.clear_commit_tail();
         self.svc.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
     }
     fn update_last_preedit(&mut self, out: &Out) {
@@ -1567,7 +1611,7 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
     }
     fn read_left_context(&mut self) -> Vec<u16> {
         match appinfo::process_info() {
-            Some(info) if !info.privacy_blocked => doc::read_left_context(self.ec, self.ctx, info.is_terminal),
+            Some(info) if !info.privacy_blocked => self.svc.choose_context(self.ctx, doc::read_left_context(self.ec, self.ctx, info.is_terminal), info.is_terminal),
             _ => Vec::new(),
         }
     }
@@ -1718,6 +1762,7 @@ impl SetAsciiSessionPort for RealSetAsciiPort<'_> {
         }
     }
     fn reset_last_char_kind(&mut self) {
+        self.svc.clear_commit_tail();
         self.svc.last_char_kind.set(LastCharKind::Unknown);
     }
     fn apply_out(&mut self, out: &Out) -> bool {
@@ -1730,6 +1775,7 @@ impl SetAsciiSessionPort for RealSetAsciiPort<'_> {
             }
             Err(e) => {
                 timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::SET_ASCII, e.code().0 as u32 as u64);
+                self.svc.clear_commit_tail();
                 self.svc.last_char_kind.set(LastCharKind::Unknown);
                 false
             }
@@ -1765,6 +1811,7 @@ impl SetAsciiSessionPort for RealSetAsciiPort<'_> {
         if let Some(c) = open {
             let _ = doc::end_composition(self.ec, &c);
         }
+        self.svc.clear_commit_tail();
         self.svc.last_char_kind.set(LastCharKind::Unknown);
         client::release(self.me);
     }
@@ -1839,6 +1886,7 @@ impl TextService_Impl {
             self.clear_layout_retry();
             let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
             let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.cand_closed();
             modehint::hide();
@@ -1861,6 +1909,7 @@ impl TextService_Impl {
             self.clear_layout_retry();
             let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
             let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.cand_closed();
             modehint::hide();
@@ -3178,6 +3227,7 @@ impl TextService_Impl {
             self.clear_layout_retry();
             self.shift_tap.borrow_mut().interrupt();
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             cand::destroy();
@@ -3230,10 +3280,12 @@ impl TextService_Impl {
     fn test_key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
         let vk = wparam.0 as u32;
         if self.observe_shift_or_interrupt_down(vk, lparam) {
+            self.clear_commit_tail();
             return Ok(false);
         }
 
         if !self.active.get() {
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(timing::EV_TEST_INACTIVE);
             return Ok(false);
@@ -3241,6 +3293,7 @@ impl TextService_Impl {
         // §5.4: the three blocks pass every key. With an empty composition the connection is checked further down (and the host
         // started from here when it is missing: explorer asks this first).
         if client::blocked() {
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(timing::EV_TEST_UNUSABLE);
             return Ok(false);
@@ -3263,15 +3316,18 @@ impl TextService_Impl {
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                     return Ok(true);
                 }
+                self.clear_commit_tail();
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                 self.maybe_show_passthrough_idle_hint(ctx, vk, mods, true);
             } else {
+                self.clear_commit_tail();
                 self.last_char_kind.set(LastCharKind::Unknown);
             }
             timing::diag(timing::EV_TEST_CLOSED);
             return Ok(false);
         }
         if !Self::context_usable(ctx) {
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(timing::EV_TEST_CONTEXT);
             return Ok(false);
@@ -3302,6 +3358,7 @@ impl TextService_Impl {
                 // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
                 if !client::ready() {
                     timing::diag(timing::EV_TEST_UNUSABLE);
+                    self.clear_commit_tail();
                     self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                     self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                     return Ok(false);
@@ -3312,13 +3369,18 @@ impl TextService_Impl {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                 } else {
+                    self.clear_commit_tail();
                     self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                     self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                 }
                 Ok(eat)
             }
-            TestKeyDecision::PassKeepKind => Ok(false),
+            TestKeyDecision::PassKeepKind => {
+                self.clear_commit_tail();
+                Ok(false)
+            },
             TestKeyDecision::PassUpdateKind => {
+                self.clear_commit_tail();
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                 self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                 Ok(false)
@@ -3373,8 +3435,10 @@ impl TextService_Impl {
     }
 
     fn key_down(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
+        if client::scheme() != Some(3) { self.clear_commit_tail(); }
         let vk = wparam.0 as u32;
         if self.observe_shift_or_interrupt_down(vk, lparam) {
+            self.clear_commit_tail();
             return Ok(false);
         }
         let t0 = timing::now_us();
@@ -3385,11 +3449,13 @@ impl TextService_Impl {
         // SAFETY: no preconditions.
         timing::diag_value(timing::EV_KEYDOWN_THREAD, unsafe { GetCurrentThreadId() } as u64);
         if !self.active.get() {
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(timing::EV_KD_INACTIVE);
             return Ok(false);
         }
         if client::blocked() {
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(timing::EV_KD_UNUSABLE);
             return Ok(false);
@@ -3400,6 +3466,7 @@ impl TextService_Impl {
         let mods = read_mods();
         if !open {
             if !Self::context_usable(&ctx) {
+                self.clear_commit_tail();
                 self.last_char_kind.set(LastCharKind::Unknown);
                 timing::diag(timing::EV_KD_CLOSED);
                 return Ok(false);
@@ -3412,6 +3479,7 @@ impl TextService_Impl {
                 self.last_char_kind.get() == LastCharKind::Han,
                 cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
             ) {
+                self.clear_commit_tail();
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                 self.maybe_show_passthrough_idle_hint(&ctx, vk, mods, true);
                 timing::diag(timing::EV_KD_CLOSED);
@@ -3419,6 +3487,7 @@ impl TextService_Impl {
             }
         }
         if !Self::context_usable(&ctx) {
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             timing::diag(timing::EV_KD_CONTEXT);
             return Ok(false);
@@ -3600,6 +3669,7 @@ impl TextService_Impl {
                         r
                     });
                     if let Err(e) = &granted {
+                        self.clear_commit_tail();
                         self.last_char_kind.set(LastCharKind::Unknown);
                         timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
                     } else if ok.get() {
@@ -3613,6 +3683,7 @@ impl TextService_Impl {
             if idle_due && shift_toggle_on {
                 self.show_idle_mode_hint(&ctx, true);
             }
+            self.clear_commit_tail();
             self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             return Ok(false);
         }
@@ -3621,6 +3692,7 @@ impl TextService_Impl {
                 self.show_idle_mode_hint(&ctx, ascii_mode);
             }
             if !composing_now {
+                self.clear_commit_tail();
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             }
             timing::diag(timing::EV_KD_UNMAPPED);
@@ -3630,6 +3702,7 @@ impl TextService_Impl {
             if idle_due && shift_toggle_on {
                 self.show_idle_mode_hint(&ctx, ascii_mode);
             }
+            self.clear_commit_tail();
             self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             return Ok(false);
         }
@@ -3672,7 +3745,7 @@ impl TextService_Impl {
                 && client::allows_left_context()
             {
                 match appinfo::process_info() {
-                    Some(info) if !info.privacy_blocked => doc::read_left_context(ec, &ctx2, info.is_terminal),
+                    Some(info) if !info.privacy_blocked => svc.choose_context(&ctx2, doc::read_left_context(ec, &ctx2, info.is_terminal), info.is_terminal),
                     _ => Vec::new(),
                 }
             } else {
@@ -3704,6 +3777,7 @@ impl TextService_Impl {
                 Reply::Pass => {
                     // docs/spec/windows-tip.md §5.6, first row: with a composition open, the host's state for it is gone or out of reach.
                     // The composition ends here (underline off, the text stays) and the key is eaten. Without one the key goes to the app.
+                    svc.clear_commit_tail();
                     svc.last_char_kind.set(LastCharKind::Unknown);
                     svc.clear_anchor_cache();
                     svc.clear_layout_retry();
@@ -3719,6 +3793,7 @@ impl TextService_Impl {
             o2.set(Outcome { ran: true, ..Default::default() });
             // A composition this instance left open while another owner took the engine is stale: end it before anything else.
             if out.took_over {
+                svc.clear_commit_tail();
                 svc.last_char_kind.set(LastCharKind::Unknown);
                 svc.clear_anchor_cache();
                 svc.clear_layout_retry();
@@ -3736,6 +3811,7 @@ impl TextService_Impl {
             match svc.apply_doc(ec, &ctx2, &sink, atoms, &out, spacing_on, &mut kind) {
                 Ok(hl_applied) => {
                     let eaten = if let Some(ch) = passthrough_commit_char(composing_before, &out, vk, mods) {
+                        svc.clear_commit_tail();
                         let res = if spacing_on && kind == LastCharKind::Han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
                             doc::insert_spaced_ascii(ec, &ctx2, ch, &mut kind)
                         } else {
@@ -3753,6 +3829,7 @@ impl TextService_Impl {
                         }
                     } else {
                         if !out.handled {
+                            svc.clear_commit_tail();
                             kind = cjk_spacing::passthrough_next_kind(vk, mods);
                         }
                         out.handled
@@ -3786,6 +3863,7 @@ impl TextService_Impl {
                 Err(e) => {
                     // The document and the engine disagree now: drop both sides.
                     timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::KEY_DOWN, e.code().0 as u32 as u64);
+                    svc.clear_commit_tail();
                     svc.last_char_kind.set(LastCharKind::Unknown);
                     svc.clear_anchor_cache();
                     svc.clear_layout_retry();
@@ -3846,6 +3924,7 @@ impl TextService_Impl {
                 *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                 self.clear_anchor_cache();
                 self.clear_layout_retry();
+                self.clear_commit_tail();
                 self.last_char_kind.set(LastCharKind::Unknown);
                 client::release(me);
             }
@@ -4042,6 +4121,7 @@ impl TextService_Impl {
                             return Ok(());
                         }
                         Reply::Pass => {
+                            svc.clear_commit_tail();
                             svc.last_char_kind.set(LastCharKind::Unknown);
                             svc.clear_anchor_cache();
                             svc.clear_layout_retry();
@@ -4055,6 +4135,7 @@ impl TextService_Impl {
                         }
                     };
                     if out.took_over {
+                        svc.clear_commit_tail();
                         svc.last_char_kind.set(LastCharKind::Unknown);
                         svc.clear_anchor_cache();
                         svc.clear_layout_retry();
@@ -4110,6 +4191,7 @@ impl TextService_Impl {
                         }
                         Err(e) => {
                             timing::record(timing::EV_DOC_APPLY_FAILED, timing::doc_apply_site::CAND_ACTION, e.code().0 as u32 as u64);
+                            svc.clear_commit_tail();
                             svc.last_char_kind.set(LastCharKind::Unknown);
                             svc.clear_anchor_cache();
                             svc.clear_layout_retry();
@@ -4156,6 +4238,7 @@ impl TextService_Impl {
                         *self.last_preedit.borrow_mut() = (Vec::new(), 0, None);
                         self.clear_anchor_cache();
                         self.clear_layout_retry();
+                        self.clear_commit_tail();
                         self.last_char_kind.set(LastCharKind::Unknown);
                         client::release(me);
                     }
@@ -4184,6 +4267,7 @@ impl TextService_Impl {
                 self.clear_layout_retry();
                 let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
                 let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
+                self.clear_commit_tail();
                 self.last_char_kind.set(LastCharKind::Unknown);
                 self.cand_closed();
                 modehint::hide();
@@ -4199,6 +4283,7 @@ impl TextService_Impl {
         self.guarded(|| {
             self.shift_tap.borrow_mut().interrupt();
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             // Only the composition this instance holds (the same interface pointer) is cleared; any other one is not ours to touch.
             let Ok(done) = pcomposition.ok() else { return Ok(()) };
@@ -4353,6 +4438,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
         self.guarded(|| {
             self.shift_tap.borrow_mut().interrupt();
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             if let Ok(d) = pdimfocus.ok() {
@@ -4455,6 +4541,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
         self.guarded(|| {
             self.shift_tap.borrow_mut().interrupt();
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             let cur_dim = self
@@ -4485,6 +4572,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
             self.clear_null_focus_defer();
             self.shift_tap.borrow_mut().interrupt();
             self.idle_hint.borrow_mut().on_focus_or_deactivate();
+            self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
             modehint::hide();
@@ -6346,6 +6434,33 @@ mod tests {
             }
             fn CreateRangeBackup(&self, _ec: u32, _prange: Ref<'_, ITfRange>) -> Result<ITfRangeBackup> {
                 Err(Error::from(E_NOTIMPL))
+            }
+        }
+
+        #[test]
+        fn liu_passthrough_keep_kind_and_shift_clear_tail() {
+            let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+            let ctx: ITfContext = ComObject::new(MockContext::new(dim)).to_interface();
+            let svc = ComObject::new(TextService::new());
+            svc.active.set(true);
+            svc.sel_open.set(true);
+            svc.last_char_kind.set(LastCharKind::Han);
+            svc.commit_tail.borrow_mut().push_commit(&[0x81EA]); // 自
+            assert!(matches!(decide_test_key_down(0x70, Mods::default(), false, true, false, false, false, false, None), TestKeyDecision::PassKeepKind));
+            assert_eq!(svc.OnTestKeyDown(Ref::from(&ctx), WPARAM(0x70), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(svc.last_char_kind.get(), LastCharKind::Han);
+            assert!(leftctx::choose_left_context(leftctx::LeftRead::ZeroBeforeCaret, &svc.commit_tail.borrow(), true, false).is_empty());
+
+            for test in [true, false] {
+                svc.commit_tail.borrow_mut().push_commit(&[0x81EA]);
+                let result = if test {
+                    svc.OnTestKeyDown(Ref::default(), WPARAM(0x10), LPARAM(0x002A_0001))
+                } else {
+                    svc.OnKeyDown(Ref::default(), WPARAM(0x10), LPARAM(0x002A_0001))
+                };
+                assert_eq!(result.unwrap(), FALSE);
+                assert_eq!(svc.last_char_kind.get(), LastCharKind::Han);
+                assert!(leftctx::choose_left_context(leftctx::LeftRead::ZeroBeforeCaret, &svc.commit_tail.borrow(), true, false).is_empty());
             }
         }
 
