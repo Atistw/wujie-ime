@@ -57,6 +57,13 @@ pub struct ShanjieOutput {
 /// Opaque to C.
 pub struct ShanjieEngine(Engine);
 
+impl ShanjieEngine {
+    /// Access the Rust engine without changing the opaque C ABI.
+    pub fn engine(&self) -> &Engine {
+        &self.0
+    }
+}
+
 /// Opaque to C (docs/spec/semantic-rerank.md §7): a rerank job and the result `shanjie_rerank_run` leaves in it, taken by the first apply.
 /// The job and the result are owned data only (no engine borrow), so the job outlives the engine. Holds candidate text: no
 /// `Debug`. Only shared references are ever made to it, and the result sits behind the mutex, so even a shell that broke the
