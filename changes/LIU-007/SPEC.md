@@ -33,7 +33,7 @@ LINE 電腦版等 Qt6 程式交給 TSF 的文件在游標前永遠是空的：`r
      - `last_field_sensitive` 為假。
    - **清除時機**（全部呼叫 `clear`）：
      - 現有每一處把 `last_char_kind` 設為 `LastCharKind::Unknown` 的地方（停用、失去焦點、`OnSetFocus` 換文件、輸入法未啟用、連線封鎖等）。
-     - 任何不被本輸入法吃掉、直通給應用程式的按鍵（現有以 `cjk_spacing::passthrough_next_kind` 更新 `last_char_kind` 的分支），包括方向鍵、Home／End、PageUp／PageDown、Enter、Backspace、Delete、Tab、帶 Ctrl／Alt 的組合鍵，以及 ASCII 模式下直通的字母。例外（2026-12-18 量測後追加）：直通的 Backspace（不帶 Ctrl／Alt／Win）只用 `pop_char` 去掉最後一個字，去完為空才 `clear`；LINE 實測打錯字按 Backspace 重打時，整段清掉會讓下一字失去前文。
+     - 任何不被本輸入法吃掉、直通給應用程式的按鍵（現有以 `cjk_spacing::passthrough_next_kind` 更新 `last_char_kind` 的分支），包括方向鍵、Home／End、PageUp／PageDown、Enter、Backspace、Delete、Tab、帶 Ctrl／Alt 的組合鍵，以及 ASCII 模式下直通的字母。例外（2026-12-18 量測後追加）：直通的 Backspace（不帶 Ctrl／Alt／Win）只用 `pop_char` 去掉最後一個字，去完為空才 `clear`，記憶最多保留八個字、送出仍只取最後兩個；LINE 實測打錯字按 Backspace 重打時，整段清掉會讓下一字失去前文。
      - `client::scheme()` 不是 `Some(3)` 時（切換方案）。
    - **使用時機**：兩處讀前文的呼叫點（`impl … read_left_context` 與 `OnKeyDown` 編輯工作階段內的讀取）改為先拿 `LeftRead`，再經 `choose_left_context(read, &tail, client::scheme() == Some(3), is_terminal)` 決定送出的 `left_context`。
    - 記憶內容不得寫入記錄、`OutputDebugString`、計時檔或任何協定以外的通道。
