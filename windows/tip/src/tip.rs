@@ -1266,6 +1266,16 @@ impl TextService {
         *self.commit_tail_ctx.borrow_mut() = None;
     }
 
+    /// A key passed to the app: a plain Backspace deletes one character before the caret, so the tail drops one; any other key forgets it.
+    fn forget_tail_for_passthrough(&self, vk: u32, mods: Mods) {
+        if vk == 0x08 && !mods.ctrl && !mods.alt && !mods.win {
+            let mut tail = self.commit_tail.borrow_mut();
+            tail.pop_char();
+            if !tail.is_empty() { return; }
+        }
+        self.clear_commit_tail();
+    }
+
     fn ensure_tail_context(&self, ctx: &ITfContext) {
         if !self.commit_tail_ctx.borrow().as_ref().is_some_and(|old| same_com_identity(old, ctx)) {
             self.clear_commit_tail();
@@ -3316,7 +3326,7 @@ impl TextService_Impl {
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                     return Ok(true);
                 }
-                self.clear_commit_tail();
+                self.forget_tail_for_passthrough(vk, mods);
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                 self.maybe_show_passthrough_idle_hint(ctx, vk, mods, true);
             } else {
@@ -3358,7 +3368,7 @@ impl TextService_Impl {
                 // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
                 if !client::ready() {
                     timing::diag(timing::EV_TEST_UNUSABLE);
-                    self.clear_commit_tail();
+                    self.forget_tail_for_passthrough(vk, mods);
                     self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                     self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                     return Ok(false);
@@ -3369,7 +3379,7 @@ impl TextService_Impl {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                 } else {
-                    self.clear_commit_tail();
+                    self.forget_tail_for_passthrough(vk, mods);
                     self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                     self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                 }
@@ -3380,7 +3390,7 @@ impl TextService_Impl {
                 Ok(false)
             },
             TestKeyDecision::PassUpdateKind => {
-                self.clear_commit_tail();
+                self.forget_tail_for_passthrough(vk, mods);
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                 self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
                 Ok(false)
@@ -3479,7 +3489,7 @@ impl TextService_Impl {
                 self.last_char_kind.get() == LastCharKind::Han,
                 cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
             ) {
-                self.clear_commit_tail();
+                self.forget_tail_for_passthrough(vk, mods);
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
                 self.maybe_show_passthrough_idle_hint(&ctx, vk, mods, true);
                 timing::diag(timing::EV_KD_CLOSED);
@@ -3683,7 +3693,7 @@ impl TextService_Impl {
             if idle_due && shift_toggle_on {
                 self.show_idle_mode_hint(&ctx, true);
             }
-            self.clear_commit_tail();
+            self.forget_tail_for_passthrough(vk, mods);
             self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             return Ok(false);
         }
@@ -3692,7 +3702,7 @@ impl TextService_Impl {
                 self.show_idle_mode_hint(&ctx, ascii_mode);
             }
             if !composing_now {
-                self.clear_commit_tail();
+                self.forget_tail_for_passthrough(vk, mods);
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             }
             timing::diag(timing::EV_KD_UNMAPPED);
@@ -3702,7 +3712,7 @@ impl TextService_Impl {
             if idle_due && shift_toggle_on {
                 self.show_idle_mode_hint(&ctx, ascii_mode);
             }
-            self.clear_commit_tail();
+            self.forget_tail_for_passthrough(vk, mods);
             self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             return Ok(false);
         }
@@ -6464,6 +6474,24 @@ mod tests {
                 assert_eq!(svc.last_char_kind.get(), LastCharKind::Han);
                 assert!(leftctx::choose_left_context(leftctx::LeftRead::ZeroBeforeCaret, &svc.commit_tail.borrow(), true, false).is_empty());
             }
+        }
+
+        #[test]
+        fn liu_passthrough_backspace_drops_one_tail_character() {
+            let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+            let ctx: ITfContext = ComObject::new(MockContext::new(dim)).to_interface();
+            let svc = ComObject::new(TextService::new());
+            svc.active.set(true);
+            svc.commit_tail.borrow_mut().push_commit(&[0x516C, 0x9060]); // 公遠
+            assert!(matches!(decide_test_key_down(0x08, Mods::default(), false, false, false, false, false, false, None), TestKeyDecision::PassUpdateKind));
+            assert_eq!(svc.OnTestKeyDown(Ref::from(&ctx), WPARAM(0x08), LPARAM(0)).unwrap(), FALSE);
+            assert_eq!(leftctx::choose_left_context(leftctx::LeftRead::ZeroBeforeCaret, &svc.commit_tail.borrow(), true, false), vec![0x516C]);
+            assert_eq!(svc.OnTestKeyDown(Ref::from(&ctx), WPARAM(0x08), LPARAM(0)).unwrap(), FALSE);
+            assert!(svc.commit_tail.borrow().is_empty());
+            svc.commit_tail.borrow_mut().push_commit(&[0x516C, 0x9060]);
+            assert_eq!(svc.OnTestKeyDown(Ref::from(&ctx), WPARAM(0x2E), LPARAM(0)).unwrap(), FALSE); // Delete still forgets all
+            assert!(svc.commit_tail.borrow().is_empty());
         }
 
         #[test]
