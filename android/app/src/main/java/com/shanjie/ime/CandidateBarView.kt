@@ -19,6 +19,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
     var onToggleSimplified: (() -> Unit)? = null
     var onPasteClick: (() -> Unit)? = null
     var onVoiceClick: (() -> Unit)? = null
+    var onToggleFloating: (() -> Unit)? = null
     var onToggleSoftKeyboard: (() -> Unit)? = null
 
     private val bannerView: TextView
@@ -31,6 +32,7 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
     private val pasteBtn: TextView
     private val voiceBtn: TextView
     private val keyboardBtn: TextView
+    private val floatBtn: TextView
     private var lastState: UiState? = null
 
     init {
@@ -107,6 +109,16 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
             setOnClickListener { onVoiceClick?.invoke() }
         }
 
+        floatBtn = TextView(context).apply {
+            text = "浮"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.parseColor("#1F2937"))
+            background = makeActionPillBg(active = false)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            setOnClickListener { onToggleFloating?.invoke() }
+        }
+
         keyboardBtn = TextView(context).apply {
             text = "鍵盤"
             gravity = Gravity.CENTER
@@ -141,6 +153,12 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
             )
             addView(
                 voiceBtn,
+                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(4)
+                },
+            )
+            addView(
+                floatBtn,
                 LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                     marginStart = dp(4)
                 },
@@ -189,8 +207,15 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         }
     }
 
+    fun setFloating(floating: Boolean) {
+        floatBtn.text = if (floating) "固" else "浮"
+        floatBtn.setTextColor(if (floating) Color.WHITE else Color.parseColor("#1F2937"))
+        floatBtn.background = makeActionPillBg(active = floating)
+    }
+
     fun setCompactHardwareMode(compact: Boolean) {
         keyboardBtn.visibility = if (compact) View.VISIBLE else View.GONE
+        floatBtn.visibility = if (compact) View.GONE else View.VISIBLE
     }
 
     private fun isLandscape(): Boolean =
@@ -215,6 +240,8 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
         pasteBtn.setPadding(dp(9), btnPadV, dp(9), btnPadV)
         voiceBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, btnTextSp)
         voiceBtn.setPadding(dp(9), btnPadV, dp(9), btnPadV)
+        floatBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, btnTextSp)
+        floatBtn.setPadding(dp(9), btnPadV, dp(9), btnPadV)
         keyboardBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, btnTextSp)
         keyboardBtn.setPadding(dp(9), btnPadV, dp(9), btnPadV)
         lastState?.let { render(it) }
