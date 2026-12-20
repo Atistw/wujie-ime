@@ -33,8 +33,8 @@ android {
         applicationId = "io.github.atistw.wujie.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10000
-        versionName = "1.0.0"
+        versionCode = 10002
+        versionName = "1.0.2"
     }
 
     compileOptions {
@@ -47,7 +47,6 @@ android {
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/shanjieAssets"))
 
     androidResources {
-        noCompress += listOf("sjlx", "sjpi", "sjlm", "sjtlm", "bin", "tsv", "txt")
     }
 
     packaging {
