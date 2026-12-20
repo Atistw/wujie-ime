@@ -148,10 +148,15 @@ class KeyboardCanvasView(context: Context) : View(context) {
         return dm.heightPixels / dm.density.coerceAtLeast(1f)
     }
 
+    var heightScale: Float = 1f
+        set(v) { val n = v.coerceIn(0.6f, 1.8f); if (n != field) { field = n; requestLayout() } }
+
+    fun baseHeightPx(): Int = dp(KeyboardLayout.computeDimensions(isLandscape(), screenHeightDp()).keyboardHeightDp).toInt()
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
         val dims = KeyboardLayout.computeDimensions(isLandscape(), screenHeightDp())
-        val desiredHeight = dp(dims.keyboardHeightDp).toInt()
+        val desiredHeight = (dp(dims.keyboardHeightDp) * heightScale).toInt()
         setMeasuredDimension(width, resolveSize(desiredHeight, heightMeasureSpec))
     }
 

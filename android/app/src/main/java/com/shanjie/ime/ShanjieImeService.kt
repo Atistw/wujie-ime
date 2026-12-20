@@ -28,6 +28,8 @@ import java.util.concurrent.Executors
 class ShanjieImeService : InputMethodService(), ImeHost {
     companion object {
         private const val TAG = "ShanjieIme"
+        private const val CORNER_DP = 28f
+        private const val FLOAT_BUILD = "F7-1220"
         const val BUNDLE_VERSION = "and-002-v1"
         const val ACTION_OPEN_IMPORT_SETTINGS = "io.github.atistw.wujie.ime.ACTION_IMPORT_LIU"
         const val PREFS_NAME = "shanjie_ime_prefs"
@@ -53,6 +55,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
     private var rootContainer: LinearLayout? = null
     private var inputFrame: FrameLayout? = null
     private var dragHandle: FrameLayout? = null
+    private val cornerViews = ArrayList<View>()
     private lateinit var floatingPrefs: FloatingPrefs
     private var floatState = FloatState(false, 0.5f, 1f)
     private var floating = false
@@ -228,6 +231,13 @@ class ShanjieImeService : InputMethodService(), ImeHost {
             }
         }
         dragHandle?.visibility = if (floating) View.VISIBLE else View.GONE
+        cornerViews.forEach { it.visibility = if (floating) View.VISIBLE else View.GONE }
+        container.background = GradientDrawable().apply {
+            setColor(Color.parseColor("#D8DEE9"))
+            cornerRadius = if (floating) dpPx(18f).toFloat() else 0f
+        }
+        container.clipToOutline = floating
+        container.elevation = if (floating) dpPx(8f).toFloat() else 0f
         candidateBar?.setFloating(floating)
         hardwareCandidateBar?.setFloating(floating)
         applyContainerPadding()
@@ -237,6 +247,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
             )
             container.translationX = 0f
             container.translationY = 0f
+            keyboardView?.heightScale = 1f
         } else {
             frame.post { positionFloatingBox() }
         }
@@ -276,16 +287,104 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         val box = rootContainer ?: return
         if (!floating || frame.width <= 0 || frame.height <= 0) return
         val usable = usableRect(frame)
-        val width = FloatingGeometry.floatWidth(usable.width, dpPx(280f))
+        val width = FloatingGeometry.widthFor(usable.width, dpPx(240f), floatState.fw)
         val params = box.layoutParams as? FrameLayout.LayoutParams ?: return
         if (params.width != width || params.gravity != (Gravity.TOP or Gravity.LEFT)) {
             params.width = width
             params.gravity = Gravity.TOP or Gravity.LEFT
             box.layoutParams = params
         }
+        keyboardView?.heightScale = floatState.fh
         val rect = FloatingGeometry.boxRect(usable, width, box.height, floatState.fx, floatState.fy)
-        box.translationX = rect.left.toFloat()
-        box.translationY = rect.top.toFloat()
+        // Layout may still be stale on first toggle (old gravity/width), so compensate by the actual laid-out origin.
+        box.translationX = (rect.left - box.left).toFloat()
+        box.translationY = (rect.top - box.top).toFloat()
+        val g = dpPx(CORNER_DP)
+        // Corners follow the box's real laid-out geometry, not the predicted rect.
+        val bl = box.left + box.translationX.toInt()
+        val bt = box.top + box.translationY.toInt()
+        val bw = if (box.width > 0) box.width else width
+        val bh = if (box.height > 0) box.height else rect.height
+        for (i in cornerViews.indices) {
+            val v = cornerViews[i]
+            val cx = if (i % 2 == 0) bl else bl + bw - g
+            val cy = if (i < 2) bt else bt + bh - g
+            v.translationX = cx.toFloat()
+            v.translationY = cy.toFloat()
+        }
+    }
+
+    private class CornerGrip(ctx: android.content.Context, private val idx: Int) : View(ctx) {
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            color = Color.parseColor("#6B7280")
+            strokeCap = android.graphics.Paint.Cap.ROUND
+            strokeWidth = ctx.resources.displayMetrics.density * 3f
+        }
+        override fun onDraw(c: android.graphics.Canvas) {
+            val d = resources.displayMetrics.density
+            val r = 18f * d                       // same radius as the floating box outline
+            val p = paint.strokeWidth / 2f + 1f * d
+            val l = width - p                     // arm length along each edge
+            val path = android.graphics.Path()
+            path.moveTo(p, l)
+            path.lineTo(p, p + r)
+            path.arcTo(android.graphics.RectF(p, p, p + 2 * r, p + 2 * r), 180f, 90f, false)
+            path.lineTo(l, p)
+            val left = idx % 2 == 0; val top = idx < 2
+            c.save()
+            c.scale(if (left) 1f else -1f, if (top) 1f else -1f, width / 2f, height / 2f)
+            c.drawPath(path, paint)
+            c.restore()
+        }
+    }
+
+    private fun installCornerHandler(v: View, sx: Int, sy: Int) {
+        var startX = 0f; var startY = 0f
+        var startW = 0; var startH = 0; var startL = 0f; var startT = 0f
+        v.setOnTouchListener { _, event ->
+            val frame = inputFrame
+            val box = rootContainer
+            if (!floating || frame == null || box == null) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = event.rawX; startY = event.rawY
+                    startW = box.width; startH = box.height
+                    startL = box.translationX; startT = box.translationY
+                    true
+                }
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                    val usable = usableRect(frame)
+                    val kb = keyboardView
+                    val base = (kb?.baseHeightPx() ?: 0).coerceAtLeast(1)
+                    val minW = dpPx(240f)
+                    val w = (startW + sx * (event.rawX - startX)).toInt().coerceIn(minW, usable.width.coerceAtLeast(minW))
+                    val chrome = startH - (kb?.height ?: 0)
+                    val startKb = startH - chrome
+                    val maxKb = (usable.height - chrome).coerceAtLeast((base * 0.6f).toInt())
+                    val newKb = (startKb + sy * (event.rawY - startY)).toInt()
+                        .coerceIn((base * 0.6f).toInt(), minOf((base * 1.8f).toInt(), maxKb))
+                    val h = chrome + newKb
+                    val left = if (sx > 0) startL else startL + startW - w
+                    val top = if (sy > 0) startT else startT + startH - h
+                    val (fx, fy) = FloatingGeometry.fractionFromDrag(usable, w, h, left.toInt(), top.toInt())
+                    floatState = floatState.copy(fx = fx, fy = fy,
+                        fw = (w.toFloat() / usable.width.coerceAtLeast(1)).coerceIn(0.4f, 1f),
+                        fh = newKb.toFloat() / base)
+                    positionFloatingBox()
+                    if (event.actionMasked == MotionEvent.ACTION_UP && !isCompactHardwareMode()) {
+                        floatingPrefs.save(isLandscape(), floatState)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    floatState = floatingPrefs.load(isLandscape())
+                    positionFloatingBox()
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun installDragHandler(handle: View) {
@@ -338,7 +437,7 @@ class ShanjieImeService : InputMethodService(), ImeHost {
             val location = IntArray(2)
             box?.getLocationInWindow(location)
             val rect = if (decor != null && decor.height > 0 && box != null && box.width > 0 && box.height > 0)
-                IRect(location[0], location[1], location[0] + box.width, location[1] + box.height) else null
+                IRect(location[0], location[1], location[0] + ((box.layoutParams?.width ?: 0).takeIf { it > 0 } ?: box.width), location[1] + box.height) else null
             val plan = FloatingWindowState.plan(true, decor?.height ?: 0, rect, location[1])
             if (plan.touchable == null) {
                 super.onComputeInsets(outInsets)
@@ -346,7 +445,8 @@ class ShanjieImeService : InputMethodService(), ImeHost {
                 outInsets.contentTopInsets = plan.contentTop
                 outInsets.visibleTopInsets = plan.visibleTop
                 outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
-                outInsets.touchableRegion.set(plan.touchable.left, plan.touchable.top, plan.touchable.right, plan.touchable.bottom)
+                val m = dpPx(CORNER_DP)
+                outInsets.touchableRegion.set(plan.touchable.left - m, plan.touchable.top - m, plan.touchable.right + m, plan.touchable.bottom + m)
             }
         }.onFailure {
             Log.w(TAG, it.javaClass.simpleName)
@@ -535,6 +635,11 @@ class ShanjieImeService : InputMethodService(), ImeHost {
                 }
             }
             addView(line, FrameLayout.LayoutParams(dpPx(32f), dpPx(4f), Gravity.CENTER))
+            addView(android.widget.TextView(context).apply {
+                text = FLOAT_BUILD
+                textSize = 8f
+                setTextColor(Color.parseColor("#6B7280"))
+            }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START).apply { leftMargin = dpPx(12f) })
             visibility = View.GONE
         }
         val container = LinearLayout(this).apply {
@@ -571,6 +676,16 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         }
         inputFrame = frame
         dragHandle = handle
+        cornerViews.clear()
+        for (i in 0 until 4) {
+            val cv = CornerGrip(this, i).apply {
+                visibility = View.GONE
+                elevation = dpPx(10f).toFloat()
+            }
+            frame.addView(cv, FrameLayout.LayoutParams(dpPx(CORNER_DP), dpPx(CORNER_DP), Gravity.TOP or Gravity.LEFT))
+            installCornerHandler(cv, if (i % 2 == 0) -1 else 1, if (i < 2) -1 else 1)
+            cornerViews.add(cv)
+        }
         installDragHandler(handle)
         frame.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionFloatingBox() }
         container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionFloatingBox() }
