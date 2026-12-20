@@ -33,6 +33,11 @@ object FloatingGeometry {
 
     fun touchRegionRect(box: IRect): IRect = box.copy()
 
+    fun widthFor(usableW: Int, minPx: Int, fw: Float): Int {
+        val f = if (fw.isFinite()) fw.coerceIn(0.4f, 1f) else 0.86f
+        return min(usableW, max(minPx, (usableW * f).roundToInt()))
+    }
+
     fun floatWidth(usableW: Int, minPx: Int): Int =
         min(usableW, max(minPx, (usableW * 0.70f).roundToInt()))
 }
