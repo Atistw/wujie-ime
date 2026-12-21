@@ -63,7 +63,11 @@ object UpdateStatusBus {
 object AppUpdater {
     const val GITHUB_OWNER = "Atistw"
     const val GITHUB_REPO = "wujie-ime"
-    const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+    // List endpoint (newest first), not /releases/latest: the latest release may be
+    // a desktop-only one with no APK, and Android updates must fall back to the
+    // newest release that actually ships an APK. per_page=100 (the API maximum)
+    // keeps a single request enough for the realistic release history.
+    const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=100"
     const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
     const val PREF_AUTO_CHECK_UPDATE = "auto_check_update_enabled"
     const val PREF_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
@@ -130,7 +134,10 @@ object AppUpdater {
     }
 
     private fun extractVersionName(tag: String): String {
-        val match = Regex("""(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?""").find(tag)
+        // Prefer a `v`-prefixed version (`v1.0.1`, `android-v1.0.2`): a bare number
+        // elsewhere in the tag (e.g. `build-2026-...`) must not win over it.
+        val match = Regex("""v(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?""").find(tag)
+            ?: Regex("""(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?""").find(tag)
             ?: return tag
         val pre = match.groups[2]?.value?.takeIf { it.isNotBlank() }
         return if (pre != null) "${match.groups[1]!!.value}-$pre" else match.groups[1]!!.value
@@ -181,9 +188,16 @@ object AppUpdater {
             when (code) {
                 200 -> {
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val release = parseLatestReleaseJson(body)
+                    val releases = parseReleasesJson(body)
                         ?: return UpdateCheckResult.Error("無法解析 GitHub 發佈資訊。")
-                    evaluateRelease(currentVersion, release)
+                    when (val candidate = selectUpdateCandidate(releases, currentVersion)) {
+                        is UpdateCandidate.Available ->
+                            UpdateCheckResult.UpdateAvailable(currentVersion = currentVersion, release = candidate.release)
+                        is UpdateCandidate.UpToDate -> evaluateRelease(currentVersion, candidate.latest)
+                        UpdateCandidate.NoAndroidBuild ->
+                            UpdateCheckResult.Error("尚未發佈 Android 版本（最新發佈中沒有 APK）。")
+                        UpdateCandidate.Empty -> UpdateCheckResult.Error("尚未發佈任何版本（GitHub 發佈清單為空）。")
+                    }
                 }
                 404 -> UpdateCheckResult.Error("GitHub 尚未發佈正式版本（HTTP 404）。")
                 403 -> UpdateCheckResult.Error("GitHub API 查詢次數暫時受限（HTTP 403），請稍後再試。")
@@ -198,6 +212,52 @@ object AppUpdater {
 
     fun parseLatestReleaseJson(json: String): ReleaseInfo? {
         val root = MiniJson.parse(json) as? Map<*, *> ?: return null
+        return parseReleaseObject(root)
+    }
+
+    sealed class UpdateCandidate {
+        /** Highest-version APK-bearing release newer than [currentVersion]. */
+        data class Available(val release: ReleaseInfo) : UpdateCandidate()
+        /** Nothing newer; [latest] is the highest-version APK-bearing release. */
+        data class UpToDate(val latest: ReleaseInfo) : UpdateCandidate()
+        /** Releases exist, but none ships an APK: never report a desktop release as an Android update. */
+        data object NoAndroidBuild : UpdateCandidate()
+        /** No usable releases at all (empty or unparseable list). */
+        data object Empty : UpdateCandidate()
+    }
+
+    /**
+     * Pick the update candidate from a parsed `releases` list. List order is publication
+     * order, not version order, so selection compares versions: a maintenance release
+     * published after a newer major release must not shadow it.
+     */
+    fun selectUpdateCandidate(releases: List<ReleaseInfo>, currentVersion: String): UpdateCandidate {
+        val apkReleases = releases.filter { it.apkDownloadUrl != null }
+        if (apkReleases.isEmpty()) {
+            return if (releases.isEmpty()) UpdateCandidate.Empty else UpdateCandidate.NoAndroidBuild
+        }
+        val newest = apkReleases.maxWithOrNull(Comparator { a, b -> compareVersions(a.versionName, b.versionName) })
+            ?: return UpdateCandidate.Empty
+        return if (compareVersions(newest.versionName, currentVersion) > 0) {
+            UpdateCandidate.Available(newest)
+        } else {
+            UpdateCandidate.UpToDate(newest)
+        }
+    }
+
+    /**
+     * Parse a `releases` list response, newest first, dropping drafts and prereleases.
+     * Returns null when the document is not a JSON array at all (unparseable or wrong
+     * shape), so a valid empty list stays distinguishable from a parse failure.
+     */
+    fun parseReleasesJson(json: String): List<ReleaseInfo>? {
+        val arr = MiniJson.parse(json) as? List<*> ?: return null
+        return arr.mapNotNull { (it as? Map<*, *>)?.let { parseReleaseObject(it) } }
+    }
+
+    private fun parseReleaseObject(root: Map<*, *>): ReleaseInfo? {
+        // `releases/latest` never returns drafts or prereleases; mirror that here.
+        if (root["draft"] == true || root["prerelease"] == true) return null
         val tagName = (root["tag_name"] as? String)?.trim().orEmpty()
         if (tagName.isEmpty()) return null
         // Tags are not always `vX.Y.Z`: the Android release is `android-v1.0.2`.
@@ -213,7 +273,9 @@ object AppUpdater {
             val obj = item as? Map<*, *> ?: return@mapNotNull null
             val name = (obj["name"] as? String)?.trim().orEmpty()
             val url = (obj["browser_download_url"] as? String)?.trim().orEmpty()
-            if (name.isEmpty() || url.isEmpty()) return@mapNotNull null
+            // Untrusted hosts never enter the candidate set: an untrusted APK
+            // must not shadow a lower but downloadable one in version selection.
+            if (name.isEmpty() || !isTrustedDownloadUrl(url)) return@mapNotNull null
             RawAsset(name = name, url = url, size = (obj["size"] as? Number)?.toLong() ?: 0L)
         }.orEmpty()
 
@@ -450,11 +512,17 @@ object AppUpdater {
      * without AndroidX or Robolectric stubs.
      */
     internal object MiniJson {
+        /** A truncated or malformed container must reject the whole document, never yield a partial result. */
+        private class ParseFailure : Exception()
+
         fun parse(src: String): Any? {
             val parser = Parser(src)
-            val result = parser.parseValue()
-            parser.skipWs()
-            return result
+            return try {
+                val result = parser.parseValue()
+                if (parser.atEnd()) result else null // trailing content after the root value
+            } catch (e: ParseFailure) {
+                null
+            }
         }
 
         private class Parser(private val s: String) {
@@ -462,6 +530,11 @@ object AppUpdater {
 
             fun skipWs() {
                 while (i < s.length && s[i] in " \t\r\n") i++
+            }
+
+            fun atEnd(): Boolean {
+                skipWs()
+                return i >= s.length
             }
 
             fun parseValue(): Any? {
@@ -475,7 +548,7 @@ object AppUpdater {
                     'f' -> if (s.startsWith("false", i)) { i += 5; false } else null
                     'n' -> if (s.startsWith("null", i)) { i += 4; null } else null
                     '-', in '0'..'9' -> parseNumber()
-                    else -> null
+                    else -> throw ParseFailure()
                 }
             }
 
@@ -484,23 +557,21 @@ object AppUpdater {
                 i++ // '{'
                 skipWs()
                 if (i < s.length && s[i] == '}') { i++; return map }
-                while (i < s.length) {
+                while (true) {
                     skipWs()
-                    if (i >= s.length || s[i] != '"') break
+                    if (i >= s.length || s[i] != '"') throw ParseFailure()
                     val key = parseString()
                     skipWs()
-                    if (i < s.length && s[i] == ':') i++ else break
-                    val value = parseValue()
-                    map[key] = value
+                    if (i >= s.length || s[i] != ':') throw ParseFailure()
+                    i++
+                    map[key] = parseValue()
                     skipWs()
-                    if (i < s.length && s[i] == ',') {
-                        i++
-                    } else {
-                        if (i < s.length && s[i] == '}') i++
-                        break
+                    when {
+                        i < s.length && s[i] == ',' -> i++
+                        i < s.length && s[i] == '}' -> { i++; return map }
+                        else -> throw ParseFailure()
                     }
                 }
-                return map
             }
 
             private fun parseArray(): List<Any?> {
@@ -508,25 +579,24 @@ object AppUpdater {
                 i++ // '['
                 skipWs()
                 if (i < s.length && s[i] == ']') { i++; return list }
-                while (i < s.length) {
+                while (true) {
                     list.add(parseValue())
                     skipWs()
-                    if (i < s.length && s[i] == ',') {
-                        i++
-                    } else {
-                        if (i < s.length && s[i] == ']') i++
-                        break
+                    when {
+                        i < s.length && s[i] == ',' -> i++
+                        i < s.length && s[i] == ']' -> { i++; return list }
+                        else -> throw ParseFailure()
                     }
                 }
-                return list
             }
 
             private fun parseString(): String {
                 i++ // '"'
                 val sb = StringBuilder()
+                var closed = false
                 while (i < s.length) {
                     val c = s[i++]
-                    if (c == '"') break
+                    if (c == '"') { closed = true; break }
                     if (c == '\\' && i < s.length) {
                         when (val esc = s[i++]) {
                             '"' -> sb.append('"')
@@ -537,9 +607,10 @@ object AppUpdater {
                             'n' -> sb.append('\n')
                             'r' -> sb.append('\r')
                             't' -> sb.append('\t')
-                            'u' -> if (i + 4 <= s.length) {
-                                val code = s.substring(i, i + 4).toIntOrNull(16)
-                                if (code != null) sb.append(code.toChar())
+                            'u' -> {
+                                if (i + 4 > s.length) throw ParseFailure()
+                                val code = s.substring(i, i + 4).toIntOrNull(16) ?: throw ParseFailure()
+                                sb.append(code.toChar())
                                 i += 4
                             }
                             else -> sb.append(esc)
@@ -548,6 +619,7 @@ object AppUpdater {
                         sb.append(c)
                     }
                 }
+                if (!closed) throw ParseFailure()
                 return sb.toString()
             }
 

@@ -37,17 +37,17 @@ class AppUpdaterTest {
               "assets": [
                 {
                   "name": "wujie-ime-macos.dmg",
-                  "browser_download_url": "https://example.com/wujie-ime-macos.dmg",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.1.0/wujie-ime-macos.dmg",
                   "size": 12345
                 },
                 {
                   "name": "wujie-ime-android-debug.apk",
-                  "browser_download_url": "https://example.com/debug.apk",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.1.0/wujie-ime-android-debug.apk",
                   "size": 214000000
                 },
                 {
                   "name": "wujie-ime-android-release.apk",
-                  "browser_download_url": "https://example.com/release.apk",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.1.0/wujie-ime-android-release.apk",
                   "size": 210000000
                 }
               ]
@@ -59,7 +59,7 @@ class AppUpdaterTest {
         assertEquals("v1.1.0", info!!.tagName)
         assertEquals("1.1.0", info.versionName)
         assertEquals("wujie-ime-android-release.apk", info.apkName)
-        assertEquals("https://example.com/release.apk", info.apkDownloadUrl)
+        assertEquals("https://github.com/Atistw/wujie-ime/releases/download/v1.1.0/wujie-ime-android-release.apk", info.apkDownloadUrl)
         assertEquals(210000000L, info.apkSizeBytes)
         assertTrue(info.releaseNotes.contains("新增自動更新功能"))
     }
@@ -74,7 +74,7 @@ class AppUpdaterTest {
               "assets": [
                 {
                   "name": "wujie-ime-v1.0.0-android-debug.apk",
-                  "browser_download_url": "https://example.com/wujie-ime-v1.0.0-android-debug.apk",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.0.0/wujie-ime-v1.0.0-android-debug.apk",
                   "size": 224500000
                 }
               ]
@@ -84,7 +84,7 @@ class AppUpdaterTest {
         val info = AppUpdater.parseLatestReleaseJson(sample)
         assertNotNull(info)
         assertEquals("wujie-ime-v1.0.0-android-debug.apk", info!!.apkName)
-        assertEquals("https://example.com/wujie-ime-v1.0.0-android-debug.apk", info.apkDownloadUrl)
+        assertEquals("https://github.com/Atistw/wujie-ime/releases/download/v1.0.0/wujie-ime-v1.0.0-android-debug.apk", info.apkDownloadUrl)
     }
 
     @Test
@@ -256,6 +256,122 @@ class AppUpdaterTest {
         assertFalse(AppUpdater.isTrustedDownloadUrl("https://evil.example.com/apk"))
         assertFalse(AppUpdater.isTrustedDownloadUrl("https://github.com.evil.example.com/apk"))
         assertFalse(AppUpdater.isTrustedDownloadUrl("not a url"))
+    }
+
+    @Test
+    fun parseReleasesJsonSkipsDraftAndPrereleaseKeepingOrder() {
+        val sample = """
+            [
+              {"tag_name": "v1.0.3", "html_url": "https://example.com/v1.0.3", "assets": []},
+              {"tag_name": "v9.9.9", "html_url": "https://example.com/v9.9.9", "draft": true, "assets": []},
+              {"tag_name": "v9.9.8", "html_url": "https://example.com/v9.9.8", "prerelease": true, "assets": []},
+              {"tag_name": "android-v1.0.2", "html_url": "https://example.com/android-v1.0.2", "assets": [
+                {"name": "wujie-ime-android-1.0.2.apk", "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/android-v1.0.2/wujie-ime-android-1.0.2.apk", "size": 1}
+              ]}
+            ]
+        """.trimIndent()
+        val releases = AppUpdater.parseReleasesJson(sample)!!
+        assertEquals(listOf("1.0.3", "1.0.2"), releases.map { it.versionName })
+        assertNull(releases[0].apkDownloadUrl)
+        assertNotNull(releases[1].apkDownloadUrl)
+    }
+
+    private fun apkRelease(version: String): ReleaseInfo = ReleaseInfo(
+        tagName = "android-v$version",
+        versionName = version,
+        releaseNotes = "",
+        htmlUrl = "https://example.com/$version",
+        apkName = "wujie-ime-android-$version.apk",
+        apkDownloadUrl = "https://github.com/Atistw/wujie-ime/releases/download/android-v$version/wujie-ime-android-$version.apk",
+        apkSizeBytes = 1L,
+    )
+
+    private fun desktopRelease(version: String): ReleaseInfo = ReleaseInfo(
+        tagName = "v$version",
+        versionName = version,
+        releaseNotes = "",
+        htmlUrl = "https://example.com/v$version",
+        apkName = null,
+        apkDownloadUrl = null,
+        apkSizeBytes = 0L,
+    )
+
+    @Test
+    fun selectUpdateCandidatePicksHighestApkVersionNotFirstInList() {
+        // Publication order is not version order: a 1.9.1 maintenance release
+        // published after 2.0.0 must not shadow it.
+        val releases = listOf(apkRelease("1.9.1"), apkRelease("2.0.0"), desktopRelease("3.0.0"))
+        val candidate = AppUpdater.selectUpdateCandidate(releases, "1.8.0")
+        assertTrue(candidate is AppUpdater.UpdateCandidate.Available)
+        assertEquals("2.0.0", (candidate as AppUpdater.UpdateCandidate.Available).release.versionName)
+    }
+
+    @Test
+    fun selectUpdateCandidateNeverReportsDesktopReleaseAsUpdate() {
+        val releases = listOf(desktopRelease("1.0.3"), apkRelease("1.0.2"))
+        val candidate = AppUpdater.selectUpdateCandidate(releases, "1.0.0")
+        assertTrue(candidate is AppUpdater.UpdateCandidate.Available)
+        assertEquals("1.0.2", (candidate as AppUpdater.UpdateCandidate.Available).release.versionName)
+        assertTrue(AppUpdater.selectUpdateCandidate(listOf(desktopRelease("1.0.3")), "1.0.0") is AppUpdater.UpdateCandidate.NoAndroidBuild)
+    }
+
+    @Test
+    fun selectUpdateCandidateReportsUpToDateWithNewestApkRelease() {
+        val candidate = AppUpdater.selectUpdateCandidate(listOf(desktopRelease("9.9.9"), apkRelease("1.0.2"), apkRelease("1.0.1")), "1.0.2")
+        assertTrue(candidate is AppUpdater.UpdateCandidate.UpToDate)
+        assertEquals("1.0.2", (candidate as AppUpdater.UpdateCandidate.UpToDate).latest.versionName)
+        assertTrue(AppUpdater.selectUpdateCandidate(emptyList(), "1.0.2") is AppUpdater.UpdateCandidate.Empty)
+    }
+
+    @Test
+    fun parseRejectsTruncatedAndTrailingGarbageDocuments() {
+        // A truncated container must reject the whole document, never yield a partial result.
+        assertNull(AppUpdater.parseReleasesJson("[{\"tag_name\": \"v1.0.0\""))
+        assertNull(AppUpdater.parseReleasesJson("[{\"tag_name\": \"v1.0.0]")) // unterminated string swallows the bracket
+        assertNull(AppUpdater.parseLatestReleaseJson("{\"tag_name\": \"v1.0.0\""))
+        assertNull(AppUpdater.parseReleasesJson("[] garbage"))
+        assertNull(AppUpdater.parseLatestReleaseJson("{\"tag_name\": \"v1.0.0\"} xyz"))
+    }
+
+    @Test
+    fun parseReleasesJsonReturnsNullOnNonArrayButEmptyListOnBareArray() {
+        assertNull(AppUpdater.parseReleasesJson("{\"message\": \"Not Found\"}"))
+        assertNull(AppUpdater.parseReleasesJson("not json"))
+        assertTrue(AppUpdater.parseReleasesJson("[]")!!.isEmpty())
+        assertNull(AppUpdater.parseReleasesJson("[{\"tag_name\":\"v1.0.0\"},]")) // trailing comma
+    }
+
+    @Test
+    fun extractVersionNamePrefersVPrefixedVersionOverBareNumbers() {
+        val info = AppUpdater.parseLatestReleaseJson(
+            """{"tag_name": "build-2026-android-v1.0.2", "assets": []}"""
+        )
+        assertEquals("1.0.2", info?.versionName)
+    }
+
+    @Test
+    fun untrustedApkUrlsNeverBecomeCandidates() {
+        val sample = """
+            {
+              "tag_name": "android-v2.0.0",
+              "html_url": "https://example.com/2.0.0",
+              "assets": [
+                {"name": "wujie-ime-android-2.0.0.apk", "browser_download_url": "https://evil.example.com/2.0.0.apk", "size": 1},
+                {"name": "wujie-ime-android-2.0.0.apk", "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/android-v2.0.0/wujie-ime-android-2.0.0.apk", "size": 2}
+              ]
+            }
+        """.trimIndent()
+        val info = AppUpdater.parseLatestReleaseJson(sample)
+        assertNotNull(info)
+        assertEquals(
+            "https://github.com/Atistw/wujie-ime/releases/download/android-v2.0.0/wujie-ime-android-2.0.0.apk",
+            info!!.apkDownloadUrl,
+        )
+        // A release whose only APK is untrusted has no candidate at all.
+        val onlyEvil = AppUpdater.parseLatestReleaseJson(
+            """{"tag_name": "android-v2.0.0", "assets": [{"name": "x.apk", "browser_download_url": "https://evil.example.com/x.apk"}]}"""
+        )
+        assertNull(onlyEvil?.apkDownloadUrl)
     }
 
     @Test

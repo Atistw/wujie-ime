@@ -851,10 +851,14 @@ class SettingsActivity : Activity() {
             mainHandler.post {
                 updateBusy = false
                 checkUpdateButton.isEnabled = true
-                getSharedPreferences(ShanjieImeService.PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .putLong(AppUpdater.PREF_LAST_UPDATE_CHECK_MS, System.currentTimeMillis())
-                    .apply()
+                // Only a completed check counts toward the 24h interval; a transient
+                // failure must not suppress the next auto-check for a day.
+                if (result !is UpdateCheckResult.Error) {
+                    getSharedPreferences(ShanjieImeService.PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putLong(AppUpdater.PREF_LAST_UPDATE_CHECK_MS, System.currentTimeMillis())
+                        .apply()
+                }
                 when (result) {
                     is UpdateCheckResult.UpdateAvailable -> {
                         val rel = result.release
@@ -886,10 +890,12 @@ class SettingsActivity : Activity() {
                     is UpdateCheckResult.UpToDate -> {
                         latestAvailableRelease = null
                         installUpdateButton.visibility = View.GONE
-                        updateStatusText.text = formatUpdateStatusLine("目前已是最新版本（v${result.latestVersion}）。")
+                        updateStatusText.text = formatUpdateStatusLine("目前已是最新版本（v${result.currentVersion}）。")
                         if (manual) showMessage("目前已是最新版本 v${result.currentVersion}。")
                     }
                     is UpdateCheckResult.Error -> {
+                        latestAvailableRelease = null
+                        installUpdateButton.visibility = View.GONE
                         updateStatusText.text = formatUpdateStatusLine(result.message)
                         if (manual) showMessage(result.message)
                     }
