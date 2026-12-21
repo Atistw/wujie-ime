@@ -8,7 +8,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 
 class AppUpdaterTest {
     @get:Rule
@@ -144,5 +146,130 @@ class AppUpdaterTest {
         val invalid = tmpFolder.newFile("invalid.apk")
         invalid.writeText("<html>404</html>")
         assertFalse(AppUpdater.isValidApkHeader(invalid))
+    }
+
+    @Test
+    fun parseLatestReleaseJsonPicksSha256ForChosenApkOnly() {
+        val sample = """
+            {
+              "tag_name": "v1.2.0",
+              "html_url": "https://github.com/Atistw/wujie-ime/releases/tag/v1.2.0",
+              "body": "",
+              "assets": [
+                {
+                  "name": "wujie-ime-android-debug.apk",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.2.0/debug.apk",
+                  "size": 1
+                },
+                {
+                  "name": "wujie-ime-android-debug.apk.sha256",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.2.0/debug.apk.sha256",
+                  "size": 95
+                },
+                {
+                  "name": "wujie-ime-android-release.apk",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.2.0/release.apk",
+                  "size": 2
+                },
+                {
+                  "name": "wujie-ime-android-release.apk.sha256",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.2.0/release.apk.sha256",
+                  "size": 95
+                }
+              ]
+            }
+        """.trimIndent()
+        val info = AppUpdater.parseLatestReleaseJson(sample)
+        assertNotNull(info)
+        assertEquals("wujie-ime-android-release.apk", info!!.apkName)
+        assertEquals(
+            "https://github.com/Atistw/wujie-ime/releases/download/v1.2.0/release.apk.sha256",
+            info.apkSha256Url,
+        )
+    }
+
+    @Test
+    fun parseLatestReleaseJsonHandlesAndroidPrefixedTagAsUpdateFrom100() {
+        // Regression: GitHub's latest release is tagged `android-v1.0.2`.
+        // The old leading-`v` strip left `android-v1.0.2`, which compared as
+        // version [0] and told a 1.0.0 install it was already up to date.
+        val sample = """
+            {
+              "tag_name": "android-v1.0.2",
+              "html_url": "https://github.com/Atistw/wujie-ime/releases/tag/android-v1.0.2",
+              "body": "Android 1.0.2",
+              "assets": [
+                {
+                  "name": "wujie-ime-android-1.0.2.apk",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/android-v1.0.2/wujie-ime-android-1.0.2.apk",
+                  "size": 105158883
+                },
+                {
+                  "name": "wujie-ime-android-1.0.2.apk.sha256",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/android-v1.0.2/wujie-ime-android-1.0.2.apk.sha256",
+                  "size": 95
+                }
+              ]
+            }
+        """.trimIndent()
+        val info = AppUpdater.parseLatestReleaseJson(sample)
+        assertNotNull(info)
+        assertEquals("1.0.2", info!!.versionName)
+        assertEquals("wujie-ime-android-1.0.2.apk", info.apkName)
+        assertNotNull(info.apkSha256Url)
+        assertTrue(AppUpdater.evaluateRelease("1.0.0", info) is UpdateCheckResult.UpdateAvailable)
+        assertTrue(AppUpdater.evaluateRelease("1.0.2", info) is UpdateCheckResult.UpToDate)
+    }
+
+    @Test
+    fun parseLatestReleaseJsonLeavesSha256NullWhenOnlyOtherApkHasOne() {
+        val sample = """
+            {
+              "tag_name": "v1.2.0",
+              "html_url": "https://github.com/Atistw/wujie-ime/releases/tag/v1.2.0",
+              "body": "",
+              "assets": [
+                {
+                  "name": "wujie-ime-android-debug.apk.sha256",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.2.0/debug.apk.sha256",
+                  "size": 95
+                },
+                {
+                  "name": "wujie-ime-android-release.apk",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/v1.2.0/release.apk",
+                  "size": 2
+                }
+              ]
+            }
+        """.trimIndent()
+        val info = AppUpdater.parseLatestReleaseJson(sample)
+        assertNotNull(info)
+        assertNull(info!!.apkSha256Url)
+    }
+
+    @Test
+    fun isTrustedDownloadUrlOnlyAllowsHttpsGithubHosts() {
+        assertTrue(AppUpdater.isTrustedDownloadUrl("https://github.com/Atistw/wujie-ime/releases/download/v1/apk"))
+        assertTrue(AppUpdater.isTrustedDownloadUrl("https://objects.githubusercontent.com/signed/apk"))
+        assertTrue(AppUpdater.isTrustedDownloadUrl("https://api.github.com/repos/Atistw/wujie-ime/releases/latest"))
+        assertFalse(AppUpdater.isTrustedDownloadUrl("http://github.com/Atistw/wujie-ime/releases/download/v1/apk"))
+        assertFalse(AppUpdater.isTrustedDownloadUrl("https://evil.example.com/apk"))
+        assertFalse(AppUpdater.isTrustedDownloadUrl("https://github.com.evil.example.com/apk"))
+        assertFalse(AppUpdater.isTrustedDownloadUrl("not a url"))
+    }
+
+    @Test
+    fun verifySha256ContentAcceptsBareDigestAndSha256sumLine() {
+        val file: File = tmpFolder.newFile("payload.apk")
+        val content = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 1, 2, 3, 4)
+        FileOutputStream(file).use { it.write(content) }
+        val hex = MessageDigest.getInstance("SHA-256").digest(content)
+            .joinToString("") { "%02x".format(it) }
+        assertTrue(AppUpdater.verifySha256Content(file, hex))
+        assertTrue(AppUpdater.verifySha256Content(file, "$hex  payload.apk\n"))
+        assertTrue(AppUpdater.verifySha256Content(file, hex.uppercase()))
+        assertFalse(AppUpdater.verifySha256Content(file, "0".repeat(64)))
+        assertFalse(AppUpdater.verifySha256Content(file, "not-a-digest"))
+        assertFalse(AppUpdater.verifySha256Content(file, ""))
     }
 }

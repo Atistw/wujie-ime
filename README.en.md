@@ -29,7 +29,7 @@ Download ready-to-install packages from [Releases](https://github.com/Atistw/wuj
 
 - **Windows (x64)**: Native Text Services Framework integration with tray controller.
 - **macOS (Apple Silicon)**: Native Input Method Kit bundle with cloud build support and local table import.
-- **Android (Phone & Tablet)**: Purpose-built for touch blind-typing and Bluetooth keyboards, with built-in GitHub release update checks.
+- **Android (Phone & Tablet)**: Purpose-built for touch blind-typing and Bluetooth keyboards, with built-in GitHub release update checks. 64-bit ARM devices only (arm64-v8a).
 
 > **Table Notice**: This repository does **not** bundle any proprietary or copyrighted Boshiamy table (`liu.cin`). Users must supply and import their own table via Settings.
 
