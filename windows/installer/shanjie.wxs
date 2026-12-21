@@ -205,7 +205,10 @@
     <!-- First MSI install over a custom-shell (wujie-setup) install: delete the shell's uninstall.cmd/uninstall.ps1 so they cannot later
          remove this install. The shell's Run\WujieIME value and Uninstall\WujieIME key are left for CRun/CArp to rewrite during
          InstallFiles (pre-deleting them would break the old install if this install rolled back). data\liu (user-supplied liu.cin)
-         and user settings are never touched. CustomActionData is [InstallDir]. -->
+         and user settings are never touched. CustomActionData is [InstallDir]. Known limitation (accepted, 2026-12-21):
+         this deletion is outside MSI's rollback, so if the install fails after InstallFiles the shell's uninstall scripts are
+         already gone (the Run value and Uninstall key are still intact for manual removal); reinstalling the MSI restores
+         a working state. -->
     <CustomAction Id="MigrateShellInstall" BinaryKey="InstallerCa" DllEntry="MigrateShellInstall" Execute="deferred" Impersonate="no" Return="ignore" />
 
     <!-- Started by the exit dialog's Finish button only (as the user who ran the UI); not in any sequence. -->
