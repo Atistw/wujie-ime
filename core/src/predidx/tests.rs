@@ -71,7 +71,7 @@ fn write_dir(name: &str, base: &str) -> PathBuf {
 }
 
 fn mapped_base(dir: &Path) -> Arc<Lexicon> {
-    let core = crate::lexbin::open(&dir.join(crate::engine::LEXICON_BIN_FILE), dir, true, crate::tone3::neutral_delta(), true).unwrap();
+    let core = crate::lexbin::open(&dir.join(crate::engine::LEXICON_BIN_FILE), dir, true, crate::tone3::neutral_delta(), true, crate::engine::AssetMode::MemoryFirst).unwrap();
     Arc::new(Lexicon::over(Arc::new(core)))
 }
 
@@ -311,6 +311,8 @@ fn container_hash_and_binding_cases() {
     let other_dir = write_dir("container-other", &format!("{BASE}ㄆㄚ 怕 -3\n"));
     let other = mapped_base(&other_dir);
     assert_eq!(load(image(), other.clone(), &t.lm, None).err(), Some(E::LexHash), "another lexicon file");
+    // Release `BlockFile` handle (`FILE_SHARE_READ`) before removing the temp dir on Windows.
+    drop(other);
     std::fs::remove_dir_all(&other_dir).unwrap();
     let lm2 = toy_lm_with(3);
     assert_eq!(load(image(), t.base.clone(), &lm2, None).err(), Some(E::LmHash), "another model");
@@ -381,14 +383,14 @@ fn entry_cases() {
     // Another word under the reading (its model id given too, the order kept): not the words the lexicon lists there.
     let lone = (1..last).find(|&i| p.ents[i - 1].lp > p.ents[i].lp && p.ents[i].lp > p.ents[i + 1].lp).expect("premise: an entry that ties with neither neighbour");
     let word = (p.ents[lone].wix + 1) % n_words;
-    let wid = t.lm.word_id(t.base.word_by_wix(word)).unwrap_or(u32::MAX);
+    let wid = t.lm.word_id(&t.base.word_by_wix(word)).unwrap_or(u32::MAX);
     assert_eq!(t.case(|p| (p.ents[lone].wix, p.ents[lone].wid) = (word, wid)), Some(E::EntWords));
     // The same in a reading with several entries (as many words as the lexicon lists, one of them another word).
     let multi = (1..last)
         .find(|&i| p.ents[i - 1].lp > p.ents[i].lp && p.ents[i].lp > p.ents[i + 1].lp && p.ents.iter().filter(|e| e.rd == p.ents[i].rd).count() > 1)
         .expect("premise: such an entry in a reading with several");
     let word = (0..n_words).find(|&w| p.ents.iter().all(|e| e.rd != p.ents[multi].rd || e.wix != w)).expect("premise: a word the reading lacks");
-    let wid = t.lm.word_id(t.base.word_by_wix(word)).unwrap_or(u32::MAX);
+    let wid = t.lm.word_id(&t.base.word_by_wix(word)).unwrap_or(u32::MAX);
     assert_eq!(t.case(|p| (p.ents[multi].wix, p.ents[multi].wid) = (word, wid)), Some(E::EntWords));
     // Every entry the same word, everything else by the rules: refused by the same check (and at once: see the shipped data's test).
     let w0 = p.ents[0].wix;
@@ -456,18 +458,21 @@ fn capped_section_cases() {
 fn a_core_of_64_entries_has_no_spare_overlay_bit() {
     let more: String = (0..48u32).map(|i| format!("ㄆㄚ {} -{}\n", char::from_u32(0x4E00 + i).unwrap(), 5.0 + i as f64 / 100.0)).collect();
     let dir = write_dir("sixty-four", &format!("{BASE}{more}"));
-    let (base, lm) = (mapped_base(&dir), toy_lm_with(2));
-    assert_eq!(base.core_ents(), 64, "premise");
-    let capped = capped_of(&base, &dir, &lm);
-    let built = capped.index_core(base.clone(), &lm);
-    let load_parts = |p: &Parts| load(Arc::new(Image::Owned(p.image(&Bind::of(&base, &lm)))), base.clone(), &lm, None).err();
-    let mut p = Parts::of(&built, &capped);
-    assert_eq!((p.bits.len(), load_parts(&p)), (1, None));
-    p.bits[0] ^= 1 << 63;
-    assert_eq!(load_parts(&p), None, "bit 63 is the last entry's");
-    p.bits.push(0);
-    assert_eq!(load_parts(&p), Some(PredidxError::CapBitsLen));
-    assert_eq!(build_image_with(&dir, &lm, TOOL_FIXED).unwrap(), encode(&capped, &built, &Bind::of(&base, &lm), TOOL_FIXED));
+    {
+        let (base, lm) = (mapped_base(&dir), toy_lm_with(2));
+        assert_eq!(base.core_ents(), 64, "premise");
+        let capped = capped_of(&base, &dir, &lm);
+        let built = capped.index_core(base.clone(), &lm);
+        let load_parts = |p: &Parts| load(Arc::new(Image::Owned(p.image(&Bind::of(&base, &lm)))), base.clone(), &lm, None).err();
+        let mut p = Parts::of(&built, &capped);
+        assert_eq!((p.bits.len(), load_parts(&p)), (1, None));
+        p.bits[0] ^= 1 << 63;
+        assert_eq!(load_parts(&p), None, "bit 63 is the last entry's");
+        p.bits.push(0);
+        assert_eq!(load_parts(&p), Some(PredidxError::CapBitsLen));
+        assert_eq!(build_image_with(&dir, &lm, TOOL_FIXED).unwrap(), encode(&capped, &built, &Bind::of(&base, &lm), TOOL_FIXED));
+    }
+    // `base`/`capped`/`built` dropped above so Windows `FILE_SHARE_READ` handle is closed before cleanup.
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -476,12 +481,13 @@ fn a_core_of_64_entries_has_no_spare_overlay_bit() {
 #[test]
 fn word_ids_are_word_id_of_each_word() {
     let t = toy("wids");
-    let by_wix: Vec<&str> = (0..t.base.core_word_count() as u32).map(|w| t.base.word_by_wix(w)).collect();
+    let by_wix: Vec<crate::WordBuf<'_>> = (0..t.base.core_word_count() as u32).map(|w| t.base.word_by_wix(w)).collect();
     assert!(by_wix.windows(2).all(|p| p[0].as_bytes() < p[1].as_bytes()), "premise: the lexicon's words ascend with their numbers");
-    let mut rev = by_wix.clone();
+    let by_wix_ref: Vec<&str> = by_wix.iter().map(|w| w.as_str()).collect();
+    let mut rev = by_wix_ref.clone();
     rev.reverse();
     let mixed = ["馬", "", "<s>", "八", "八", "</s>", "的", "不在", "\u{10ffff}", "大", "<", "馬"];
-    for words in [&by_wix[..], &rev[..], &mixed[..], &[][..]] {
+    for words in [&by_wix_ref[..], &rev[..], &mixed[..], &[][..]] {
         let want: Vec<u32> = words.iter().map(|w| t.lm.word_id(w).unwrap_or(u32::MAX)).collect();
         assert_eq!(t.lm.word_ids(words.iter().copied()), want, "{words:?}");
         assert_eq!(t.lm.word_ids_iter(words.iter().copied()).collect::<Vec<_>>(), want, "iter {words:?}");
@@ -490,7 +496,7 @@ fn word_ids_are_word_id_of_each_word() {
     assert_eq!(t.lm.word_ids_iter(["<s>", "馬", "不在"].into_iter()).collect::<Vec<_>>(), t.lm.word_ids(["<s>", "馬", "不在"].into_iter()));
     let owned: Vec<String> = mixed.iter().map(|s| (*s).to_string()).collect();
     assert_eq!(t.lm.word_ids_iter(owned.iter().map(String::as_str)).collect::<Vec<_>>(), t.lm.word_ids(owned.iter().map(String::as_str)));
-    assert!(t.lm.word_ids(by_wix.iter().copied()).iter().any(|&i| i != u32::MAX), "premise: the model has some of the words");
+    assert!(t.lm.word_ids(by_wix_ref.iter().copied()).iter().any(|&i| i != u32::MAX), "premise: the model has some of the words");
 }
 
 #[test]
@@ -619,11 +625,14 @@ fn the_fixed_input_builds_the_pinned_image() {
     assert_eq!(image, t.image);
     // The scores are log10 of counts: pinned where the other float goldens are made (macOS); elsewhere the last bit is the platform's.
     if cfg!(target_os = "macos") {
-        assert_eq!((DERIVE_VERSION, crate::eval::sha256_hex(&image).as_str()), (2, "4e19c3ae902bb28e6d9f87bf404df7592928fc78b1ff56c4ca6551bf97ee939e"), "the derivation changed: add one to DERIVE_VERSION and pin the new hash");
+        assert_eq!((DERIVE_VERSION, crate::eval::sha256_hex(&image).as_str()), (3, "8eb5920d73a08ad7cf0cfa75003f1c34754274e13feb5ab78a3a1157ec2622aa"), "the derivation changed: add one to DERIVE_VERSION and pin the new hash");
     }
-    // Without the lexicon file there is nothing to bind to.
-    std::fs::remove_file(t.dir.join(crate::engine::LEXICON_BIN_FILE)).unwrap();
-    assert!(build_image_with(&t.dir, &t.lm, TOOL_FIXED).unwrap_err().starts_with("no lexicon-core.sjlx in "));
+    // Without the lexicon file there is nothing to bind to: use a fresh dir with no open
+    // `BlockFile` handle (`t.base` holds `FILE_SHARE_READ` on `t.dir/lexicon-core.sjlx` on Windows).
+    let dir_nolx = write_dir("pinned-nolx", BASE);
+    std::fs::remove_file(dir_nolx.join(crate::engine::LEXICON_BIN_FILE)).unwrap();
+    assert!(build_image_with(&dir_nolx, &t.lm, TOOL_FIXED).unwrap_err().starts_with("no lexicon-core.sjlx in "));
+    std::fs::remove_dir_all(&dir_nolx).unwrap();
 }
 
 // ---- the shipped data ----
@@ -661,7 +670,7 @@ fn the_shipped_index_mapped_equals_the_index_built() {
     let capped = crate::engine::capped_core_streamed(&base, &d, &lm, Some(&demote)).unwrap();
     let built = capped.index_core(base.clone(), &lm);
     let by_wix = || (0..base.core_word_count() as u32).map(|w| base.word_by_wix(w));
-    assert_eq!(lm.word_ids(by_wix()), by_wix().map(|w| lm.word_id(w).unwrap_or(u32::MAX)).collect::<Vec<u32>>(), "the one walk gives every word its model id");
+    assert_eq!(lm.word_ids(by_wix()), by_wix().map(|w| lm.word_id(&w).unwrap_or(u32::MAX)).collect::<Vec<u32>>(), "the one walk gives every word its model id");
     let image = build_image(&d, &lm_path).unwrap();
     assert_eq!(image, encode(&capped, &built, &Bind::of(&base, &lm), TOOL), "two builds, the same bytes");
     println!("predidx: the shipped image is {} bytes", image.len());
@@ -696,6 +705,58 @@ fn the_shipped_index_mapped_equals_the_index_built() {
     });
     assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).expect("an answer within 5 s"), Some(PredidxError::EntWords));
     worker.join().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// PERKEY-LOOKUP-1 §3.1: on the shipped data, the index read from the file through the shared cache (whose scans read ahead through block
+/// copies and settle each stretch's readings in reading order) predicts and lists compatible words exactly as the same index held in memory
+/// (read entry by entry), without and with a pack layer, in every mode, for single symbols, syllables, several syllables and tones; and
+/// `seen_lp` (which reads only the score of a word whose best entry's leaf already answers) equals the reading of every entry's key.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(debug_assertions, ignore = "loads the shipped lexicon and index: the release core job and make test-rust run it")]
+fn the_shipped_scans_read_ahead_like_entry_by_entry() {
+    use crate::predict::Unit;
+    let d = shipped_dir("perkey");
+    let lm_path = root().join("data/lm/bigram.sjlm");
+    let lm = Lm::load(&lm_path).expect("data/lm/bigram.sjlm and classes.sjc are required");
+    let base = mapped_base(&d);
+    let demote = crate::lm::Demote::parse(&std::fs::read_to_string(d.join("demote.tsv")).unwrap()).unwrap();
+    let image = build_image(&d, &lm_path).unwrap();
+    let path = d.join(FILE);
+    crate::lexbin::write_atomic(&path, &image).unwrap();
+    let cached = Arc::new(open(&path, base.clone(), &lm, Some(&demote)).unwrap());
+    let owned = Arc::new(load(Arc::new(Image::Owned(image)), base.clone(), &lm, Some(&demote)).unwrap());
+    let keys = ["ㄅ", "ㄕ", "ㄓ", "ㄧ", "ㄕㄜ", "ㄉㄚ", "ㄉㄚˇ", "ㄕ ㄐ", "ㄓㄨㄥ ㄨㄣˊ", "ㄉㄚˋ ㄐㄧㄚ ㄏ", "ㄋㄧˇ ㄏㄠˇ", "ㄕˋ ㄑ", "ㄐ ㄊ", "ㄒㄧㄝˋ ㄒ", "ㄗ"];
+    for layer in [None, Some("ㄅㄚ-ㄇㄚ\t八馬\t-2\tacg\nㄆㄧㄚ\t啪\t-5\tacg\nㄇㄚ\t碼\t-3\tacg\nㄕˋ-ㄐㄧㄝˋ\t試界\t-6\tacg\n")] {
+        let lex = match layer {
+            None => base.clone(),
+            Some(text) => Arc::new(base.with_layer(text).unwrap()),
+        };
+        let (cl_c, cl_o) = (CappedLexicon::layered(lex.clone(), cached.clone(), &lm, None).unwrap(), CappedLexicon::layered(lex, owned.clone(), &lm, None).unwrap());
+        let (ic, io) = (cl_c.predict_index(&lm), cl_o.predict_index(&lm));
+        assert!(ic.test_core_cached() && !io.test_core_cached(), "premise: one index reads through the cache, the other from memory");
+        for k in keys {
+            let units: Vec<Unit> = units_of(k);
+            for mode in [Mode::P, Mode::PA, Mode::PT] {
+                let (a, b) = (predict(ic, &lm, 0.5, "<s>", &units, mode, 40), predict(io, &lm, 0.5, "<s>", &units, mode, 40));
+                assert_eq!(format!("{a:?}"), format!("{b:?}"), "predict {k} mode {} layer {}", mode as u8, layer.is_some());
+            }
+            let (a, b) = (compat_words(ic, &units), compat_words(io, &units));
+            assert_eq!(a.len(), b.len(), "compat_words {k}");
+            for (x, y) in a.iter().zip(&b) {
+                assert_eq!((x.0.to_string(), x.1.to_bits(), x.2), (y.0.to_string(), y.1.to_bits(), y.2), "compat_words {k}");
+            }
+        }
+        for p in ["ㄅ", "ㄕ", "ㄕㄜ", "ㄉㄚ", "ㄓㄨㄥ", "ㄧ", "ㄆㄧ"] {
+            let pc: Vec<char> = p.chars().collect();
+            let Some(pid) = ic.pid(&pc) else { continue };
+            for wid in 0..ic.test_wid_count() {
+                assert_eq!(ic.seen_lp(wid, &pc, pid).map(f64::to_bits), ic.seen_lp_reference(wid, &pc, pid).map(f64::to_bits), "seen_lp {p} {wid}");
+            }
+        }
+    }
+    drop((cached, owned));
     std::fs::remove_dir_all(&d).unwrap();
 }
 

@@ -49,6 +49,8 @@ else
       | awk '{print $1}' \
       | LC_ALL=C sort -u || true
   )
+  . "$T/fedora-mirrors.sh"
+  fedora_mirrors
   dnf install -y "${deps[@]}" \
     ibus ibus-libs fcitx5 python3 python3-gobject /usr/bin/dbus-run-session /usr/sbin/useradd /usr/sbin/runuser findutils diffutils
 fi
@@ -222,7 +224,7 @@ rc=0; root_ver_err="$("$SETUP_TARGET" --version 2>&1)" || rc=$?
 pass "bopomola-settings CLI (--version=0, bad args=2) and root refusal (no args & --version)"
 
 # ---- E2Es on the installed paths BEFORE deleting bigram.sjlm ----
-as_tester bash "$T/fcitx5-e2e-installed.sh" || fail "the installed fcitx5 E2E failed"
+as_tester bash "$T/fcitx5-e2e-installed.sh" "$want_version" || fail "the installed fcitx5 E2E failed"
 pass "installed fcitx5 E2E"
 
 as_tester bash "$T/e2e-installed.sh" "$T/ibus_e2e.py" || fail "the installed IBus E2E failed"

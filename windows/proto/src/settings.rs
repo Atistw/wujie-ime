@@ -16,6 +16,11 @@ pub const VAL_KEY_SCHEME: &str = "KeyScheme";
 pub const VAL_LIU_MODE: &str = "LiuMode";
 pub const VAL_LAYOUT: &str = "Layout";
 pub const VAL_PUNCT_LAYOUT: &str = "PunctLayout";
+pub const VAL_CTRL_PUNCT: &str = "CtrlPunct";
+pub const VAL_SPACE_BEHAVIOR: &str = "SpaceBehavior";
+/// Highest valid `SpaceBehavior` (`0` open candidates / `1` commit at end + space / `2` insert space unit).
+pub const SPACE_BEHAVIOR_MAX: u8 = 2;
+pub const VAL_SHIFT_ENTER_COMMIT_ONLY: &str = "ShiftEnterCommitOnly";
 pub const VAL_HALF_PUNCT: &str = "HalfPunct";
 pub const VAL_HALF_PUNCT_MASK: &str = "HalfPunctMask";
 pub const VAL_PROFILE_MODE: &str = "ProfileMode";
@@ -43,6 +48,7 @@ pub const VAL_ENGLISH_RAW_PREEDIT: &str = "EnglishRawPreedit";
 pub const VAL_SHIFT_TOGGLE: &str = "ShiftToggle";
 pub const VAL_SHIFT_SIDE: &str = "ShiftSide";
 pub const VAL_CJK_SPACING: &str = "CjkSpacing";
+pub const VAL_SIMPLIFIED_OUTPUT: &str = "SimplifiedOutput";
 pub const VAL_DEMOTE_SENSITIVE: &str = "DemoteSensitive";
 pub const VAL_RERANK: &str = "Rerank";
 pub const VAL_RERANK_LEVEL: &str = "RerankLevel";
@@ -56,6 +62,7 @@ pub const VAL_PACK_BEAUTY: &str = "PackBeauty";
 pub const VAL_PACK_MEDICAL: &str = "PackMedical";
 pub const VAL_PACK_LEGAL: &str = "PackLegal";
 pub const VAL_PACK_ASTRO: &str = "PackAstro";
+pub const VAL_PACK_ACGMEME: &str = "PackAcgmeme";
 
 // Fuzzy input (Candidates page)
 pub const VAL_FUZZY_FLAGS: &str = "FuzzyFlags";
@@ -69,6 +76,13 @@ pub const CANDIDATE_SIZE_MAX: u8 = 2;
 
 // Diagnostics page
 pub const VAL_DIAG_LOG: &str = "DiagLog";
+
+// Loading mode (MEM-MODE-SWITCH-1; docs/spec/c-abi.md §5.6): 0 memory first (`SHANJIE_ASSET_MEMORY_FIRST`), 1 speed first
+// (`SHANJIE_ASSET_SPEED_FIRST`). On Windows (registry DWORD) a missing or out-of-range value loads as 0. Linux shares this
+// name but has no switch: its settings file always reads `AssetMode` as 0, whatever is stored (docs/spec/linux.md §4.1).
+pub const VAL_ASSET_MODE: &str = "AssetMode";
+/// Highest valid `AssetMode`.
+pub const ASSET_MODE_MAX: u8 = 1;
 
 // Update subkey (reserved for W9; NEVER stores any URL)
 pub const SUBKEY_UPDATE: &str = "Update";
@@ -96,7 +110,8 @@ pub const PACK_BEAUTY: u32 = 16;
 pub const PACK_MEDICAL: u32 = 32;
 pub const PACK_LEGAL: u32 = 64;
 pub const PACK_ASTRO: u32 = 128;
-/// Packs shipped in the W1 MSI (`SHANJIE_PACK_ACG | SHANJIE_PACK_IT`). W6 expanded this to `0x1F`; v1.2.0 expanded to `0x7F` (7 packs); PACK-ASTRO expands to `0xFF` (8 packs).
+pub const PACK_ACGMEME: u32 = 256;
+/// Packs shipped in the W1 MSI (`SHANJIE_PACK_ACG | SHANJIE_PACK_IT`). W6 expanded this to `0x1F`; v1.2.0 expanded to `0x7F` (7 packs); PACK-ASTRO expands to `0xFF` (8 packs); MEME9-S3 expands to `0x1FF` (9 packs).
 pub const W1_PACKS_MASK: u32 = PACK_ACG | PACK_IT;
 
 /// Maximum number of `AppProfiles` entries loaded from HKCU.
@@ -129,11 +144,11 @@ pub const HALF_PUNCT_ITEMS: [(u8, &str); 27] = [
     (13, "{（Shift+[ 『）"),
     (14, "}（Shift+] 』）"),
     (26, "'（‘／、）"),
-    (17, "\"（Shift+' “／；）"),
+    (17, "\"（Shift+' “／；／＂）"),
     (25, "\\（、／＼）"),
     // 中文句讀鍵位
-    (18, "<（Shift+, ，）"),
-    (19, ">（Shift+. 。）"),
+    (18, "<（Shift+, ，／《）"),
+    (19, ">（Shift+. 。／》）"),
     (20, "?（Shift+/ ？）"),
     (16, ":（Shift+; ：）"),
 ];
@@ -148,8 +163,14 @@ pub struct Settings {
     pub liu_mode: bool,
     /// 0 Standard / 1 ETen / 2 Flypy / 3 Pinyin (default 0).
     pub layout: u8,
-    /// 0 Apple / 1 McBopomofo (default 0; W1 stored-only in engine).
+    /// 0 Apple / 1 McBopomofo / 3 Pinyin-Shuangpin (default 0; 2 is Linux-only Chewing).
     pub punct_layout: u8,
+    /// Whether Mac `KeyScheme == 0` enables the 11 MS Zhuyin Ctrl full-width punctuation shortcuts (default false).
+    pub ctrl_punct: bool,
+    /// Zhuyin plain Space behavior (`0` open candidates / `1` commit at end + space / `2` insert space unit, default 0).
+    pub space_behavior: u8,
+    /// Whether `Shift+Enter` commits active composition without forwarding the key to the app (default false). Not in `ClientConfig`.
+    pub shift_enter_commit_only: bool,
     /// Half-width punctuation toggle (default false; W1 stored-only in engine).
     pub half_punct: bool,
     /// 27-bit half-width punctuation mask (default `HALF_PUNCT_DEFAULT_MASK`).
@@ -177,6 +198,7 @@ pub struct Settings {
     /// 0 both / 1 right / 2 left (default 0).
     pub shift_side: u8,
     pub cjk_spacing: bool,
+    pub simplified_output: bool,
     pub demote_sensitive: bool,
     pub rerank: bool,
     /// 0 conservative / 1 standard / 2 aggressive (default 1).
@@ -191,6 +213,7 @@ pub struct Settings {
     pub pack_medical: bool,
     pub pack_legal: bool,
     pub pack_astro: bool,
+    pub pack_acgmeme: bool,
 
     // Fuzzy input
     /// 6-bit mask `0..=63` (default 0).
@@ -205,6 +228,10 @@ pub struct Settings {
 
     // Diagnostics
     pub diag_log: bool,
+
+    // Loading mode
+    /// 0 memory first / 1 speed first (default 0); changing it rebuilds the engine (`docs/spec/c-abi.md` §5.6).
+    pub asset_mode: u8,
 }
 
 impl Default for Settings {
@@ -214,6 +241,9 @@ impl Default for Settings {
             liu_mode: false,
             layout: 0,
             punct_layout: 0,
+            ctrl_punct: false,
+            space_behavior: 0,
+            shift_enter_commit_only: false,
             half_punct: false,
             half_punct_mask: HALF_PUNCT_DEFAULT_MASK,
             profile_mode: 0,
@@ -232,6 +262,7 @@ impl Default for Settings {
             shift_toggle: true,
             shift_side: 0,
             cjk_spacing: false,
+            simplified_output: false,
             demote_sensitive: true,
             rerank: true,
             rerank_level: 1,
@@ -243,11 +274,13 @@ impl Default for Settings {
             pack_medical: false,
             pack_legal: false,
             pack_astro: false,
+            pack_acgmeme: false,
             fuzzy_flags: 0,
             tone3_sandhi: true,
             candidate_vertical: true,
             candidate_size: 0,
             diag_log: true,
+            asset_mode: 0,
         }
     }
 }
@@ -263,6 +296,16 @@ pub fn clamp_bool(v: Option<u32>, default: bool) -> bool {
 pub fn clamp_enum(v: Option<u32>, max: u8, default: u8) -> u8 {
     match v {
         Some(x) if x <= u32::from(max) => x as u8,
+        _ => default,
+    }
+}
+
+/// Clamps Windows `PunctLayout` values (`0` Apple, `1` McBopomofo, `3` Pinyin-Shuangpin; `2` is Linux-only Chewing).
+pub fn clamp_win_punct_layout(v: Option<u32>, default: u8) -> u8 {
+    match v {
+        Some(0) => 0,
+        Some(1) => 1,
+        Some(3) => 3,
         _ => default,
     }
 }
@@ -369,7 +412,10 @@ impl Settings {
             key_scheme: clamp_enum(get(VAL_KEY_SCHEME), 1, def.key_scheme),
             liu_mode: clamp_bool(get(VAL_LIU_MODE), def.liu_mode),
             layout: clamp_enum(get(VAL_LAYOUT), 3, def.layout),
-            punct_layout: clamp_enum(get(VAL_PUNCT_LAYOUT), 1, def.punct_layout),
+            punct_layout: clamp_win_punct_layout(get(VAL_PUNCT_LAYOUT), def.punct_layout),
+            ctrl_punct: clamp_bool(get(VAL_CTRL_PUNCT), def.ctrl_punct),
+            space_behavior: clamp_enum(get(VAL_SPACE_BEHAVIOR), SPACE_BEHAVIOR_MAX, def.space_behavior),
+            shift_enter_commit_only: clamp_bool(get(VAL_SHIFT_ENTER_COMMIT_ONLY), def.shift_enter_commit_only),
             half_punct: clamp_bool(get(VAL_HALF_PUNCT), def.half_punct),
             half_punct_mask: clamp_half_punct_mask(get(VAL_HALF_PUNCT_MASK)),
             profile_mode: clamp_enum(get(VAL_PROFILE_MODE), 2, def.profile_mode),
@@ -388,6 +434,7 @@ impl Settings {
             shift_toggle: clamp_bool(get(VAL_SHIFT_TOGGLE), def.shift_toggle),
             shift_side: clamp_enum(get(VAL_SHIFT_SIDE), 2, def.shift_side),
             cjk_spacing: clamp_bool(get(VAL_CJK_SPACING), def.cjk_spacing),
+            simplified_output: clamp_bool(get(VAL_SIMPLIFIED_OUTPUT), def.simplified_output),
             demote_sensitive: clamp_bool(get(VAL_DEMOTE_SENSITIVE), def.demote_sensitive),
             rerank: clamp_bool(get(VAL_RERANK), def.rerank),
             rerank_level: clamp_enum(get(VAL_RERANK_LEVEL), 2, def.rerank_level),
@@ -399,15 +446,17 @@ impl Settings {
             pack_medical: clamp_bool(get(VAL_PACK_MEDICAL), def.pack_medical),
             pack_legal: clamp_bool(get(VAL_PACK_LEGAL), def.pack_legal),
             pack_astro: clamp_bool(get(VAL_PACK_ASTRO), def.pack_astro),
+            pack_acgmeme: clamp_bool(get(VAL_PACK_ACGMEME), def.pack_acgmeme),
             fuzzy_flags: clamp_fuzzy_flags(get(VAL_FUZZY_FLAGS)),
             tone3_sandhi: clamp_bool(get(VAL_TONE3_SANDHI), def.tone3_sandhi),
             candidate_vertical: clamp_bool(get(VAL_CANDIDATE_VERTICAL), def.candidate_vertical),
             candidate_size: clamp_enum(get(VAL_CANDIDATE_SIZE), CANDIDATE_SIZE_MAX, def.candidate_size),
             diag_log: clamp_bool(get(VAL_DIAG_LOG), def.diag_log),
+            asset_mode: clamp_enum(get(VAL_ASSET_MODE), ASSET_MODE_MAX, def.asset_mode),
         }
     }
 
-    /// Full 8-bit pack mask (`SHANJIE_PACK_*`).
+    /// Full 9-bit pack mask (`SHANJIE_PACK_*`).
     pub fn packs_mask(&self) -> u32 {
         (u32::from(self.pack_acg) * PACK_ACG)
             | (u32::from(self.pack_quotes) * PACK_QUOTES)
@@ -417,6 +466,20 @@ impl Settings {
             | (u32::from(self.pack_medical) * PACK_MEDICAL)
             | (u32::from(self.pack_legal) * PACK_LEGAL)
             | (u32::from(self.pack_astro) * PACK_ASTRO)
+            | (u32::from(self.pack_acgmeme) * PACK_ACGMEME)
+    }
+
+    /// Copies the nine `pack_*` flags from `other` (the single place a failed rebuild restores the pack state it kept).
+    pub fn copy_pack_flags_from(&mut self, other: &Self) {
+        self.pack_acg = other.pack_acg;
+        self.pack_quotes = other.pack_quotes;
+        self.pack_it = other.pack_it;
+        self.pack_meme = other.pack_meme;
+        self.pack_beauty = other.pack_beauty;
+        self.pack_medical = other.pack_medical;
+        self.pack_legal = other.pack_legal;
+        self.pack_astro = other.pack_astro;
+        self.pack_acgmeme = other.pack_acgmeme;
     }
 
     /// W1-active pack mask: restricted to the packs currently shipped in the MSI (`ACG | IT = 0x5`).
@@ -439,7 +502,10 @@ impl Settings {
             config_gen,
             key_scheme: self.key_scheme.min(1),
             layout: self.layout.min(3),
-            punct_layout: self.punct_layout.min(1),
+            punct_layout: match self.punct_layout {
+                0 | 1 | 3 => self.punct_layout,
+                _ => 0,
+            },
             half_punct_mask: self.effective_half_punct_mask(),
             english: self.english,
             shift_toggle: self.shift_toggle,
@@ -459,6 +525,9 @@ impl Settings {
             app_chat_state: crate::APP_CHAT_HIDDEN,
             update_avail: (0, 0, 0),
             candidate_size: self.candidate_size.min(CANDIDATE_SIZE_MAX),
+            ctrl_punct: self.ctrl_punct,
+            space_behavior: self.space_behavior.min(SPACE_BEHAVIOR_MAX),
+            simplified_output: self.simplified_output,
         }
     }
 
@@ -511,6 +580,9 @@ mod tests {
         assert_eq!(s.key_scheme, 1);
         assert_eq!(s.layout, 0);
         assert_eq!(s.punct_layout, 0);
+        assert!(!s.ctrl_punct);
+        assert_eq!(s.space_behavior, 0);
+        assert!(!s.shift_enter_commit_only);
         assert!(!s.half_punct);
         assert_eq!(s.half_punct_mask, 0x0060_99FF);
         assert_eq!(s.profile_mode, 0);
@@ -527,6 +599,7 @@ mod tests {
         assert!(s.shift_toggle);
         assert_eq!(s.shift_side, 0);
         assert!(!s.cjk_spacing);
+        assert!(!s.simplified_output);
         assert!(s.demote_sensitive);
         assert!(s.rerank);
         assert_eq!(s.rerank_level, 1);
@@ -539,10 +612,20 @@ mod tests {
         assert!(s.candidate_vertical);
         assert_eq!(s.candidate_size, 0);
         assert!(s.diag_log);
+        assert_eq!(s.asset_mode, 0);
+    }
+
+    /// MEM-MODE-SWITCH-1: `AssetMode` loads 0 and 1 as written; a missing value or anything above 1 loads as 0 (memory first).
+    #[test]
+    fn asset_mode_loads_0_and_1_and_clamps_the_rest_to_memory_first() {
+        for (v, want) in [(Some(0u32), 0u8), (Some(1), 1), (Some(2), 0), (Some(u32::MAX), 0), (None, 0)] {
+            let s = Settings::from_lookup(|k| if k == VAL_ASSET_MODE { v } else { None }, std::iter::empty());
+            assert_eq!(s.asset_mode, want, "AssetMode {v:?}");
+        }
     }
 
     /// LINUX-C8: key scheme 2 and punctuation layout 2 exist only on Linux (`linux/engine/src/config.rs` sets them itself). A registry value of 2 is out of range here, so Windows
-    /// loads the defaults (1 and 0), and the `ClientConfig` the text service reads never carries a 2.
+    /// loads the defaults (1 and 0), and the `ClientConfig` the text service reads never carries a 2. Punctuation layout 3 (Pinyin/Shuangpin) is valid on Windows too.
     #[test]
     fn registry_key_scheme_2_and_punct_layout_2_load_as_the_windows_defaults() {
         let mut m = HashMap::new();
@@ -552,11 +635,23 @@ mod tests {
         assert_eq!((s.key_scheme, s.punct_layout), (1, 0));
         let c = s.to_client_config(1, 0, 0);
         assert_eq!((c.key_scheme, c.punct_layout), (1, 0));
-        // 0 and 1 still load as written.
-        m.insert(VAL_KEY_SCHEME, 0);
-        m.insert(VAL_PUNCT_LAYOUT, 1);
-        let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
-        assert_eq!((s.key_scheme, s.punct_layout), (0, 1));
+        // 0, 1, and 3 still load as written and project to ClientConfig.
+        for (ks, pl) in [(0u32, 1u32), (0, 3), (1, 3)] {
+            m.insert(VAL_KEY_SCHEME, ks);
+            m.insert(VAL_PUNCT_LAYOUT, pl);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!((s.key_scheme, s.punct_layout), (ks as u8, pl as u8));
+            let c = s.to_client_config(1, 0, 0);
+            assert_eq!((c.key_scheme, c.punct_layout), (ks as u8, pl as u8));
+        }
+        // 4 and invalid values fall back to default 0.
+        m.insert(VAL_PUNCT_LAYOUT, 4);
+        assert_eq!(Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty()).punct_layout, 0);
+        let mut bad_s = Settings::default();
+        bad_s.punct_layout = 2;
+        assert_eq!(bad_s.to_client_config(1, 0, 0).punct_layout, 0);
+        bad_s.punct_layout = 4;
+        assert_eq!(bad_s.to_client_config(1, 0, 0).punct_layout, 0);
     }
 
     #[test]
@@ -808,7 +903,7 @@ mod tests {
             assert_eq!(s.packs_mask(), expected_mask, "raw={raw}");
         }
 
-        // All 8 packs enabled -> 0xFF (255).
+        // All 9 packs enabled -> 0x1FF (511).
         let mut all = HashMap::new();
         for key in [
             VAL_PACK_ACG,
@@ -819,13 +914,77 @@ mod tests {
             VAL_PACK_MEDICAL,
             VAL_PACK_LEGAL,
             VAL_PACK_ASTRO,
+            VAL_PACK_ACGMEME,
         ] {
             all.insert(key, 1u32);
         }
         let s_all = Settings::from_lookup(|k| all.get(k).copied(), std::iter::empty());
-        assert!(s_all.pack_acg && s_all.pack_quotes && s_all.pack_it && s_all.pack_meme && s_all.pack_beauty && s_all.pack_medical && s_all.pack_legal && s_all.pack_astro);
-        assert_eq!(s_all.packs_mask(), 0xFF);
-        assert_eq!(s_all.packs_mask(), 255);
+        assert!(s_all.pack_acg && s_all.pack_quotes && s_all.pack_it && s_all.pack_meme && s_all.pack_beauty && s_all.pack_medical && s_all.pack_legal && s_all.pack_astro && s_all.pack_acgmeme);
+        assert_eq!(s_all.packs_mask(), 0x1FF);
+        assert_eq!(s_all.packs_mask(), 511);
+    }
+
+    /// MEME9-S3: `PackAcgmeme` defaults off (mask stays 29), parses with `clamp_bool` like the other eight packs, and sets bit 256.
+    #[test]
+    fn acgmeme_pack_parses_clamps_and_sets_bit_256() {
+        assert_eq!(PACK_ACGMEME, 256);
+        assert_eq!(VAL_PACK_ACGMEME, "PackAcgmeme");
+        let def = Settings::default();
+        assert!(!def.pack_acgmeme);
+        assert_eq!(def.packs_mask(), 29);
+        // 0 -> false, 1 -> true, any other raw (42, 2, u32::MAX) -> the default (false) via clamp_bool.
+        for (raw, want) in [(0u32, false), (1, true), (42, false), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_PACK_ACGMEME, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.pack_acgmeme, want, "acgmeme raw={raw}");
+            assert_eq!(s.packs_mask(), if want { 29 | PACK_ACGMEME } else { 29 }, "raw={raw}");
+        }
+    }
+
+    /// MEME9-S3: `copy_pack_flags_from` copies all nine pack flags and nothing else.
+    #[test]
+    fn copy_pack_flags_from_copies_all_nine_flags() {
+        let mut all = HashMap::new();
+        for key in [
+            VAL_PACK_ACG,
+            VAL_PACK_QUOTES,
+            VAL_PACK_IT,
+            VAL_PACK_MEME,
+            VAL_PACK_BEAUTY,
+            VAL_PACK_MEDICAL,
+            VAL_PACK_LEGAL,
+            VAL_PACK_ASTRO,
+            VAL_PACK_ACGMEME,
+        ] {
+            all.insert(key, 1u32);
+        }
+        let on = Settings::from_lookup(|k| all.get(k).copied(), std::iter::empty());
+        let mut none = HashMap::new();
+        for key in all.keys() {
+            none.insert(*key, 0u32);
+        }
+        let off = Settings::from_lookup(|k| none.get(k).copied(), std::iter::empty());
+        assert_eq!((on.packs_mask(), off.packs_mask()), (0x1FF, 0));
+        let mut a = off.clone();
+        a.layout = 1;
+        a.copy_pack_flags_from(&on);
+        assert_eq!(a.packs_mask(), 0x1FF, "off -> on copies every bit");
+        assert_eq!(a.layout, 1, "non-pack fields are untouched");
+        let mut b = on.clone();
+        b.copy_pack_flags_from(&off);
+        assert_eq!(b.packs_mask(), 0, "on -> off copies every bit");
+        // Each single bit round-trips through the copy.
+        for bit in 0..9 {
+            let mut one = HashMap::new();
+            for (i, key) in [VAL_PACK_ACG, VAL_PACK_QUOTES, VAL_PACK_IT, VAL_PACK_MEME, VAL_PACK_BEAUTY, VAL_PACK_MEDICAL, VAL_PACK_LEGAL, VAL_PACK_ASTRO, VAL_PACK_ACGMEME].iter().enumerate() {
+                one.insert(*key, u32::from(i == bit));
+            }
+            let src = Settings::from_lookup(|k| one.get(k).copied(), std::iter::empty());
+            let mut dst = off.clone();
+            dst.copy_pack_flags_from(&src);
+            assert_eq!(dst.packs_mask(), 1 << bit, "bit {bit}");
+        }
     }
 
     #[test]
@@ -881,5 +1040,82 @@ mod tests {
         assert_eq!(sanitize_shuangpin_custom_name(&spaced).as_deref(), Some("a".repeat(63).as_str()));
         // Unpaired surrogates never reach the sanitizer: the caller converts strictly (`String::from_utf16`).
         assert!(String::from_utf16(&[0x61, 0xD800, 0x62]).ok().and_then(|s| sanitize_shuangpin_custom_name(&s)).is_none());
+    }
+
+    #[test]
+    fn ctrl_punct_and_space_behavior_parse_clamp_and_project_to_client_config() {
+        let def = Settings::default();
+        assert!(!def.ctrl_punct);
+        assert_eq!(def.space_behavior, 0);
+        assert!(!def.to_client_config(1, 0, 0).ctrl_punct);
+        assert_eq!(def.to_client_config(1, 0, 0).space_behavior, 0);
+
+        for (raw, want) in [(0u32, false), (1, true), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_CTRL_PUNCT, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.ctrl_punct, want, "ctrl_punct raw={raw}");
+            assert_eq!(s.to_client_config(1, 0, 0).ctrl_punct, want);
+            assert_eq!(s.affects_client_config(&def), want);
+        }
+
+        for raw in 0u32..=u32::from(SPACE_BEHAVIOR_MAX) {
+            let mut m = HashMap::new();
+            m.insert(VAL_SPACE_BEHAVIOR, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.space_behavior, raw as u8);
+            assert_eq!(s.to_client_config(1, 0, 0).space_behavior, raw as u8);
+            assert_eq!(s.affects_client_config(&def), raw != 0);
+        }
+
+        for bad in [3u32, 99, u32::MAX] {
+            let mut m = HashMap::new();
+            m.insert(VAL_SPACE_BEHAVIOR, bad);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.space_behavior, 0, "bad space_behavior={bad} falls back to 0");
+        }
+
+        let mut oob = Settings::default();
+        oob.space_behavior = 9;
+        assert_eq!(oob.to_client_config(1, 0, 0).space_behavior, SPACE_BEHAVIOR_MAX);
+    }
+
+    #[test]
+    fn simplified_output_parses_clamps_projects_and_affects_client_config() {
+        let def = Settings::default();
+        assert!(!def.simplified_output);
+        assert!(!def.to_client_config(1, 0, 0).simplified_output);
+
+        for (raw, want) in [(0u32, false), (1, true), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_SIMPLIFIED_OUTPUT, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.simplified_output, want, "simplified_output raw={raw}");
+            assert_eq!(s.to_client_config(1, 0, 0).simplified_output, want);
+            assert_eq!(s.affects_client_config(&def), want);
+            assert_eq!(s.affects_w1_anything(&def), want);
+            assert!(!s.affects_w1_engine_setter(&def));
+            assert!(!s.affects_w1_packs(&def));
+        }
+    }
+
+    #[test]
+    fn shift_enter_commit_only_parses_clamps_and_stays_out_of_client_config() {
+        let def = Settings::default();
+        assert!(!def.shift_enter_commit_only);
+
+        let s_none = Settings::from_lookup(|_| None, std::iter::empty());
+        assert!(!s_none.shift_enter_commit_only);
+        assert!(!s_none.affects_client_config(&def));
+
+        for (raw, want) in [(0u32, false), (1, true), (2, false), (u32::MAX, false)] {
+            let mut m = HashMap::new();
+            m.insert(VAL_SHIFT_ENTER_COMMIT_ONLY, raw);
+            let s = Settings::from_lookup(|k| m.get(k).copied(), std::iter::empty());
+            assert_eq!(s.shift_enter_commit_only, want, "shift_enter_commit_only raw={raw}");
+            assert!(!s.affects_client_config(&def));
+            assert!(!s.affects_w1_engine_setter(&def));
+            assert!(!s.affects_w1_packs(&def));
+        }
     }
 }

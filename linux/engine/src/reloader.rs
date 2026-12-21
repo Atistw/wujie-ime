@@ -33,8 +33,11 @@ impl Reloader {
 
     /// Applies a freshly read snapshot; true when anything active changed.
     pub fn apply(&mut self, next: Settings) -> bool {
+        // SEC-07: lazily load bundled OpenCC tables strictly outside `SHARED` before `reload_plan::apply`. OPENCC-PIN-1: the pin is
+        // held until this function returns, after the commit, so the idle trim cannot unload the converter in between.
+        let _pin = engine::preload_simplified(next.simplified_output);
         let dir = &self.dir;
-        let shared = &self.shared;
+        let shared = &mut self.shared;
         let last_rebuild = &mut self.last_rebuild;
         let rerank_threads = self.rerank_threads;
         match reload_plan::apply(
@@ -54,7 +57,7 @@ impl Reloader {
                 }
                 *last_rebuild = Some(Instant::now());
             },
-            |next_s, payload| shared.as_ref().and_then(|s| engine::rebuild_from_shared_with_payload(s, dir, next_s, payload)),
+            |next_s, payload| shared.as_mut().and_then(|s| engine::rebuild_for_settings(s, dir, next_s, payload)),
             |new_eng, next_s, payload| {
                 if rerank_threads == 4 {
                     // SAFETY: `new_eng` is a fresh, uniquely owned engine, not installed yet. The process's pool already exists (the
@@ -80,5 +83,10 @@ impl Reloader {
     /// The key scheme the live engine runs with (a failed rebuild keeps the old one).
     pub fn key_scheme(&self) -> u8 {
         self.current.key_scheme
+    }
+
+    /// Whether Simplified Chinese output is enabled on the live engine.
+    pub fn simplified_output(&self) -> bool {
+        self.current.simplified_output
     }
 }

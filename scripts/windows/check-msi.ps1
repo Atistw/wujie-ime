@@ -151,6 +151,7 @@ $expectedDirs.Add('DataDir',              @{ Parent = 'InstallDir';           Na
 $expectedDirs.Add('LexiconDir',           @{ Parent = 'DataDir';              Name = 'lexicon';   ExactName = $true })
 $expectedDirs.Add('PacksDir',             @{ Parent = 'DataDir';              Name = 'packs';     ExactName = $true })
 $expectedDirs.Add('LmDir',                @{ Parent = 'DataDir';              Name = 'lm';        ExactName = $true })
+$expectedDirs.Add('OpenccDir',            @{ Parent = 'DataDir';              Name = 'opencc';    ExactName = $true })
 $expectedDirs.Add('LicensesDir',          @{ Parent = 'InstallDir';           Name = 'LICENSES';  ExactName = $true })
 $seenDirs = [Collections.Generic.Dictionary[string, Xml.XmlNode]]::new([StringComparer]::Ordinal)
 $winuiDirIds = [Collections.Generic.List[string]]::new()
@@ -249,7 +250,7 @@ if ($seenDirs.ContainsKey('InstallDir')) {
 $expectedFiles = @(
     'shanjie_tip.dll', 'shanjie-host.exe', 'shanjie-settings.exe', 'shanjie-maintain.exe', 'LICENSE', 'data\models.tsv',
     'data\lexicon\mcbpmf-data.txt', 'data\lexicon\overlay-add.tsv', 'data\lexicon\sandhi-add.tsv', 'data\lexicon\names-add.tsv', 'data\lexicon\lexicon-core.sjlx', 'data\lexicon\predidx-core.sjpi', 'data\lexicon\demote.tsv',
-    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\mixed-words.tsv',
+    'data\lexicon\variant-order.tsv', 'data\lexicon\std-exempt.tsv', 'data\lexicon\rerank-protect.tsv', 'data\lexicon\word-boost.tsv', 'data\lexicon\digits.tsv', 'data\lexicon\english.tsv', 'data\lexicon\english-auto.sjea', 'data\lexicon\mixed-words.tsv',
     'data\packs\acg-add.tsv', 'data\packs\acg-sources.tsv', 'data\packs\acg.json',
     'data\packs\quotes-add.tsv', 'data\packs\quotes.json',
     'data\packs\it-add.tsv', 'data\packs\it-sources.tsv', 'data\packs\it.json',
@@ -258,11 +259,13 @@ $expectedFiles = @(
     'data\packs\medical-add.tsv', 'data\packs\medical-boost.tsv', 'data\packs\medical-protect.tsv', 'data\packs\medical-sources.tsv', 'data\packs\medical.json',
     'data\packs\legal-add.tsv', 'data\packs\legal-boost.tsv', 'data\packs\legal-protect.tsv', 'data\packs\legal-sources.tsv', 'data\packs\legal.json',
     'data\packs\astro-add.tsv', 'data\packs\astro-boost.tsv', 'data\packs\astro-protect.tsv', 'data\packs\astro-sources.tsv', 'data\packs\astro.json',
+    'data\packs\acgmeme-add.tsv', 'data\packs\acgmeme.json',
     'data\lm\bigram.sjlm', 'data\lm\bigram.sjli', 'data\lm\classes.sjc', 'data\lm\kn.sjkn', 'data\lm\trigram.sjt3', 'data\lm\trigram-chat.sjt3', 'data\lm\tinylm.sjtl', 'data\lm\colloquial.sjlm',
+    'data\opencc\TSCharacters.txt', 'data\opencc\TSPhrases.txt',
     'LICENSES\McBopomofo-MIT.txt', 'LICENSES\data.md', 'LICENSES\name-suggestion-index-BSD-3-Clause.txt', 'LICENSES\colloquial-attribution.tsv',
     'LICENSES\ESDB-Copyright.txt', 'LICENSES\Linguist-MIT.txt', 'LICENSES\Homebrew-BSD-2-Clause.txt', 'LICENSES\GoogleBooksNgram-CC-BY-3.0.txt',
     'LICENSES\MOE-dict-revised-terms.txt', 'LICENSES\MOE-dict-concised-terms.txt',
-    'LICENSES\CC-BY-SA-4.0-attribution.txt'
+    'LICENSES\CC-BY-SA-4.0-attribution.txt', 'LICENSES\OpenCC-Apache-2.0.txt', 'LICENSES\NotoSerifTC-OFL-1.1.txt'
 )
 $expectedFiles = @('shanjie_tip32.dll') + $expectedFiles
 $files = @{}
@@ -335,6 +338,21 @@ foreach ($n in 'ESDB-Copyright.txt', 'Linguist-MIT.txt', 'Homebrew-BSD-2-Clause.
     if ($got -ne $want) { Fail 'Notices' "$rel differs from the committed file" }
 }
 
+# The acgmeme pack files (MEME9-S3) are the committed files: same SHA-256 and the same byte count.
+Section 'acgmeme pack files'
+foreach ($rel in 'data\packs\acgmeme-add.tsv', 'data\packs\acgmeme.json') {
+    if (-not $files.ContainsKey($rel)) { continue }
+    $repoFile = Join-Path $Repo $rel
+    if (-not (Test-Path -LiteralPath $repoFile -PathType Leaf)) { Fail 'Files' "missing repository $rel"; continue }
+    $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $repoFile).Hash.ToLowerInvariant()
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash.ToLowerInvariant()
+    $wantLen = (Get-Item -LiteralPath $repoFile).Length
+    $gotLen = (Get-Item -LiteralPath $files[$rel]).Length
+    Write-Host "$got  $rel ($gotLen bytes; repo $want, $wantLen bytes)"
+    if ($got -ne $want) { Fail 'Files' "$rel has SHA-256 $got, the repository file has $want" }
+    if ($gotLen -ne $wantLen) { Fail 'Files' "$rel has $gotLen bytes, the repository file has $wantLen" }
+}
+
 # The models and the colloquial attribution list equal data/*.sha256.
 $hashFiles = @{
     'data\lm\bigram.sjlm' = 'bigram.sjlm'; 'data\lm\classes.sjc' = 'classes.sjc'; 'data\lm\kn.sjkn' = 'kn.sjkn'; 'data\lm\trigram.sjt3' = 'trigram.sjt3'
@@ -348,6 +366,80 @@ foreach ($rel in $hashFiles.Keys) {
     $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash.ToLowerInvariant()
     Write-Host "$got  $rel (want $want)"
     if ($got -ne $want) { Fail 'Files' "$rel has SHA-256 $got, data/$($hashFiles[$rel]).sha256 says $want" }
+}
+
+# OpenCC tables match data\opencc\SHA256SUMS (both extracted MSI files and repo files) and LICENSES\OpenCC-Apache-2.0.txt matches repo byte for byte.
+Section 'OpenCC tables and license'
+$openccSumsPath = Join-Path $Repo 'data\opencc\SHA256SUMS'
+if (-not (Test-Path -LiteralPath $openccSumsPath -PathType Leaf)) {
+    Fail 'Files' 'missing repository data\opencc\SHA256SUMS'
+} else {
+    $sumLines = @([IO.File]::ReadAllLines($openccSumsPath))
+    $openccExpected = @{}
+    if ($sumLines.Count -ne 2) {
+        Fail 'Files' "data\opencc\SHA256SUMS has $($sumLines.Count) line(s), expected exactly 2"
+    }
+    foreach ($line in $sumLines) {
+        if ($line -cmatch '^([0-9a-f]{64})  (TSPhrases\.txt|TSCharacters\.txt)$') {
+            $hashHex = $Matches[1]
+            $fileName = $Matches[2]
+            if ($openccExpected.ContainsKey($fileName)) {
+                Fail 'Files' "data\opencc\SHA256SUMS lists $fileName more than once"
+            } else {
+                $openccExpected[$fileName] = $hashHex
+            }
+        } else {
+            Fail 'Files' "data\opencc\SHA256SUMS malformed line: $line"
+        }
+    }
+    foreach ($reqOpencc in 'TSPhrases.txt', 'TSCharacters.txt') {
+        if (-not $openccExpected.ContainsKey($reqOpencc)) {
+            Fail 'Files' "data\opencc\SHA256SUMS missing entry for $reqOpencc"
+            continue
+        }
+        $want = $openccExpected[$reqOpencc]
+        $repoFile = Join-Path $Repo "data\opencc\$reqOpencc"
+        if (-not (Test-Path -LiteralPath $repoFile -PathType Leaf)) {
+            Fail 'Files' "missing repository data\opencc\$reqOpencc"
+        } else {
+            $repoGot = (Get-FileHash -Algorithm SHA256 -LiteralPath $repoFile).Hash.ToLowerInvariant()
+            Write-Host "$repoGot  repo:data\opencc\$reqOpencc (want $want)"
+            if ($repoGot -ne $want) {
+                Fail 'Files' "repo data\opencc\$reqOpencc has SHA-256 $repoGot, data\opencc\SHA256SUMS says $want"
+            }
+        }
+        $rel = "data\opencc\$reqOpencc"
+        if ($files.ContainsKey($rel)) {
+            $msiGot = (Get-FileHash -Algorithm SHA256 -LiteralPath $files[$rel]).Hash.ToLowerInvariant()
+            Write-Host "$msiGot  $rel (want $want)"
+            if ($msiGot -ne $want) {
+                Fail 'Files' "$rel has SHA-256 $msiGot, data\opencc\SHA256SUMS says $want"
+            }
+        }
+    }
+}
+if ($files.ContainsKey('LICENSES\OpenCC-Apache-2.0.txt')) {
+    $wantLic = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Repo 'LICENSES\OpenCC-Apache-2.0.txt')).Hash.ToLowerInvariant()
+    $gotLic = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['LICENSES\OpenCC-Apache-2.0.txt']).Hash.ToLowerInvariant()
+    Write-Host "$gotLic  LICENSES\OpenCC-Apache-2.0.txt (repo $wantLic)"
+    if ($gotLic -ne $wantLic) {
+        Fail 'Files' 'LICENSES\OpenCC-Apache-2.0.txt differs from repository LICENSES\OpenCC-Apache-2.0.txt'
+    }
+}
+
+Section 'Noto Serif TC license'
+if ($files.ContainsKey('LICENSES\NotoSerifTC-OFL-1.1.txt')) {
+    $repoOfl = Join-Path $Repo 'LICENSES\NotoSerifTC-OFL-1.1.txt'
+    if (-not (Test-Path -LiteralPath $repoOfl -PathType Leaf)) {
+        Fail 'Files' 'missing repository LICENSES\NotoSerifTC-OFL-1.1.txt'
+    } else {
+        $wantOfl = (Get-FileHash -Algorithm SHA256 -LiteralPath $repoOfl).Hash.ToLowerInvariant()
+        $gotOfl = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['LICENSES\NotoSerifTC-OFL-1.1.txt']).Hash.ToLowerInvariant()
+        Write-Host "$gotOfl  LICENSES\NotoSerifTC-OFL-1.1.txt (repo $wantOfl)"
+        if ($gotOfl -ne $wantOfl) {
+            Fail 'Files' 'LICENSES\NotoSerifTC-OFL-1.1.txt differs from repository LICENSES\NotoSerifTC-OFL-1.1.txt'
+        }
+    }
 }
 
 # data\models.tsv equals the repository's data\models.tsv byte for byte, and every row's SHA-256 matches data\*.sha256 (WIN-W9 §1.6).
@@ -384,6 +476,21 @@ if ($files.ContainsKey('data\lexicon\lexicon-core.sjlx')) {
     $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $rebuilt).Hash.ToLowerInvariant()
     Write-Host "$got  data\lexicon\lexicon-core.sjlx (rebuilt $want)"
     if ($got -ne $want) { Fail 'Files' "data\lexicon\lexicon-core.sjlx differs from the one rebuilt from data\lexicon" }
+}
+
+# english-auto.sjea (docs/spec/english-mixed.md §1.2): rebuilt from data\lexicon\english.tsv by the same evaluation CLI; must match byte for byte.
+Section 'english-auto.sjea'
+if ($files.ContainsKey('data\lexicon\english-auto.sjea')) {
+    & cargo build --release --locked --manifest-path (Join-Path $Repo 'Cargo.toml') -p cli --bin shanjie-eval
+    if ($LASTEXITCODE -ne 0) { throw "cargo build of shanjie-eval exited with $LASTEXITCODE" }
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Repo 'target' }
+    $rebuiltEng = Join-Path $Work 'english-auto.sjea'
+    & (Join-Path $target 'release\shanjie-eval.exe') engauto build --lexicon (Join-Path $Repo 'data\lexicon') --out $rebuiltEng
+    if ($LASTEXITCODE -ne 0) { throw "shanjie-eval engauto build exited with $LASTEXITCODE" }
+    $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $files['data\lexicon\english-auto.sjea']).Hash.ToLowerInvariant()
+    $want = (Get-FileHash -Algorithm SHA256 -LiteralPath $rebuiltEng).Hash.ToLowerInvariant()
+    Write-Host "$got  data\lexicon\english-auto.sjea (rebuilt $want)"
+    if ($got -ne $want) { Fail 'Files' "data\lexicon\english-auto.sjea differs from the one rebuilt from data\lexicon" }
 }
 
 # predidx-core.sjpi (docs/spec/prediction-index-binary.md §5) is optional for the core the same way: rebuilt by the same evaluation CLI from the lexicon rebuilt above
@@ -439,7 +546,7 @@ if ($files.ContainsKey('data\lm\bigram.sjli')) {
 # scripts/windows/build-msi.ps1 expands for the MSI and scripts/attribution.sh for the macOS app and the Linux data package).
 $attributed = @('overlay-add.tsv', 'names-add.tsv', 'lexicon-core.sjlx', 'predidx-core.sjpi', 'packs/acg-add.tsv', 'packs/acg-sources.tsv', 'packs/acg.json', 'packs/it-add.tsv', 'packs/it-sources.tsv', 'packs/it.json',
     'packs/meme-add.tsv', 'packs/meme-sources.tsv', 'packs/meme.json',
-    'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'english.tsv', 'bigram.sjlm', 'bigram.sjli', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
+    'demote.tsv', 'std-exempt.tsv', 'digits.tsv', 'english.tsv', 'english-auto.sjea', 'bigram.sjlm', 'bigram.sjli', 'classes.sjc', 'kn.sjkn', 'trigram.sjt3', 'trigram-chat.sjt3', 'tinylm.sjtl', 'colloquial.sjlm')
 Section 'CC-BY-SA-4.0-attribution.txt'
 if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
     $text = [IO.File]::ReadAllText($files['LICENSES\CC-BY-SA-4.0-attribution.txt']) -replace "`r`n", "`n"
@@ -493,6 +600,17 @@ if ($files.ContainsKey('LICENSES\CC-BY-SA-4.0-attribution.txt')) {
         foreach ($req in 'Wikipedia') {
             if ($para -notmatch [regex]::Escape($req)) {
                 Fail 'Attribution' "packs/astro-add.tsv paragraph missing attribution for '$req'"
+            }
+        }
+    }
+    $acgmemeParas = [regex]::Matches($text, '(?m)^packs/acgmeme-add\.tsv and packs/acgmeme\.json:.*\n(?:  .*\n?)*')
+    if ($acgmemeParas.Count -ne 1) {
+        Fail 'Attribution' "expected exactly one packs/acgmeme-add.tsv attribution paragraph, found $($acgmemeParas.Count)"
+    } else {
+        $para = $acgmemeParas[0].Value
+        foreach ($req in 'packs/acgmeme-add.tsv', 'packs/acgmeme.json', 'miyago9267/mygo-searcher', '@miyago9267') {
+            if ($para -notmatch [regex]::Escape($req)) {
+                Fail 'Attribution' "packs/acgmeme-add.tsv paragraph missing '$req'"
             }
         }
     }
@@ -1294,6 +1412,26 @@ foreach ($rel in $binList) {
                 Fail 'Binaries' "shanjie-maintain.exe imports disallowed DLL $d (violates S1 allowlist)"
             }
         }
+        $maintainGdi32Symbols = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $inGdi32Section = $false
+        foreach ($line in $imports) {
+            if ($line -match '(?i)^\s+(\S+\.dll)\s*$') {
+                $inGdi32Section = ($Matches[1].Trim().ToLowerInvariant() -eq 'gdi32.dll')
+                continue
+            }
+            if ($line -match '^\s*Summary\s*$') {
+                $inGdi32Section = $false
+                continue
+            }
+            if ($inGdi32Section -and $line -match '^\s+(?:[0-9A-Fa-f]+\s+)+([A-Za-z_?@][^\s]*)\s*$') {
+                $null = $maintainGdi32Symbols.Add($Matches[1])
+            }
+        }
+        foreach ($sym in @('AddFontMemResourceEx', 'RemoveFontMemResourceEx')) {
+            if (-not $maintainGdi32Symbols.Contains($sym)) {
+                Fail 'Binaries' "shanjie-maintain.exe does not import gdi32.dll!$sym"
+            }
+        }
     }
     $exports = Invoke-Dumpbin '/exports' $files[$rel]
     if (-not ($exports -match '\sSjMarkReleaseIds(\s|$)')) { Fail 'Binaries' "$rel has no SjMarkReleaseIds export (not a release-ids build)" }
@@ -1609,7 +1747,7 @@ foreach ($p in $doActions) {
     $where = "$dialog/$control DoAction $(Attr $p 'Value') condition '$($p.InnerText.Trim())'"
     Write-Host "DoAction: $where"
     if ($dialog -cne 'ExitDialog' -or $control -cne 'Finish' -or (Attr $p 'Value') -cne 'StartHost') { Fail 'DoAction' "unexpected: $where" }
-    elseif ($p.InnerText.Trim() -cne 'NOT Installed') { Fail 'DoAction' "ExitDialog/Finish StartHost has condition '$($p.InnerText.Trim())', expected 'NOT Installed'" }
+    elseif ($p.InnerText.Trim() -cne 'NOT Installed OR WixUI_InstallMode="Repair"') { Fail 'DoAction' "ExitDialog/Finish StartHost has condition '$($p.InnerText.Trim())', expected 'NOT Installed OR WixUI_InstallMode=""Repair""'" }
 }
 if ($doActions.Count -ne 1) { Fail 'DoAction' "$($doActions.Count) DoAction events, expected exactly one (ExitDialog/Finish StartHost)" }
 
@@ -1678,7 +1816,7 @@ elseif (-not (@(Nodes "w:Condition[@Action='show']" $optional[0]) | Where-Object
 
 # ---- components: closed-world scope and KeyPath audit (no overlap with [Registry] on CRun or [Shortcut] on CSettings) ----
 Section 'Component'
-$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'LicensesDir') + @($winuiDirIds)
+$installSubtree = @('InstallDir', 'DataDir', 'LexiconDir', 'PacksDir', 'LmDir', 'OpenccDir', 'LicensesDir') + @($winuiDirIds)
 $allComponents = @(Nodes '//w:Component')
 foreach ($c in $allComponents) {
     $cid = Attr $c 'Id'

@@ -15,8 +15,14 @@ pub const LAMBDA: f64 = 2.0;
 /// Clip of one single-character word's term: at least -CAP (R1 README: c 4, the clip of P5's cell `lex,1.0,4`).
 pub const CAP: f64 = 4.0;
 /// The score `data/lexicon/mcbpmf-data.txt` gives a single character's secondary reading it has no count for (the reading-decode research's `LEX_FLOOR`).
-/// A pair at this score is estimated from the multi-character words instead (`ReadingDecode::new`).
+/// A pair at this score (or at the lexicon's `no_count` mode score below `LEX_FLOOR` when the character has a counted reading) is estimated from the
+/// multi-character words instead (`ReadingDecode::new`); the value is not capped there (only the term's `CAP` clips it).
 pub const LEX_FLOOR: f64 = -6.8;
+/// The English-or-Zhuyin comparison reads a floor pair's `floor_mc` value clipped at `-AUTO_FLOOR_CAP` (`term_for_auto`; docs/spec/english-mixed.md
+/// §16.3). The comparison's cell (theta, kappa, kappa_dup, §16.4) was chosen while every floor value was capped at 1.5; the cap went for the decoder's
+/// choices (contract floor-mc uncap), and without a new grid the comparison keeps reading the old scale. Without it `o s 3` and `o s 4` (reversed
+/// ㄋㄟˇ, ㄋㄟˋ, whose most likely word 那 or 哪 reads them at `LEX_FLOOR`) became the English `os` (OS-REV-1).
+pub const AUTO_FLOOR_CAP: f64 = 1.5;
 /// The tone-sandhi readings that cost nothing (the research's `SANDHI`): 一 read ㄧˊ or ㄧˋ and 不 read ㄅㄨˊ are the standard readings before the
 /// right tones (docs/spec/decoder.md §8.1), not rare ones. Whatever the next syllable: the rule that picks the sandhi tone is not checked.
 pub const SANDHI: [(&str, &str); 3] = [("ㄧˊ", "一"), ("ㄧˋ", "一"), ("ㄅㄨˊ", "不")];
@@ -37,52 +43,101 @@ fn is_floor(score: f64) -> bool {
     (score - LEX_FLOOR).abs() < 1e-9
 }
 
-/// The mc table of a lexicon (the research's `floor_mc` over `mc_logp`), only for the single-character pairs at `LEX_FLOOR` (the only ones read):
-/// M(r, w) = 10^s(r, w) + the mass 10^s of every multi-character word of `base` (the text of `mcbpmf-data.txt` alone, the same rows
-/// `Lexicon::parse_with` reads), once per position whose character is w and whose syllable is r; the value is log10 M(r, w) minus the largest
-/// over w's readings in `lex`. A (reading, word) that repeats in `base` counts once, at its largest score; the masses add up in the order the
-/// pairs first occur in the file, which is the order the research sums in. Keyed by (syllable id, character).
-fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<HashMap<(u32, char), f64>> {
-    // The single-character rows of one-syllable readings, per character; a reading's entries are best first, so the first row of a word is its score.
+/// The no-count score of a lexicon: the score most single-character (reading, char) pairs share (ties: the larger bit pattern, a fixed choice).
+fn no_count_score(by_char: &HashMap<char, Vec<(u32, f64)>>) -> Option<f64> {
+    let mut pairs: HashMap<u64, usize> = HashMap::new();
+    for &(_, s) in by_char.values().flatten() {
+        *pairs.entry(s.to_bits()).or_default() += 1;
+    }
+    pairs.iter().max_by_key(|&(&bits, &n)| (n, bits)).map(|(&bits, _)| f64::from_bits(bits))
+}
+
+/// Whether a single-character pair at `score` (for a character whose largest single-character score is `best`) has no corpus reading count and
+/// should be estimated from multi-character words (`build_floor_mc`): either at `LEX_FLOOR` (-6.8), or at the lexicon's `no_count` mode score
+/// (only when that mode sits below `LEX_FLOOR` and the character has another reading counted above it; characters whose every reading sits at
+/// `no_count` stay tied at 0 for `with_mass`).
+fn is_floor_pair(score: f64, best: f64, no_count: Option<f64>) -> bool {
+    if is_floor(score) {
+        return true;
+    }
+    no_count.is_some_and(|nc| nc < LEX_FLOOR - 1e-9 && (score - nc).abs() < 1e-9 && best > nc + 1e-9)
+}
+
+/// The mc table of a lexicon (the research's `floor_mc` over `mc_logp`), for the uncounted single-character floor pairs (`is_floor_pair`), plus
+/// the lexicon's `no_count` mode score: M(r, w) = 10^s(r, w) + the mass 10^s of every multi-character word of `base` (the text of
+/// `mcbpmf-data.txt` alone, the same rows `Lexicon::parse_with` reads), once per position whose character is w and whose syllable is r;
+/// the value is `log10 M(r, w)` minus the largest over w's readings in `lex` (not capped). A (reading, word) that repeats in `base`
+/// counts once, at its largest score; the masses add up in the order the pairs first occur in the file, which is the order the research sums in.
+/// Keyed by (syllable id, character).
+fn build_floor_mc(lex: &Lexicon, base: impl BufRead) -> std::io::Result<(HashMap<(u32, char), f64>, Option<f64>)> {
+    // The single-character rows of one-syllable readings, per character (largest score over duplicate rows).
+    let lv = lex.startup_view();
     let mut by_char: HashMap<char, Vec<(u32, f64)>> = HashMap::new();
-    for (syl, range) in lex.single_readings() {
+    for (syl, range) in lv.single_readings() {
         for p in range {
-            let (w, score) = lex.entry(p);
+            let (w, score) = lv.entry(p);
             let mut cs = w.chars();
             if let (Some(c), None) = (cs.next(), cs.next()) {
                 let v = by_char.entry(c).or_default();
-                if !v.iter().any(|&(s, _)| s == syl) {
-                    v.push((syl, score));
+                match v.iter_mut().find(|(s, _)| *s == syl) {
+                    Some(e) => e.1 = e.1.max(score),
+                    None => v.push((syl, score)),
                 }
             }
         }
     }
-    by_char.retain(|_, v| v.iter().any(|&(_, s)| is_floor(s)));
+    drop(lv);
+    let no_count = no_count_score(&by_char);
+    by_char.retain(|_, v| {
+        let best = v.iter().map(|&(_, s)| s).fold(f64::NEG_INFINITY, f64::max);
+        v.iter().any(|&(_, s)| is_floor_pair(s, best, no_count))
+    });
     if by_char.is_empty() {
         // Nothing to count, but the whole file is still read: text that is not UTF-8 is an error here as it is anywhere else.
         for_each_line(base, |_| {})?;
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), no_count));
     }
     let rows = multi_rows_reader(base, |c| by_char.contains_key(&c))?;
-    let mut extra: HashMap<(u32, char), f64> = HashMap::new();
+    // Per (syllable, character): the plain sum of 10^score in file order, and the same sum kept shifted by its largest score (largest, shifted).
+    let none = (0.0, f64::NEG_INFINITY, 0.0);
+    let mut extra: HashMap<(u32, char), (f64, f64, f64)> = HashMap::new();
     for (reading, word, score) in rows {
         for (c, syl) in word.chars().zip(reading.split('-')) {
             if let (true, Some(id)) = (by_char.contains_key(&c), lex.syl_id(syl)) {
-                *extra.entry((id, c)).or_insert(0.0) += 10f64.powf(score);
+                let (plain, top, shifted) = extra.entry((id, c)).or_insert(none);
+                *plain += 10f64.powf(score);
+                if score > *top {
+                    *shifted = *shifted * 10f64.powf(*top - score) + 1.0;
+                    *top = score;
+                } else {
+                    *shifted += 10f64.powf(score - *top);
+                }
             }
         }
     }
+    // log10 M(r, w): the plain sum; only when every 10^s underflows (scores below about -308) the shifted one, so the value stays finite and the
+    // table `dump_table` writes still loads.
+    let log_mass = |s: f64, (plain, top, shifted): (f64, f64, f64)| {
+        let m = (10f64.powf(s) + plain).log10();
+        if m.is_finite() {
+            return m;
+        }
+        let t = top.max(s);
+        t + (shifted * 10f64.powf(top - t) + 10f64.powf(s - t)).log10()
+    };
     let mut out = HashMap::new();
     for (c, readings) in &by_char {
-        let m: Vec<f64> = readings.iter().map(|&(syl, s)| (10f64.powf(s) + extra.get(&(syl, *c)).copied().unwrap_or(0.0)).log10()).collect();
+        let best_lex = readings.iter().map(|&(_, s)| s).fold(f64::NEG_INFINITY, f64::max);
+        let m: Vec<f64> = readings.iter().map(|&(syl, s)| log_mass(s, extra.get(&(syl, *c)).copied().unwrap_or(none))).collect();
         let best = m.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         for (&(syl, s), m) in readings.iter().zip(&m) {
-            if is_floor(s) {
-                out.insert((syl, *c), m - best);
+            if is_floor_pair(s, best_lex, no_count) {
+                // Saturates only where two finite extremes (about ±1e308) overflow to -inf; every finite difference is kept as is.
+                out.insert((syl, *c), (m - best).max(f64::MIN));
             }
         }
     }
-    Ok(out)
+    Ok((out, no_count))
 }
 
 /// The lines of `r` (line ends `\n` or `\r\n` removed, like `str::lines`), one line buffer reused; a read error, text that is not UTF-8 included, ends it.
@@ -171,6 +226,8 @@ pub(crate) fn parse_exempt(text: &str) -> Result<HashSet<(String, char)>, String
 /// `mcbpmf-data.txt`, read-only afterwards.
 pub struct ReadingDecode {
     floor_mc: HashMap<(u32, char), f64>,
+    /// The lexicon's no-count mode score (computed once in `build_floor_mc` and reused by `logp_with` and `with_syllable_norm`).
+    no_count: Option<f64>,
     /// (syllable, character) pairs whose term is 0 like a `SANDHI` reading (R1g, `std-exempt.tsv`); empty until `with_exempt`.
     exempt: HashSet<(String, char)>,
     /// First 8 hex of the SHA-256 of the exempt list's text (`with_exempt`), for the summary tag; empty until then.
@@ -197,7 +254,8 @@ impl ReadingDecode {
     /// `new` with the text of `mcbpmf-data.txt` read line by line (`engine::load_reading_decode`), so the 7.5 MB file is never held whole. The
     /// same table, bit for bit; an error of the reader (the file is not UTF-8, an I/O error) is returned, also when no character needs the rows.
     pub fn new_from_reader(lex: &Lexicon, base: impl BufRead) -> std::io::Result<ReadingDecode> {
-        Ok(ReadingDecode { floor_mc: build_floor_mc(lex, base)?, exempt: HashSet::new(), exempt_sha8: String::new(), mass: HashMap::new(), mass_built: false, norm: HashMap::new(), norm_built: false, table: None })
+        let (floor_mc, no_count) = build_floor_mc(lex, base)?;
+        Ok(ReadingDecode { floor_mc, no_count, exempt: HashSet::new(), exempt_sha8: String::new(), mass: HashMap::new(), mass_built: false, norm: HashMap::new(), norm_built: false, table: None })
     }
 
     /// Evaluation only: replaces the built-in t by `text`, one `character TAB reading TAB t` row per line (the format of `dump_table`), t being the value
@@ -231,7 +289,8 @@ impl ReadingDecode {
         for (syl, range) in lex.single_readings() {
             let syl = &lex.syl_names()[syl as usize];
             for p in range {
-                let mut cs = lex.entry(p).0.chars();
+                let w = lex.entry(p).0;
+                let mut cs = w.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
                     pairs.push((c, syl.clone()));
                 }
@@ -267,10 +326,12 @@ impl ReadingDecode {
     /// `with_mass` with the text read line by line, as `new_from_reader`; the same masses added in the same order, so the same table bit for bit.
     pub fn with_mass_from_reader(mut self, lex: &Lexicon, base: impl BufRead) -> std::io::Result<ReadingDecode> {
         // The single-character readings per character (syllable ids, first occurrence first).
+        let lv = lex.startup_view();
         let mut by_char: HashMap<char, Vec<u32>> = HashMap::new();
-        for (syl, range) in lex.single_readings() {
+        for (syl, range) in lv.single_readings() {
             for p in range {
-                let mut cs = lex.entry(p).0.chars();
+                let w = lv.entry(p).0;
+                let mut cs = w.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
                     let v = by_char.entry(c).or_default();
                     if !v.contains(&syl) {
@@ -283,9 +344,10 @@ impl ReadingDecode {
         by_char.retain(|c, v| {
             let c = c.to_string();
             v.len() >= 2
-                && v.iter().all(|&s| self.logp(lex, &lex.syl_names()[s as usize], &c) == Some(0.0))
+                && v.iter().all(|&s| self.logp_view(&lv, &lex.syl_names()[s as usize], &c) == Some(0.0))
                 && v.iter().map(|&s| body(s)).collect::<HashSet<_>>().len() >= 2
         });
+        drop(lv);
         let mut m: HashMap<(u32, char), f64> = HashMap::new();
         for (reading, word, score) in multi_rows_reader(base, |c| by_char.contains_key(&c))? {
             for (c, syl) in word.chars().zip(reading.split('-')) {
@@ -302,7 +364,10 @@ impl ReadingDecode {
                 continue;
             }
             for &s in readings {
-                let t = ((m.get(&(s, *c)).copied().unwrap_or(0.0) + MASS_EPS) / (mx + MASS_EPS)).log10();
+                // A mass that overflows to inf (a score above about 308): inf/inf is the largest mass itself, so t = 0 (not NaN); x/inf saturates
+                // like the other t sources instead of giving -inf.
+                let ratio = (m.get(&(s, *c)).copied().unwrap_or(0.0) + MASS_EPS) / (mx + MASS_EPS);
+                let t = if ratio.is_nan() { 0.0 } else { ratio.log10().max(f64::MIN) };
                 let syl = lex.syl_names()[s as usize].as_str();
                 let exempt = SANDHI.contains(&(syl, c.to_string().as_str())) || self.exempt.contains(&(syl.to_string(), *c));
                 if mass_adopts(t) && !exempt {
@@ -322,13 +387,14 @@ impl ReadingDecode {
     /// A syllable with an uncharged counted character, or with no counted character, is unchanged.
     pub fn with_syllable_norm(mut self, lex: &Lexicon) -> ReadingDecode {
         self.norm.clear();
+        let lv = lex.startup_view();
         let mut by_syl: HashMap<u32, Vec<(char, f64)>> = HashMap::new();
-        for (syl, range) in lex.single_readings() {
+        for (syl, range) in lv.single_readings() {
             let v = by_syl.entry(syl).or_default();
             for p in range {
-                let mut cs = lex.entry(p).0.chars();
+                let (w, s) = lv.entry(p);
+                let mut cs = w.chars();
                 if let (Some(c), None) = (cs.next(), cs.next()) {
-                    let s = lex.entry(p).1;
                     match v.iter_mut().find(|(x, _)| *x == c) {
                         Some(e) => e.1 = e.1.max(s),
                         None => v.push((c, s)),
@@ -336,16 +402,11 @@ impl ReadingDecode {
                 }
             }
         }
-        // The no-count score: the one most single-character pairs share (ties: the larger bit pattern, a fixed choice).
-        let mut pairs: HashMap<u64, usize> = HashMap::new();
-        for &(_, s) in by_syl.values().flatten() {
-            *pairs.entry(s.to_bits()).or_default() += 1;
-        }
         self.norm_built = true;
-        let Some(no_count) = pairs.iter().max_by_key(|&(&bits, &n)| (n, bits)).map(|(&bits, _)| f64::from_bits(bits)) else { return self };
+        let Some(no_count) = self.no_count else { return self };
         for (syl, cs) in &by_syl {
             let name = &lex.syl_names()[*syl as usize];
-            let k = cs.iter().filter(|&&(_, s)| s > no_count).filter_map(|&(c, _)| self.logp(lex, name, &c.to_string())).fold(f64::NEG_INFINITY, f64::max);
+            let k = cs.iter().filter(|&&(_, s)| s > no_count).filter_map(|&(c, _)| self.logp_view(&lv, name, &c.to_string())).fold(f64::NEG_INFINITY, f64::max);
             if k.is_finite() && k < 0.0 {
                 self.norm.insert(*syl, k);
             }
@@ -361,39 +422,71 @@ impl ReadingDecode {
     }
 
     /// log10 P(reading | word) of the single-character word `word` read `syl`, relative to the word's best reading (<= 0): the lexicon's score
-    /// minus the word's best score (the research's `lex_logp`), 0 for a `SANDHI` reading, the mc value for a pair at `LEX_FLOOR`, the mass value for a pair
-    /// `with_mass` adopted (never an exempt or `SANDHI` pair, which stay 0), and 0 again for an exempt pair; last, on a syllable `with_syllable_norm`
-    /// recorded a k for, `min(0, t - k)`. `None` when the
+    /// minus the word's best score (the research's `lex_logp`), the mc value for an uncounted floor pair (`LEX_FLOOR` or secondary `no_count`),
+    /// the mass value for a pair `with_mass` adopted (never an exempt or `SANDHI` pair, which stay 0), and 0 for a `SANDHI` or exempt pair; last, on a
+    /// syllable `with_syllable_norm` recorded a k for, `min(0, t - k)`. `floor_cap` clips the mc value of a floor pair where it is read
+    /// (`f64::INFINITY`: not clipped; `term_for_auto` passes `AUTO_FLOOR_CAP`). `None` when the
     /// lexicon has no such pair. The scores are the raw lexicon's (largest over duplicate rows), before capping, demotion and learning.
-    pub fn logp(&self, lex: &Lexicon, syl: &str, word: &str) -> Option<f64> {
+    fn logp_with(
+        &self,
+        lex: &Lexicon,
+        syl: &str,
+        word: &str,
+        syl_score: impl FnOnce(&str, &str) -> Option<f64>,
+        best_score: impl FnOnce(&str) -> Option<f64>,
+        floor_cap: f64,
+    ) -> Option<f64> {
         if let Some(tb) = &self.table {
-            lex.syllable_score(syl, word)?;
+            syl_score(syl, word)?;
             let mut cs = word.chars();
             return Some(match (cs.next(), cs.next(), lex.syl_id(syl)) {
                 (Some(c), None, Some(id)) => tb.get(&(id, c)).copied().unwrap_or(0.0),
                 _ => 0.0,
             });
         }
-        let (s, best) = (lex.syllable_score(syl, word)?, lex.best_word_score(word)?);
-        let mut t = s - best;
-        if SANDHI.contains(&(syl, word)) {
+        let (s, best) = (syl_score(syl, word)?, best_score(word)?);
+        // Same saturation as `build_floor_mc`: only an overflow to -inf changes.
+        let mut t = (s - best).max(f64::MIN);
+        let single = {
+            let mut cs = word.chars();
+            match (cs.next(), cs.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        };
+        if let Some(c) = single {
+            if is_floor_pair(s, best, self.no_count) {
+                t = lex.syl_id(syl).and_then(|id| self.floor_mc.get(&(id, c))).map(|v| v.max(-floor_cap)).unwrap_or(t);
+            }
+            if !self.mass.is_empty() {
+                t = lex.syl_id(syl).and_then(|id| self.mass.get(&(id, c))).copied().unwrap_or(t);
+            }
+        }
+        if SANDHI.contains(&(syl, word)) || single.is_some_and(|c| self.exempt.contains(&(syl.to_string(), c))) {
             t = 0.0;
         }
-        if is_floor(s) {
-            let mc = lex.syl_id(syl).zip(word.chars().next()).and_then(|(id, c)| self.floor_mc.get(&(id, c)));
-            t = mc.copied().unwrap_or(t);
-        }
-        if !self.mass.is_empty() {
-            let id = lex.syl_id(syl).zip(word.chars().next()).filter(|_| word.chars().count() == 1);
-            t = id.and_then(|(id, c)| self.mass.get(&(id, c))).copied().unwrap_or(t);
-        }
-        if word.chars().next().is_some_and(|c| self.exempt.contains(&(syl.to_string(), c))) {
-            t = 0.0;
-        }
-        if let Some(k) = lex.syl_id(syl).and_then(|id| self.norm.get(&id)).filter(|_| word.chars().count() == 1) {
+        if let Some(k) = single.and_then(|_| lex.syl_id(syl)).and_then(|id| self.norm.get(&id)) {
             t = (t - k).min(0.0);
         }
         Some(t)
+    }
+
+    fn logp_view(&self, lv: &crate::LexStartupView<'_>, syl: &str, word: &str) -> Option<f64> {
+        self.logp_with(lv.lex(), syl, word, |s, w| lv.syllable_score(s, w), |w| lv.best_word_score(w), f64::INFINITY)
+    }
+
+    pub fn logp(&self, lex: &Lexicon, syl: &str, word: &str) -> Option<f64> {
+        self.logp_with(lex, syl, word, |s, w| lex.syllable_score(s, w), |w| lex.best_word_score(w), f64::INFINITY)
+    }
+
+    /// The term the English-or-Zhuyin comparison reads (docs/spec/english-mixed.md §16.3): `term`, except that a floor pair's `floor_mc` value is
+    /// clipped at `-AUTO_FLOOR_CAP` at the step `logp_with` reads it, before the mass rule, the exemptions and the syllable normalisation (whose k
+    /// stays as built). With a table read from a file (`with_table`, research only) there is no floor information and it equals `term`.
+    pub fn term_for_auto(&self, lex: &Lexicon, syl: &str, word: &str) -> f64 {
+        if word.chars().count() != 1 {
+            return 0.0;
+        }
+        self.logp_with(lex, syl, word, |s, w| lex.syllable_score(s, w), |w| lex.best_word_score(w), AUTO_FLOOR_CAP).map_or(0.0, |t| LAMBDA * t.max(-CAP))
     }
 
     /// The term one single-character word adds to a path: `LAMBDA * max(logp, -CAP)`; 0 for a pair the lexicon lacks and for any word of
@@ -497,7 +590,7 @@ mod tests {
 
     /// The mc value of a floor pair: 長 has a count reading a (-1.0) and two floor readings, b and c. The base word 長長 reads b then a (its repeated
     /// row counts once, at the larger score -2.0), so M(b) = 10^-6.8 + 10^-2.0, M(a) = 10^-1.0 + 10^-2.0, M(c) = 10^-6.8, and each reading's value is
-    /// log10 M minus the largest log10 M. A floor character whose only reading is the floor one is its own best (0).
+    /// `log10 M - max log10 M`, not capped (only the term's `CAP` clips it). A floor character whose only reading is the floor one is its own best (0).
     #[test]
     fn floor_pairs_take_the_mc_value() {
         let base = "a 長 -1.0\nb 長 -6.8\nc 長 -6.8\nb-a 長長 -3.0\nb-a 長長 -2.0\nd 短 -6.8\nd-a 短短 -2.0\n_x _y 0\n# c\n";
@@ -507,13 +600,131 @@ mod tests {
         close(rd.logp(&lex, "b", "長").unwrap(), want);
         close(rd.term(&lex, "b", "長"), LAMBDA * want.max(-CAP));
         close(rd.logp(&lex, "a", "長").unwrap(), 0.0);
-        // c is a floor reading no multi-character word reads
+        // c is a floor reading no multi-character word reads: its own mass against the best
         close(rd.logp(&lex, "c", "長").unwrap(), (10f64.powf(-6.8)).log10() - best);
+        close(rd.term(&lex, "c", "長"), -LAMBDA * CAP);
         // 短's only reading is the floor one: its best reading is itself
         close(rd.logp(&lex, "d", "短").unwrap(), 0.0);
         // with no multi-character word at all the pair costs its lexicon difference
         let (lex, rd) = mk("a 長 -1.0\nb 長 -6.8\n");
         close(rd.logp(&lex, "b", "長").unwrap(), (10f64.powf(-6.8)).log10() - (10f64.powf(-1.0)).log10());
+    }
+
+    /// OS-REV-1: the comparison's term clips a floor pair's mc value at -AUTO_FLOOR_CAP where it is read, before the syllable normalisation.
+    #[test]
+    fn the_comparison_reads_floor_values_clipped_before_the_norm() {
+        assert_eq!(AUTO_FLOOR_CAP, 1.5);
+        // (a) no k on the syllable: c 長 is a floor pair no multi-character word reads, about -5.79 against the best; term clips at -CAP,
+        // the comparison at -AUTO_FLOOR_CAP
+        let base = "a 長 -1.0\nb 長 -6.8\nc 長 -6.8\nb-a 長長 -3.0\nb-a 長長 -2.0\nd 短 -6.8\nd-a 短短 -2.0\n_x _y 0\n# c\n";
+        let (lex, rd) = mk(base);
+        close(rd.term(&lex, "c", "長"), -LAMBDA * CAP);
+        close(rd.term_for_auto(&lex, "c", "長"), -LAMBDA * AUTO_FLOOR_CAP);
+        // b 長 is a floor pair above the clip: both read the same value
+        close(rd.term_for_auto(&lex, "b", "長"), rd.term(&lex, "b", "長"));
+        // (b) a floor pair on a syllable with k < 0: under b, 乙 is counted at -2 against its best and 長 is a floor pair whose mc is about -5.8,
+        // so k(b) = -2; term = LAMBDA * max(min(0, mc - k), -CAP), the comparison min(0, max(mc, -1.5) - k) = 0 (clipping the final value would give -3.0)
+        let base = "a 長 -1.0\nb 長 -6.8\nb-a 長乙 -9.0\na 乙 -1.0\nb 乙 -3.0\nc 丙 -7.9\nd 丁 -7.9\ne 戊 -7.9\n";
+        let (lex, rd) = mk(base);
+        let mc = (10f64.powf(-6.8) + 10f64.powf(-9.0)).log10() - (-1.0);
+        let k: f64 = -2.0;
+        close(rd.logp(&lex, "b", "乙").unwrap(), (-2.0 - k).min(0.0));
+        close(rd.term(&lex, "b", "長"), LAMBDA * (mc - k).min(0.0).max(-CAP));
+        close(rd.term_for_auto(&lex, "b", "長"), LAMBDA * (mc.max(-AUTO_FLOOR_CAP) - k).min(0.0));
+        close(rd.term_for_auto(&lex, "b", "長"), 0.0);
+        // (c) everything that is not a floor pair reads the same: a rare counted reading, a sandhi reading, an exempt pair, a multi-character word
+        let (lex, rd) = mk(LEX);
+        for (syl, w) in [("b", "甲"), ("c", "甲"), ("a", "甲"), ("a", "甲甲"), ("z", "甲")] {
+            assert_eq!(rd.term_for_auto(&lex, syl, w), rd.term(&lex, syl, w), "term_for_auto differs from term on a pair that is not a floor pair");
+        }
+        let (lex, rd) = mk("ㄧ 一 -1.0\nㄧˊ 一 -6.8\nㄧˋ 一 -6.8\nㄧ-a 一丙 -2.0\na 丙 -1.0\n");
+        assert_eq!(rd.term_for_auto(&lex, "ㄧˊ", "一"), rd.term(&lex, "ㄧˊ", "一"));
+        let (lex, rd) = built(LEX, None, "b\t甲\n");
+        assert_eq!(rd.term_for_auto(&lex, "b", "甲"), 0.0);
+    }
+
+    /// Scores so low that every 10^s underflows to 0 still give a finite floor value (the masses are summed shifted by their largest score), and the
+    /// table `dump_table` writes loads again: no_count is -400 (three pairs share it), so b 甲 is a floor pair at -400 - (-399).
+    #[test]
+    fn a_floor_value_stays_finite_when_the_masses_underflow() {
+        let (lex, rd) = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\n");
+        close(rd.logp(&lex, "b", "甲").unwrap(), -1.0);
+        close(rd.logp(&lex, "a", "甲").unwrap(), 0.0);
+        let dump = rd.dump_table(&lex);
+        let back = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\n").1.with_table(&lex, &dump).unwrap_or_else(|_| panic!("the dump does not load back"));
+        close(back.logp(&lex, "b", "甲").unwrap(), -1.0);
+        // with multi-character masses that underflow too (甲甲 reads b then a, 甲乙 reads b twice for 甲 once): M(b) = 3·10^-400, M(a) = 1.1·10^-399
+        let (lex, rd) = mk("a 甲 -399\nb 甲 -400\nc 乙 -400\nd 丙 -400\nb-a 甲甲 -400\nb-b 甲乙 -400\n");
+        close(rd.logp(&lex, "b", "甲").unwrap(), 3f64.log10() - 1.0 - 1.1f64.log10());
+        // finite extremes whose difference overflows: the value saturates at f64::MIN and the dump still loads
+        let base = "a 甲 1e308\nb 甲 -1e308\nc 乙 -1e308\nd 丙 -1e308\n";
+        let (lex, rd) = mk(base);
+        assert_eq!(rd.logp(&lex, "b", "甲").unwrap(), f64::MIN);
+        let back = mk(base).1.with_table(&lex, &rd.dump_table(&lex)).unwrap_or_else(|_| panic!("the dump does not load back"));
+        assert_eq!(back.logp(&lex, "b", "甲").unwrap(), f64::MIN);
+        // a multi-character mass that overflows to inf (score 400) puts 甲 into with_mass: every value of the full build stays finite and reloads
+        let base = "a 甲 0\nb 甲 -6.8\nb-b 甲甲 400\n";
+        let (lex, rd) = mk(base);
+        let dump = rd.dump_table(&lex);
+        let bad = dump.lines().filter(|l| !l.rsplit('\t').next().and_then(|t| t.parse::<f64>().ok()).is_some_and(f64::is_finite)).count();
+        assert_eq!(bad, 0, "dump values that are not finite numbers");
+        assert!(mk(base).1.with_table(&lex, &dump).is_ok(), "the dump does not load back");
+        // the reading with the overflowing mass (b) is the most attested one: it is not penalised, and not below a
+        assert_eq!(rd.logp(&lex, "b", "甲").unwrap(), 0.0);
+        assert!(rd.logp(&lex, "b", "甲").unwrap() >= rd.logp(&lex, "a", "甲").unwrap(), "reading order mismatch");
+    }
+
+    /// A `SANDHI` reading that sits at `LEX_FLOOR` or `no_count` still costs 0: `SANDHI` overrides `floor_mc`.
+    #[test]
+    fn sandhi_at_floor_stays_zero() {
+        let base = "ㄧ 一 -1.0\nㄧˊ 一 -6.8\nㄧˋ 一 -6.8\nㄅㄨˋ 不 -1.0\nㄅㄨˊ 不 -7.9\n\
+            a 丙 -7.9\nb 丁 -7.9\nc 戊 -7.9\n\
+            ㄧ-a 一丙 -2.0\nㄧˋ-a 一丙 -4.0\nㄅㄨˋ-a 不丙 -2.0\n";
+        let (lex, rd) = mk(base);
+        close(rd.logp(&lex, "ㄧˊ", "一").unwrap(), 0.0);
+        close(rd.logp(&lex, "ㄧˋ", "一").unwrap(), 0.0);
+        close(rd.logp(&lex, "ㄅㄨˊ", "不").unwrap(), 0.0);
+        close(rd.term(&lex, "ㄧˊ", "一"), 0.0);
+        close(rd.term(&lex, "ㄧˋ", "一"), 0.0);
+        close(rd.term(&lex, "ㄅㄨˊ", "不"), 0.0);
+    }
+
+    /// An uncounted secondary reading at `no_count` (< `LEX_FLOOR`) uses `floor_mc`, while a character whose every
+    /// reading sits at `no_count` stays tied at 0 so `with_mass` settles it as before, and a rare counted character with
+    /// `no_count < best < LEX_FLOOR` never gets inverted below its uncounted secondary reading.
+    #[test]
+    fn no_count_secondary_uses_floor_mc_while_uncounted_char_keeps_mass() {
+        // no_count = -7.9 (shared by 6 pairs, below LEX_FLOOR = -6.8).
+        // 哇 has counted primary ㄨㄚ (-2.0), uncounted secondary ㄨㄚ˙ (-7.9, multi-char mass 10^-2.5), and uncounted ㄨㄛ (-7.9, no multi-char word).
+        // 莎 has ALL readings at -7.9 (different bodies ㄕㄚ / ㄙㄨㄛ): stays tied at 0 before with_mass, then settled by with_mass.
+        // 丁 has rare counted primary d (-7.3, between no_count and LEX_FLOOR) and uncounted secondary e (-7.9, no multi-char word): e stays at -0.6 < 0.0.
+        let base = "ㄨㄚ 哇 -2.0\nㄨㄚ˙ 哇 -7.9\nㄨㄛ 哇 -7.9\n\
+            ㄕㄚ 莎 -7.9\nㄙㄨㄛ 莎 -7.9\n\
+            d 丁 -7.3\ne 丁 -7.9\n\
+            a 丙 -7.9\n\
+            ㄨㄚ-a 哇丙 -2.0\nㄨㄚ˙-a 哇丙 -2.5\n\
+            ㄕㄚ-a 莎丙 -2.0\nㄙㄨㄛ-a 莎丙 -5.0\n";
+        let lex = Lexicon::parse(base).unwrap();
+        let before_mass = ReadingDecode::new(&lex, base);
+        let best_wa = (10f64.powf(-2.0) + 10f64.powf(-2.0)).log10();
+        let want_wa_dot = (10f64.powf(-7.9) + 10f64.powf(-2.5)).log10() - best_wa;
+        let want_wa_o = -7.9 - best_wa;
+        close(before_mass.logp(&lex, "ㄨㄚ", "哇").unwrap(), 0.0);
+        close(before_mass.logp(&lex, "ㄨㄚ˙", "哇").unwrap(), want_wa_dot);
+        assert!(want_wa_o < want_wa_dot && want_wa_dot < 0.0, "multi-char mass lifts ㄨㄚ˙ above ㄨㄛ: {want_wa_dot} vs {want_wa_o}");
+        close(before_mass.logp(&lex, "ㄨㄛ", "哇").unwrap(), want_wa_o);
+        // 丁's rare counted primary (-7.3) stays strictly ahead of uncounted secondary (-7.9).
+        close(before_mass.logp(&lex, "d", "丁").unwrap(), 0.0);
+        close(before_mass.logp(&lex, "e", "丁").unwrap(), -0.6);
+        // 莎 is completely uncounted: both readings stay 0.0 before with_mass.
+        close(before_mass.logp(&lex, "ㄕㄚ", "莎").unwrap(), 0.0);
+        close(before_mass.logp(&lex, "ㄙㄨㄛ", "莎").unwrap(), 0.0);
+        // After with_mass, 莎 ㄙㄨㄛ gets mass_ratio(1e-5, 1e-2) ≈ -3.0.
+        let after_mass = before_mass.with_mass(&lex, base);
+        close(after_mass.logp(&lex, "ㄙㄨㄛ", "莎").unwrap(), mass_ratio(1e-5, 1e-2));
+        close(after_mass.logp(&lex, "ㄨㄚ˙", "哇").unwrap(), want_wa_dot);
+        close(after_mass.logp(&lex, "ㄨㄛ", "哇").unwrap(), want_wa_o);
+        close(after_mass.logp(&lex, "e", "丁").unwrap(), -0.6);
     }
 
     /// R1g: an exempt pair scores 0 (its lexicon difference is -2.0 without the list), a rare pair that is not on the list still gets the term,

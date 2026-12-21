@@ -2,7 +2,7 @@
 //! its path, its line rule, reading it and writing it, used by the engine (`bopomola-engine`) and the settings program
 //! (`bopomola-settings`). `$XDG_CONFIG_HOME/bopomola/settings.conf` (`~/.config/...` when unset or not absolute), one
 //! `Name=number` per line with the Windows value names; `#` starts a comment. Values are validated and clamped by the shared
-//! `Settings::from_lookup`, except the Linux defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2, `ShiftToggle` default false).
+//! `Settings::from_lookup`, except the Linux defaults (`KeyScheme` 0..=2 default 2, `PunctLayout` 0..=3 default 2, `ShiftToggle` default false).
 //!
 //! R2: nothing here prints, and no error carries a path or the file's content.
 
@@ -15,7 +15,13 @@ use std::path::Path;
 #[cfg(unix)]
 pub mod clear;
 #[cfg(unix)]
+pub mod diag;
+#[cfg(unix)]
+pub(crate) mod ipc;
+#[cfg(unix)]
 pub mod shuangpin;
+#[cfg(unix)]
+pub mod status;
 #[cfg(unix)]
 mod write;
 #[cfg(unix)]
@@ -29,9 +35,17 @@ pub const LINE_MAX: usize = 256;
 pub const FILE_NAME: &str = "settings.conf";
 /// The folder under `XDG_CONFIG_HOME`.
 pub const DIR_NAME: &str = "bopomola";
+/// Linux setting for `Shift + Enter` commit-only (docs/spec/keys-and-composition.md §7.1; default off).
+pub use shanjie_win_proto::settings::VAL_SHIFT_ENTER_COMMIT_ONLY;
+
+/// Linux-only settings parsed from `settings.conf` alongside `shanjie_win_proto::settings::Settings`.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct LinuxExtras {
+    pub shift_enter_commit_only: bool,
+}
 
 /// The Linux defaults of `KeyScheme` and `PunctLayout` (LINUX-C8): libchewing's habits, key scheme 2 with punctuation layout 2.
-/// Also what an out-of-range value falls back to. `windows/proto` clamps both to 1 (the Windows registry has no scheme 2), so
+/// Also what an out-of-range value falls back to. `windows/proto` clamps `KeyScheme` to 1 and refuses `PunctLayout = 2`, so
 /// they are set here after `Settings::from_lookup`, the way `shift_toggle` is below.
 const DEFAULT_KEY_HABIT: u8 = 2;
 
@@ -65,38 +79,55 @@ pub fn entry(line: &str) -> Option<(&str, u32)> {
     Some((name.trim(), n))
 }
 
-/// Settings from the file's text, as the file says (unknown names ignored, a repeated name takes its last value, out of range
-/// falls back to the default), with the Linux defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2, `ShiftToggle` default false)
-/// already applied. Both `bopomola-engine` and `bopomola-settings` use this directly.
-pub fn parse(text: &str) -> Settings {
+/// Settings and Linux-only extras from the file's text in one pass (unknown names ignored, a repeated name takes its last value,
+/// out of range falls back to the default), with the Linux defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2, `ShiftToggle`
+/// default false, `ShiftEnterCommitOnly` default false) already applied.
+pub fn parse_all(text: &str) -> (Settings, LinuxExtras) {
     let mut vals: HashMap<&str, u32> = HashMap::new();
     for (name, n) in lines(text).filter_map(entry) {
         vals.insert(name, n);
     }
     let mut s = Settings::from_lookup(|name: &str| vals.get(name).copied(), std::iter::empty());
-    let habit = |name: &str| match vals.get(name) {
-        Some(&v) if v <= 2 => v as u8,
+    let clamp_max = |name: &str, max: u32| match vals.get(name) {
+        Some(&v) if v <= max => v as u8,
         _ => DEFAULT_KEY_HABIT,
     };
-    s.key_scheme = habit(VAL_KEY_SCHEME);
-    s.punct_layout = habit(VAL_PUNCT_LAYOUT);
+    s.key_scheme = clamp_max(VAL_KEY_SCHEME, 2);
+    s.punct_layout = clamp_max(VAL_PUNCT_LAYOUT, 3);
     // Linux default for `ShiftToggle` stays off (docs/spec/linux.md §4.1); missing or out-of-range falls back to false.
     s.shift_toggle = matches!(vals.get(VAL_SHIFT_TOGGLE), Some(&1));
-    s
+    // MEM-MODE-SWITCH-1: Linux has no load-mode switch and always loads memory first (docs/spec/linux.md §4.1); an `AssetMode`
+    // left in the file reads as 0.
+    s.asset_mode = 0;
+    let extras = LinuxExtras {
+        shift_enter_commit_only: matches!(vals.get(VAL_SHIFT_ENTER_COMMIT_ONLY), Some(&1)),
+    };
+    (s, extras)
+}
+
+/// Settings from the file's text, as the file says (unknown names ignored, a repeated name takes its last value, out of range
+/// falls back to the default), with the Linux defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2, `ShiftToggle` default false)
+/// already applied. Both `bopomola-engine` and `bopomola-settings` use this directly.
+pub fn parse(text: &str) -> Settings {
+    parse_all(text).0
 }
 
 /// The names the settings file may carry and the largest value of each (`windows/proto/src/settings.rs`, `from_lookup`,
-/// plus `KeyScheme` and `PunctLayout` up to 2 on Linux per LINUX-C8). The writer takes nothing else. Bit masks: every value
+/// plus `KeyScheme` up to 2 and `PunctLayout` up to 3 on Linux per LINUX-C8 and #338). The writer takes nothing else. Bit masks: every value
 /// up to the mask is valid.
 const RANGES: &[(&str, u32)] = &[
     (ws::VAL_KEY_SCHEME, 2),
     (ws::VAL_LAYOUT, 3),
-    (ws::VAL_PUNCT_LAYOUT, 2),
+    (ws::VAL_PUNCT_LAYOUT, 3),
+    (ws::VAL_CTRL_PUNCT, 1),
+    (ws::VAL_SPACE_BEHAVIOR, ws::SPACE_BEHAVIOR_MAX as u32),
+    (VAL_SHIFT_ENTER_COMMIT_ONLY, 1),
     (ws::VAL_HALF_PUNCT, 1),
     (ws::VAL_HALF_PUNCT_MASK, ws::HALF_PUNCT_ALL_MASK),
     (ws::VAL_PROFILE_MODE, 2),
     (ws::VAL_SHUANGPIN_SCHEME, 2),
     (ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX),
+    (ws::VAL_CANDIDATE_FORWARD, 1),
     (ws::VAL_PREDICTION, 1),
     (ws::VAL_BROWSER_FIRST_SYLLABLE, 1),
     (ws::VAL_ABBREVIATION, 1),
@@ -108,6 +139,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_SHIFT_TOGGLE, 1),
     (ws::VAL_SHIFT_SIDE, 2),
     (ws::VAL_CJK_SPACING, 1),
+    (ws::VAL_SIMPLIFIED_OUTPUT, 1),
     (ws::VAL_DEMOTE_SENSITIVE, 1),
     (ws::VAL_RERANK, 1),
     (ws::VAL_RERANK_LEVEL, 2),
@@ -119,6 +151,7 @@ const RANGES: &[(&str, u32)] = &[
     (ws::VAL_PACK_MEDICAL, 1),
     (ws::VAL_PACK_LEGAL, 1),
     (ws::VAL_PACK_ASTRO, 1),
+    (ws::VAL_PACK_ACGMEME, 1),
     (ws::VAL_FUZZY_FLAGS, ws::FUZZY_ALL_MASK),
     (ws::VAL_TONE3_SANDHI, 1),
     (ws::VAL_CANDIDATE_VERTICAL, 1),
@@ -262,24 +295,67 @@ pub(crate) fn read_open(f: &std::fs::File, uid: u32) -> Result<(String, Stamp), 
 
 #[cfg(test)]
 mod tests {
+    /// MEM-MODE-SWITCH-1: an `AssetMode` from an earlier build (speed first, or anything else) reads as memory first.
+    #[test]
+    fn an_old_speed_first_value_reads_as_memory_first() {
+        for text in ["AssetMode=1\n", "AssetMode=0\n", "AssetMode=7\n", "KeyScheme=1\nAssetMode=1\n", ""] {
+            assert_eq!(super::parse(text).asset_mode, 0, "{text:?}");
+        }
+        assert_eq!(super::parse("KeyScheme=1\nAssetMode=1\n").key_scheme, 1, "the other lines still apply");
+    }
+
     use super::*;
 
     #[test]
     fn values_are_read_and_clamped() {
         let s = parse("");
-        assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle), (2, 2, false));
+        assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.candidate_forward, s.ctrl_punct, s.space_behavior), (2, 2, false, false, false, 0));
         let s = parse("# comment\nKeyScheme = 1\nPunctLayout=0\nShiftToggle=1\nRerank=0\nCandidateVertical=0\nRerankLevel=2\n");
         assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.rerank, s.candidate_vertical, s.rerank_level), (1, 0, true, false, false, 2));
         let s = parse("KeyScheme=7\nPunctLayout=9\nShiftToggle=5\nRerankLevel=9\nRerank=5\n");
         assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.rerank_level, s.rerank), (2, 2, false, 1, true));
-        // 0 to 2 are taken as written (the shared Windows clamp would turn 2 into the Windows default).
+        // 0 to 2 (KeyScheme) and 0 to 3 (PunctLayout) are taken as written (the shared Windows clamp rejects 2).
         let s = parse("KeyScheme=2\nPunctLayout=1\nShiftToggle=0\n");
         assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle), (2, 1, false));
         let s = parse("KeyScheme=0\nPunctLayout=2\nLayout=3\n");
         assert_eq!((s.key_scheme, s.punct_layout, s.layout), (0, 2, 3));
+        let s = parse("KeyScheme=0\nPunctLayout=3\nLayout=3\n");
+        assert_eq!((s.key_scheme, s.punct_layout, s.layout), (0, 3, 3));
+        assert_eq!(parse("PunctLayout=4\n").punct_layout, 2);
         // The file's own value: the engine's overrides are the engine's.
         assert!(parse("Prediction=1\n").prediction);
         assert!(!parse("Prediction=0\n").prediction);
+        // CandidateForward: 0 -> false, 1 -> true, >= 2 -> false.
+        assert!(!parse("CandidateForward=0\n").candidate_forward);
+        assert!(parse("CandidateForward=1\n").candidate_forward);
+        assert!(!parse("CandidateForward=2\n").candidate_forward);
+        // CtrlPunct: 0 -> false, 1 -> true, >= 2 -> false.
+        assert!(!parse("CtrlPunct=0\n").ctrl_punct);
+        assert!(parse("CtrlPunct=1\n").ctrl_punct);
+        assert!(!parse("CtrlPunct=2\n").ctrl_punct);
+        assert!(!parse("CtrlPunct=99\n").ctrl_punct);
+        // SpaceBehavior: 0..=2 -> as written, >= 3 -> 0.
+        assert_eq!(parse("SpaceBehavior=0\n").space_behavior, 0);
+        assert_eq!(parse("SpaceBehavior=1\n").space_behavior, 1);
+        assert_eq!(parse("SpaceBehavior=2\n").space_behavior, 2);
+        assert_eq!(parse("SpaceBehavior=3\n").space_behavior, 0);
+        assert_eq!(parse("SpaceBehavior=99\n").space_behavior, 0);
+        // SimplifiedOutput: default false; 0 -> false, 1 -> true, >= 2 -> false.
+        assert!(!parse("").simplified_output);
+        assert!(!parse("SimplifiedOutput=0\n").simplified_output);
+        assert!(parse("SimplifiedOutput=1\n").simplified_output);
+        assert!(!parse("SimplifiedOutput=2\n").simplified_output);
+        assert!(!parse("SimplifiedOutput=99\n").simplified_output);
+        // ShiftEnterCommitOnly: default false; 0 -> false, 1 -> true, >= 2 -> false, last-wins, CRLF.
+        assert!(!parse_all("").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=0\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=1\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=2\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=7\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=1\nShiftEnterCommitOnly=0\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=0\nShiftEnterCommitOnly=1\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=1\r\n").1.shift_enter_commit_only);
+        assert!(parse_all("KeyScheme=1\nShiftEnterCommitOnly=1\n").0 == parse("KeyScheme=1\nShiftEnterCommitOnly=1\n"));
     }
 
     #[test]
@@ -301,14 +377,31 @@ mod tests {
 
     #[test]
     fn valid_names_and_ranges() {
+        // MEM-MODE-SWITCH-1: no load-mode switch on Linux, so the writer takes no `AssetMode`.
+        assert!(!valid(ws::VAL_ASSET_MODE, 0) && !valid(ws::VAL_ASSET_MODE, 1));
         assert!(valid("KeyScheme", 0) && valid("KeyScheme", 1) && valid("KeyScheme", 2) && !valid("KeyScheme", 3));
-        assert!(valid("PunctLayout", 0) && valid("PunctLayout", 1) && valid("PunctLayout", 2) && !valid("PunctLayout", 3));
+        assert!(valid("PunctLayout", 0) && valid("PunctLayout", 1) && valid("PunctLayout", 2) && valid("PunctLayout", 3) && !valid("PunctLayout", 4));
+        assert!(valid(ws::VAL_CTRL_PUNCT, 0) && valid(ws::VAL_CTRL_PUNCT, 1) && !valid(ws::VAL_CTRL_PUNCT, 2));
+        assert!(
+            valid(ws::VAL_SPACE_BEHAVIOR, 0)
+                && valid(ws::VAL_SPACE_BEHAVIOR, 1)
+                && valid(ws::VAL_SPACE_BEHAVIOR, 2)
+                && !valid(ws::VAL_SPACE_BEHAVIOR, 3)
+        );
+        assert!(
+            valid(VAL_SHIFT_ENTER_COMMIT_ONLY, 0)
+                && valid(VAL_SHIFT_ENTER_COMMIT_ONLY, 1)
+                && !valid(VAL_SHIFT_ENTER_COMMIT_ONLY, 2)
+        );
         assert!(valid("ShiftToggle", 0) && valid("ShiftToggle", 1) && !valid("ShiftToggle", 2));
+        assert!(valid(ws::VAL_CANDIDATE_FORWARD, 0) && valid(ws::VAL_CANDIDATE_FORWARD, 1) && !valid(ws::VAL_CANDIDATE_FORWARD, 2));
         assert!(valid("Layout", 3) && !valid("Layout", 4));
         assert!(valid(ws::VAL_PACK_MEDICAL, 0) && valid(ws::VAL_PACK_MEDICAL, 1) && !valid(ws::VAL_PACK_MEDICAL, 2));
         assert!(valid(ws::VAL_PACK_LEGAL, 0) && valid(ws::VAL_PACK_LEGAL, 1) && !valid(ws::VAL_PACK_LEGAL, 2));
         assert!(valid(ws::VAL_PACK_ASTRO, 0) && valid(ws::VAL_PACK_ASTRO, 1) && !valid(ws::VAL_PACK_ASTRO, 2));
+        assert!(valid(ws::VAL_PACK_ACGMEME, 0) && valid(ws::VAL_PACK_ACGMEME, 1) && !valid(ws::VAL_PACK_ACGMEME, 2));
         assert!(valid(ws::VAL_ENGLISH_RAW_PREEDIT, 0) && valid(ws::VAL_ENGLISH_RAW_PREEDIT, 1) && !valid(ws::VAL_ENGLISH_RAW_PREEDIT, 2));
+        assert!(valid(ws::VAL_SIMPLIFIED_OUTPUT, 0) && valid(ws::VAL_SIMPLIFIED_OUTPUT, 1) && !valid(ws::VAL_SIMPLIFIED_OUTPUT, 2));
         assert!(valid(ws::VAL_SHUANGPIN_SCHEME, 0) && valid(ws::VAL_SHUANGPIN_SCHEME, 1) && valid(ws::VAL_SHUANGPIN_SCHEME, 2) && !valid(ws::VAL_SHUANGPIN_SCHEME, 3));
         assert!(valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 1) && valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));
         assert!(valid("FuzzyFlags", 63) && !valid("FuzzyFlags", 64));
@@ -318,12 +411,12 @@ mod tests {
         }
         // Every name the shared parser reads is writable, and nothing else.
         let probe = |name: &str| {
-            let on = parse(&format!("{name}=0\n"));
-            let off = parse(&format!("{name}=1\n"));
-            on != off || parse("") != on
+            let on = parse_all(&format!("{name}=0\n"));
+            let off = parse_all(&format!("{name}=1\n"));
+            on != off || parse_all("") != on
         };
         for &(n, _) in RANGES {
-            assert!(probe(n), "{n} is not read by parse");
+            assert!(probe(n), "{n} is not read by parse_all");
         }
     }
 
@@ -343,6 +436,12 @@ mod tests {
         // A line over the line limit does not count, so it is kept and the name is added.
         let long = format!("KeyScheme=0{}\n", " ".repeat(LINE_MAX));
         assert_eq!(apply(&long, &[("KeyScheme", 1)]), format!("{long}KeyScheme=1\n"));
+        // ShiftEnterCommitOnly preserves hand-written comments/lines and CRLF.
+        let se = "# note\nShiftEnterCommitOnly=0\r\nKeyScheme=2\n";
+        let se_out = apply(se, &[(VAL_SHIFT_ENTER_COMMIT_ONLY, 1)]);
+        assert_eq!(se_out, "# note\nShiftEnterCommitOnly=1\r\nKeyScheme=2\n");
+        assert!(parse_all(&se_out).1.shift_enter_commit_only);
+        assert_eq!(apply("# note\nKeyScheme=2", &[(VAL_SHIFT_ENTER_COMMIT_ONLY, 1)]), "# note\nKeyScheme=2\nShiftEnterCommitOnly=1\n");
     }
 
     #[cfg(unix)]

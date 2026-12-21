@@ -19,6 +19,7 @@ use bopomola_settings_file as sf;
 use gtk::{gio, glib};
 use shanjie_win_proto::settings::{self as ws, Settings};
 use std::cell::{Cell, RefCell};
+use std::ops::Deref;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -32,7 +33,13 @@ const SHUANGPIN_ALL_LABELS: &[&str] = &["微軟雙拼", "國標雙拼", "自訂"
 /// Format-neutral note for custom Double Pinyin import (LINUX-W2-PARITY §3.4).
 const SHUANGPIN_NOTE: &str = "可匯入雙拼 JSON、INI、YAML 或善解 JSON 方案檔（64 KB 以內）。切回內建方案時保留匯入的檔案；按「恢復預設」才刪除並改回微軟雙拼。";
 /// Note for `EnglishRawPreedit`, matching macOS `SettingsModel.englishRawPreeditNote`.
-const ENGLISH_RAW_PREEDIT_NOTE: &str = "先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字與刪除規則。Enter 或離開輸入欄位時送出畫面上的文字。";
+const ENGLISH_RAW_PREEDIT_NOTE: &str = "先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字；Backspace 一次刪一個畫面上的按鍵。Enter 或離開輸入欄位時送出畫面上的文字。";
+/// Note for `CandidateForward` (docs/spec/keys-and-composition.md §6.1).
+const CANDIDATE_FORWARD_NOTE: &str = "按空白鍵或 ↓ 選字時，從游標右邊的字開始列候選（同微軟注音按鍵習慣的 ↓）；游標在句尾時選最後一個字。例如「你｜好」會選「好」。僅適用於標準／倚天注音排列的 Mac 或新酷音按鍵習慣。";
+/// Subtitle when `CandidateForward` is disabled because `Layout >= 2` (Shuangpin / Hanyu Pinyin).
+const CANDIDATE_FORWARD_DISABLED_LAYOUT: &str = "雙拼與漢語拼音不使用此設定";
+/// Subtitle when `CandidateForward` is disabled because `KeyScheme == 1` (Microsoft Zhuyin).
+const CANDIDATE_FORWARD_DISABLED_MS: &str = "微軟注音按鍵習慣的 ↓ 已固定從游標右側選字";
 /// Fixed zh-TW status/error messages (R2: never include paths, file names, byte counts, or OS errno).
 const ERR_IMPORT_READ: &str = "無法讀取這個檔案。";
 const ERR_IMPORT_SIZE: &str = "檔案必須在 64 KB 以內，而且不能是空的。";
@@ -42,8 +49,53 @@ const ERR_RESET_PARTIAL: &str = "已改回微軟雙拼，但自訂方案檔沒�
 const MSG_CLEAR_OK: &str = "已清除選字記憶。";
 const MSG_CLEAR_BUSY: &str = "輸入法正在使用中，請稍後再試。";
 const MSG_CLEAR_FAIL: &str = "有檔案沒有刪掉，請再試一次。";
-/// The rows of settings the Linux engine does not use yet show this and are greyed (the value is kept).
-const NEXT_VERSION: &str = "下一版提供";
+const MSG_DIAG_EMPTY: &str = "目前沒有可複製的診斷紀錄。";
+const MSG_DIAG_NO_ENGINE: &str = "找不到執行中的善解輸入法引擎。";
+const MSG_DIAG_READ_FAIL: &str = "無法讀取診斷紀錄，請再試一次。";
+const MSG_DIAG_COPIED: &str = "已複製診斷紀錄。";
+const MSG_DIAG_CHANGED: &str = "診斷紀錄已變更，未複製。";
+const MSG_DIAG_VERIFY_FAIL: &str = "無法確認診斷紀錄狀態，未複製。";
+const MSG_DIAG_CLIPBOARD_FAIL: &str = "無法存取剪貼簿，未複製。";
+/// Note for `CjkSpacing` (docs/spec/english-mixed.md §9, §11; docs/spec/linux.md §10.2).
+const CJK_SPACING_NOTE: &str = "在漢字和半形英文、數字之間自動加一個空格（俗稱「盤古之白」）。只改善解送出的文字；不讀取前文，終端機與隱私欄位不自動補空格（fcitx5 另自動排除常見程式碼編輯器）。";
+/// Note for `SimplifiedOutput` (docs/spec/linux.md §10.2).
+const SIMPLIFIED_OUTPUT_NOTE: &str = "送出文字時以 OpenCC 詞組表轉成簡體中文；組字、候選字與選字記憶維持繁體。也可用 Ctrl+Alt+G 隨時切換。";
+/// Note for `BrowserFirstSyllable` (docs/spec/prediction.md §9; docs/spec/linux.md §10.2).
+const BROWSER_FIRST_SYLLABLE_NOTE: &str = "在 Chromium／Firefox 等瀏覽器裡，第一個字不顯示預測列（避免部分版本把預測列擺到視窗左上角）。Linux 僅在 fcitx5 生效（IBus 認不出 App）；開啟「可省略韻母」時不作用。";
+/// Subtitle when `BrowserFirstSyllable` is disabled because `Layout >= 2`.
+const BROWSER_FIRST_SYLLABLE_DISABLED_LAYOUT: &str = "雙拼與漢語拼音不使用此設定";
+/// Subtitle when `BrowserFirstSyllable` is disabled because `Prediction == false`.
+const BROWSER_FIRST_SYLLABLE_DISABLED_PREDICTION: &str = "「即時預測」關閉時不使用此設定";
+/// Note for `Abbreviation` (docs/spec/prediction.md; docs/spec/linux.md §10.2).
+const ABBREVIATION_NOTE: &str = "只打聲母、不打聲調也能從預測列選詞，例如：\nㄇ ㄊ → 明天\nㄇ ㄅ ㄈ → 沒辦法\nㄗㄨㄟ ㄐㄧㄣ → 最近\n開著時中英混打不作用。";
+/// Note for learning memory status row (docs/spec/linux.md §10.2).
+const LEARNING_STATUS_NOTE: &str = "密碼與隱私欄位會自動暫停學習；若另有工作階段持有鎖檔或資料夾不可用，將自動退回本次工作階段暫存。";
+/// Note for `DiagLog` (docs/spec/linux.md §10.2).
+const DIAG_LOG_NOTE: &str = "只存在本機記憶體中，不會寫入磁碟或自動送出。僅記錄設定重載與中英切換等狀態事件，不記你打的字、候選字、路徑或 App 名稱。切換開關時會立刻清空紀錄。";
+/// Labels for `PunctLayout` 0..=3 (index is the stored `PunctLayout` ID).
+const PUNCT_LAYOUT_LABELS: &[&str] = &["macOS 注音", "小麥注音", "新酷音", "拼音／雙拼"];
+/// Note for `CtrlPunct` (docs/spec/keys-and-composition.md §4.1.1; docs/spec/linux.md §10.2).
+const CTRL_PUNCT_NOTE: &str = "Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同微軟注音習慣）。開啟後中文狀態下這些組合鍵不再交給 App；fcitx5 組字區空時單按 Ctrl+; 仍保留給剪貼簿。";
+/// Subtitle when `CtrlPunct` is disabled because `KeyScheme == 1` (Microsoft Zhuyin).
+const CTRL_PUNCT_DISABLED_MS: &str = "微軟注音按鍵習慣已內建這 11 組 Ctrl 全形標點";
+/// Labels for `SpaceBehavior` 0..=2 (index is the stored `SpaceBehavior` ID).
+const SPACE_BEHAVIOR_LABELS: &[&str] = &["選字（原有規則）", "句尾送出並加空格", "插入空格"];
+/// Note for `SpaceBehavior` (docs/spec/keys-and-composition.md §4.1.4; docs/spec/linux.md §10.2).
+const SPACE_BEHAVIOR_NOTE: &str = "「句尾送出並加空格」在句尾把整句送出再加空格，句中則插入空格；「插入空格」留在組字區可再編輯（兩者皆改用 ↓ 選字，注音一聲與候選窗照舊）。";
+/// Subtitle when `SpaceBehavior` is disabled because `Layout >= 2` (Shuangpin / Hanyu Pinyin).
+const SPACE_BEHAVIOR_DISABLED_LAYOUT: &str = "雙拼與漢語拼音以空白鍵選字，不使用此設定";
+/// Note for `ShiftEnterCommitOnly` on Zhuyin & Shuangpin layouts (macos/Sources/Shanjie/SettingsWindow.swift:489).
+const SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT: &str = "關閉時，確認組字後，App 仍可能換行。開啟後，善解會攔下這次按鍵，讓你留在同一行繼續輸入。組字區空白時，按鍵照常交給 App。";
+/// Note for `ShiftEnterCommitOnly` on Hanyu Pinyin layout (macos/Sources/Shanjie/SettingsWindow.swift:488).
+const SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN: &str = "關閉時，按下會保留組字。開啟後，會把已選字和還沒轉換的拼音字母輸入到 App。組字區空白時，按鍵照常交給 App。";
+
+fn shift_enter_commit_only_note(layout: u8) -> &'static str {
+    if layout == 3 {
+        SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN
+    } else {
+        SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT
+    }
+}
 /// docs/spec/linux.md §10: the installed path in the IBus component's `<setup>` and both desktop files (final path: packaging,
 /// LINUX-C9a2). The test below keeps the three equal.
 #[cfg(test)]
@@ -109,9 +161,26 @@ fn esc(s: &str) -> String {
     glib::markup_escape_text(s).to_string()
 }
 
+struct LoadedSettings {
+    base: Settings,
+    extras: sf::LinuxExtras,
+}
+
+impl Deref for LoadedSettings {
+    type Target = Settings;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
 /// What the file says now (the engine's reader); the Linux defaults when there is no file or it is refused.
-fn current() -> Settings {
-    sf::path().and_then(|p| sf::read_hardened(&p).ok()).map(|(t, _)| sf::parse(&t)).unwrap_or_else(|| sf::parse(""))
+fn current() -> LoadedSettings {
+    let (base, extras) = sf::path()
+        .and_then(|p| sf::read_hardened(&p).ok())
+        .map(|(t, _)| sf::parse_all(&t))
+        .unwrap_or_else(|| sf::parse_all(""));
+    LoadedSettings { base, extras }
 }
 
 fn with_bit(mask: u32, bit: u32, on: bool) -> u32 {
@@ -166,6 +235,102 @@ fn shuangpin_value_from_selection(selected: u32, has_custom: bool) -> Option<u32
     (selected <= max).then_some(selected)
 }
 
+/// Sensitivity and disabled-reason subtitle for `CandidateForward` (docs/spec/linux.md §10.2).
+/// Enabled iff `key_scheme != 1 && layout <= 1`; `layout >= 2` takes precedence over `key_scheme == 1`.
+fn candidate_forward_state(key_scheme: u8, layout: u8) -> (bool, Option<&'static str>) {
+    if layout >= 2 {
+        (false, Some(CANDIDATE_FORWARD_DISABLED_LAYOUT))
+    } else if key_scheme == 1 {
+        (false, Some(CANDIDATE_FORWARD_DISABLED_MS))
+    } else {
+        (true, None)
+    }
+}
+
+/// Converts a GTK `ComboRow` selection index to `u8`, rejecting `gtk::INVALID_LIST_POSITION` and values `> u8::MAX`.
+fn combo_selected_u8(selected: u32) -> Option<u8> {
+    if selected == gtk::INVALID_LIST_POSITION {
+        return None;
+    }
+    u8::try_from(selected).ok()
+}
+
+fn selected_u8(row: &adw::ComboRow) -> Option<u8> {
+    combo_selected_u8(row.selected())
+}
+
+fn apply_candidate_forward_state(row: &adw::ActionRow, key_scheme: u8, layout: u8) {
+    let (sensitive, subtitle) = candidate_forward_state(key_scheme, layout);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
+}
+
+/// Sensitivity and disabled-reason subtitle for `CtrlPunct` (docs/spec/linux.md §10.2).
+/// Enabled iff `key_scheme != 1` (enabled on both Mac `0` and Linux default Chewing `2`; disabled on Microsoft `1`).
+fn ctrl_punct_state(key_scheme: u8) -> (bool, Option<&'static str>) {
+    if key_scheme == 1 {
+        (false, Some(CTRL_PUNCT_DISABLED_MS))
+    } else {
+        (true, None)
+    }
+}
+
+/// Sensitivity and disabled-reason subtitle for `SpaceBehavior` (docs/spec/linux.md §10.2).
+/// Enabled iff `layout <= 1` (Standard / ETen Zhuyin; disabled on Shuangpin `2` and Hanyu Pinyin `3`).
+fn space_behavior_state(layout: u8) -> (bool, Option<&'static str>) {
+    if layout >= 2 {
+        (false, Some(SPACE_BEHAVIOR_DISABLED_LAYOUT))
+    } else {
+        (true, None)
+    }
+}
+
+fn apply_ctrl_punct_state(row: &adw::ActionRow, key_scheme: u8) {
+    let (sensitive, subtitle) = ctrl_punct_state(key_scheme);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
+}
+
+fn apply_space_behavior_state(row: &adw::ComboRow, layout: u8) {
+    let (sensitive, subtitle) = space_behavior_state(layout);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
+}
+
+/// Sensitivity and disabled-reason subtitle for `BrowserFirstSyllable` (docs/spec/linux.md §10.2).
+/// Enabled iff `layout <= 1 && prediction`; `layout >= 2` takes precedence over `!prediction`.
+fn browser_first_syllable_state(layout: u8, prediction: bool) -> (bool, Option<&'static str>) {
+    if layout >= 2 {
+        (false, Some(BROWSER_FIRST_SYLLABLE_DISABLED_LAYOUT))
+    } else if !prediction {
+        (false, Some(BROWSER_FIRST_SYLLABLE_DISABLED_PREDICTION))
+    } else {
+        (true, None)
+    }
+}
+
+fn apply_browser_first_syllable_state(row: &adw::ActionRow, layout: u8, prediction: bool) {
+    let (sensitive, subtitle) = browser_first_syllable_state(layout, prediction);
+    row.set_sensitive(sensitive);
+    row.set_subtitle(&esc(subtitle.unwrap_or("")));
+}
+
+/// Fixed zh-TW status line for the learning memory status row (all 6 `LearningStatus` variants; R2).
+fn learning_status_text(st: sf::status::LearningStatus) -> &'static str {
+    match st {
+        sf::status::LearningStatus::Ok => "運作正常",
+        sf::status::LearningStatus::Unavailable => "本次工作階段暫存（無法持久化）",
+        sf::status::LearningStatus::CannotSave => "上次儲存失敗，請檢查本機存取權限",
+        sf::status::LearningStatus::NotReady => "輸入法引擎載入中",
+        sf::status::LearningStatus::NotRunning => "尚未連線到執行中的善解輸入法引擎",
+        sf::status::LearningStatus::UnsafeRuntime => "無法確認執行期狀態（權限或通訊異常）",
+    }
+}
+
+fn sync_copy_btn(btn: &gtk::Button, diag_on: bool, busy: bool) {
+    btn.set_sensitive(diag_on && !busy);
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ImportOutcome {
     Ok,
@@ -191,7 +356,7 @@ fn run_import(path: &Path) -> ImportOutcome {
     }
 }
 
-type Refresh = Box<dyn Fn(&Settings)>;
+type Refresh = Box<dyn Fn(&LoadedSettings)>;
 
 struct Ctx {
     win: adw::PreferencesWindow,
@@ -201,6 +366,14 @@ struct Ctx {
     import_busy: Cell<bool>,
     /// True while the clear-learning confirmation dialog or background clear is in progress.
     clear_busy: Cell<bool>,
+    /// True while fetching diagnostics or displaying the diagnostic preview window (`SEC-02`).
+    diag_busy: Cell<bool>,
+    /// Single-flight coalescing flag for background learning-status probes (`SEC-06`).
+    status_probing: Cell<bool>,
+    /// Set when another learning-status refresh is requested while a probe is in flight (`SEC-06`).
+    status_dirty: Cell<bool>,
+    /// Monotonic generation guarding against out-of-order learning-status updates (`SEC-06`).
+    status_gen: Cell<u64>,
     /// Whether the Double Pinyin `ComboRow` currently offers the `"自訂"` item.
     shuangpin_has_custom: Cell<bool>,
     /// Whether a sanitized custom scheme display name is currently available to show.
@@ -211,6 +384,10 @@ struct Ctx {
     /// Strong reference to the active clear-learning `MessageDialog` until its response handler completes.
     #[allow(deprecated)]
     clear_dialog: RefCell<Option<gtk::MessageDialog>>,
+    /// Strong reference to the active diagnostic preview window until closed (`SEC-02`).
+    diag_dialog: RefCell<Option<gtk::Window>>,
+    /// Top status row on the `選字記憶` page updated asynchronously by `refresh_learning_status`.
+    status_row: RefCell<Option<adw::ActionRow>>,
     refresh: RefCell<Vec<Refresh>>,
     monitor: RefCell<Option<gio::FileMonitor>>,
 }
@@ -251,16 +428,49 @@ impl Ctx {
         }
     }
 
-    fn reload(&self) {
+    fn reload(self: &Rc<Self>) {
         let s = current();
         self.syncing.set(true);
         for r in self.refresh.borrow().iter() {
             r(&s);
         }
         self.syncing.set(false);
+        self.refresh_learning_status();
     }
 
-    fn on_refresh(&self, f: impl Fn(&Settings) + 'static) {
+    /// Single-flight coalesced + generation-guarded off-thread learning-status refresh (`SEC-06`).
+    fn refresh_learning_status(self: &Rc<Self>) {
+        let next_gen = self.status_gen.get().wrapping_add(1);
+        self.status_gen.set(next_gen);
+        if self.status_probing.get() {
+            self.status_dirty.set(true);
+            return;
+        }
+        self.status_probing.set(true);
+        self.status_dirty.set(false);
+        let me = self.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let mut cur_gen = next_gen;
+            loop {
+                let st = gio::spawn_blocking(sf::status::probe_learning_status)
+                    .await
+                    .unwrap_or(sf::status::LearningStatus::UnsafeRuntime);
+                if me.status_gen.get() == cur_gen {
+                    if let Some(row) = me.status_row.borrow().as_ref() {
+                        row.set_subtitle(&esc(learning_status_text(st)));
+                    }
+                }
+                if me.status_dirty.replace(false) {
+                    cur_gen = me.status_gen.get();
+                    continue;
+                }
+                me.status_probing.set(false);
+                break;
+            }
+        });
+    }
+
+    fn on_refresh(&self, f: impl Fn(&LoadedSettings) + 'static) {
         self.refresh.borrow_mut().push(Box::new(f));
     }
 
@@ -270,7 +480,13 @@ impl Ctx {
         row
     }
 
-    fn switch(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, name: &'static str, get: fn(&Settings) -> bool) -> adw::ActionRow {
+    fn switch_with_widget(
+        self: &Rc<Self>,
+        group: &adw::PreferencesGroup,
+        title: &str,
+        name: &'static str,
+        get: fn(&LoadedSettings) -> bool,
+    ) -> (adw::ActionRow, gtk::Switch) {
         let row = Self::row(title);
         let sw = gtk::Switch::new();
         sw.set_valign(gtk::Align::Center);
@@ -278,18 +494,28 @@ impl Ctx {
         row.set_activatable_widget(Some(&sw));
         let me = self.clone();
         sw.connect_active_notify(move |sw| me.save(name, u32::from(sw.is_active())));
-        self.on_refresh(move |s| sw.set_active(get(s)));
+        let sw_r = sw.clone();
+        self.on_refresh(move |s| sw_r.set_active(get(s)));
         group.add(&row);
-        row
+        (row, sw)
+    }
+
+    fn switch(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, name: &'static str, get: fn(&LoadedSettings) -> bool) -> adw::ActionRow {
+        self.switch_with_widget(group, title, name, get).0
     }
 
     /// A choice whose item index is the stored value.
-    fn combo(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, items: &[&str], name: &'static str, get: fn(&Settings) -> u8) -> adw::ComboRow {
+    fn combo(self: &Rc<Self>, group: &adw::PreferencesGroup, title: &str, items: &[&str], name: &'static str, get: fn(&LoadedSettings) -> u8) -> adw::ComboRow {
         let row = adw::ComboRow::new();
         row.set_title(&esc(title));
         row.set_model(Some(&gtk::StringList::new(items)));
         let me = self.clone();
-        row.connect_selected_notify(move |r| me.save(name, r.selected()));
+        row.connect_selected_notify(move |r| {
+            let sel = r.selected();
+            if sel != gtk::INVALID_LIST_POSITION {
+                me.save(name, sel);
+            }
+        });
         let r = row.clone();
         self.on_refresh(move |s| r.set_selected(u32::from(get(s))));
         group.add(&row);
@@ -297,7 +523,7 @@ impl Ctx {
     }
 
     /// One bit of a mask setting; the mask is re-read from the file at the click, so only this bit changes.
-    fn bit(self: &Rc<Self>, title: &str, name: &'static str, bit: u32, get: fn(&Settings) -> u32) -> adw::ActionRow {
+    fn bit(self: &Rc<Self>, title: &str, name: &'static str, bit: u32, get: fn(&LoadedSettings) -> u32) -> adw::ActionRow {
         let row = Self::row(title);
         let cb = gtk::CheckButton::new();
         cb.set_valign(gtk::Align::Center);
@@ -314,14 +540,8 @@ impl Ctx {
     }
 }
 
-/// Greys a row the Linux engine does not use yet.
-fn not_yet(row: &(impl IsA<adw::ActionRow> + IsA<gtk::Widget>)) {
-    row.set_subtitle(&esc(NEXT_VERSION));
-    row.set_sensitive(false);
-}
-
-/// The second level (ⓘ): a flat button opening a popover with the note.
-fn info(row: &impl IsA<adw::ActionRow>, note: &str) {
+/// The second level (ⓘ): a flat button opening a popover with the note, returning its label for dynamic text updates.
+fn info_label(row: &impl IsA<adw::ActionRow>, note: &str) -> gtk::Label {
     let label = gtk::Label::new(Some(note));
     label.set_wrap(true);
     label.set_max_width_chars(40);
@@ -339,6 +559,12 @@ fn info(row: &impl IsA<adw::ActionRow>, note: &str) {
     // ponytail: a tooltip only (gtk4-rs gates `update_property` behind v4_10); what a screen reader announces is unverified.
     b.set_tooltip_text(Some("說明"));
     row.add_suffix(&b);
+    label
+}
+
+/// The second level (ⓘ): a flat button opening a popover with a fixed note.
+fn info(row: &impl IsA<adw::ActionRow>, note: &str) {
+    let _ = info_label(row, note);
 }
 
 fn page(win: &adw::PreferencesWindow, title: &str, icon: &str) -> adw::PreferencesPage {
@@ -366,10 +592,16 @@ fn build(app: &adw::Application) {
         syncing: Cell::new(false),
         import_busy: Cell::new(false),
         clear_busy: Cell::new(false),
+        diag_busy: Cell::new(false),
+        status_probing: Cell::new(false),
+        status_dirty: Cell::new(false),
+        status_gen: Cell::new(0),
         shuangpin_has_custom: Cell::new(false),
         shuangpin_has_name: Cell::new(false),
         chooser: RefCell::new(None),
         clear_dialog: RefCell::new(None),
+        diag_dialog: RefCell::new(None),
+        status_row: RefCell::new(None),
         refresh: RefCell::new(Vec::new()),
         monitor: RefCell::new(None),
     });
@@ -377,7 +609,7 @@ fn build(app: &adw::Application) {
     // 一般
     let p = page(&win, "一般", "preferences-system-symbolic");
     let g = group(&p, "鍵盤");
-    cx.combo(&g, "按鍵習慣", &["Mac", "微軟注音", "新酷音"], ws::VAL_KEY_SCHEME, |s| s.key_scheme);
+    let key_scheme_row = cx.combo(&g, "按鍵習慣", &["Mac", "微軟注音", "新酷音"], ws::VAL_KEY_SCHEME, |s| s.key_scheme);
     let layout_row = cx.combo(&g, "鍵盤排列", LAYOUT_LABELS, ws::VAL_LAYOUT, |s| s.layout);
 
     // 雙拼方案列（僅在 Layout == 2 時顯示；切換 Layout 時立即更新可見性）
@@ -567,7 +799,67 @@ fn build(app: &adw::Application) {
         });
     }
 
-    cx.combo(&g, "標點排列", &["macOS 注音", "小麥注音", "新酷音"], ws::VAL_PUNCT_LAYOUT, |s| s.punct_layout);
+    let r = cx.combo(&g, "標點排列", PUNCT_LAYOUT_LABELS, ws::VAL_PUNCT_LAYOUT, |s| s.punct_layout);
+    info(&r, "拼音／雙拼僅於雙拼與漢語拼音生效（微軟注音習慣除外）；注音排列下依按鍵習慣自動套用 macOS 注音或新酷音標點。");
+    let ctrl_punct_row = cx.switch(&g, "用 Ctrl 打全形標點", ws::VAL_CTRL_PUNCT, |s| s.ctrl_punct);
+    info(&ctrl_punct_row, CTRL_PUNCT_NOTE);
+    {
+        let r = ctrl_punct_row.clone();
+        cx.on_refresh(move |s| apply_ctrl_punct_state(&r, s.key_scheme));
+    }
+    {
+        let me = cx.clone();
+        let cp_row = ctrl_punct_row.clone();
+        key_scheme_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ks) = selected_u8(r) {
+                apply_ctrl_punct_state(&cp_row, ks);
+            }
+        });
+    }
+    let space_behavior_row = cx.combo(&g, "空白鍵", SPACE_BEHAVIOR_LABELS, ws::VAL_SPACE_BEHAVIOR, |s| s.space_behavior);
+    info(&space_behavior_row, SPACE_BEHAVIOR_NOTE);
+    {
+        let r = space_behavior_row.clone();
+        cx.on_refresh(move |s| apply_space_behavior_state(&r, s.layout));
+    }
+    {
+        let me = cx.clone();
+        let sb_row = space_behavior_row.clone();
+        layout_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ly) = selected_u8(r) {
+                apply_space_behavior_state(&sb_row, ly);
+            }
+        });
+    }
+    let shift_enter_row = cx.switch(
+        &g,
+        "Shift + Enter 只確認組字",
+        sf::VAL_SHIFT_ENTER_COMMIT_ONLY,
+        |s| s.extras.shift_enter_commit_only,
+    );
+    let shift_enter_note_label = info_label(&shift_enter_row, SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT);
+    {
+        let lbl = shift_enter_note_label.clone();
+        cx.on_refresh(move |s| lbl.set_text(shift_enter_commit_only_note(s.layout)));
+    }
+    {
+        let me = cx.clone();
+        let lbl = shift_enter_note_label.clone();
+        layout_row.connect_selected_notify(move |r| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ly) = selected_u8(r) {
+                lbl.set_text(shift_enter_commit_only_note(ly));
+            }
+        });
+    }
     let r = cx.switch(&g, "部分符號使用半形", ws::VAL_HALF_PUNCT, |s| s.half_punct);
     info(&r, "開啟後，下方勾選的符號鍵一律直接送出半形（中英混打關著也有效）；原本的全形仍可按 ↓ 選取。");
     let exp = adw::ExpanderRow::new();
@@ -594,8 +886,89 @@ fn build(app: &adw::Application) {
     // 選字
     let p = page(&win, "選字", "input-keyboard-symbolic");
     let g = group(&p, "選字");
-    cx.switch(&g, "即時預測", ws::VAL_PREDICTION, |s| s.prediction);
-    cx.switch(&g, "可省略韻母", ws::VAL_ABBREVIATION, |s| s.abbreviation);
+    let cand_fwd_row = cx.switch(&g, "從游標右側選字", ws::VAL_CANDIDATE_FORWARD, |s| s.candidate_forward);
+    info(&cand_fwd_row, CANDIDATE_FORWARD_NOTE);
+    {
+        let r = cand_fwd_row.clone();
+        cx.on_refresh(move |s| apply_candidate_forward_state(&r, s.key_scheme, s.layout));
+    }
+    {
+        let me = cx.clone();
+        let ks_row = key_scheme_row.clone();
+        let lay_row = layout_row.clone();
+        let cf_row = cand_fwd_row.clone();
+        key_scheme_row.connect_selected_notify(move |_| {
+            if me.syncing.get() {
+                return;
+            }
+            if let (Some(ks), Some(ly)) = (selected_u8(&ks_row), selected_u8(&lay_row)) {
+                apply_candidate_forward_state(&cf_row, ks, ly);
+            }
+        });
+    }
+    {
+        let me = cx.clone();
+        let ks_row = key_scheme_row.clone();
+        let lay_row = layout_row.clone();
+        let cf_row = cand_fwd_row.clone();
+        layout_row.connect_selected_notify(move |_| {
+            if me.syncing.get() {
+                return;
+            }
+            if let (Some(ks), Some(ly)) = (selected_u8(&ks_row), selected_u8(&lay_row)) {
+                apply_candidate_forward_state(&cf_row, ks, ly);
+            }
+        });
+    }
+    let (_pred_row, pred_sw) = cx.switch_with_widget(&g, "即時預測", ws::VAL_PREDICTION, |s| s.prediction);
+    let browser_first_row = cx.switch(
+        &g,
+        "在瀏覽器裡，第一個字不顯示預測",
+        ws::VAL_BROWSER_FIRST_SYLLABLE,
+        |s| s.browser_first_syllable,
+    );
+    info(&browser_first_row, BROWSER_FIRST_SYLLABLE_NOTE);
+    {
+        let r = browser_first_row.clone();
+        cx.on_refresh(move |s| apply_browser_first_syllable_state(&r, s.layout, s.prediction));
+    }
+    {
+        let me = cx.clone();
+        let lay_row = layout_row.clone();
+        let p_sw = pred_sw.clone();
+        let bf_row = browser_first_row.clone();
+        layout_row.connect_selected_notify(move |_| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ly) = selected_u8(&lay_row) {
+                apply_browser_first_syllable_state(&bf_row, ly, p_sw.is_active());
+            }
+        });
+    }
+    {
+        let me = cx.clone();
+        let lay_row = layout_row.clone();
+        let bf_row = browser_first_row.clone();
+        pred_sw.connect_active_notify(move |sw| {
+            if me.syncing.get() {
+                return;
+            }
+            if let Some(ly) = selected_u8(&lay_row) {
+                apply_browser_first_syllable_state(&bf_row, ly, sw.is_active());
+            }
+        });
+    }
+    let abbr_row = cx.switch(&g, "可省略韻母", ws::VAL_ABBREVIATION, |s| s.abbreviation);
+    info(&abbr_row, ABBREVIATION_NOTE);
+    let try_row = Ctx::row("試打");
+    let try_entry = gtk::Entry::new();
+    try_entry.set_placeholder_text(Some("在這裡試打"));
+    try_entry.set_valign(gtk::Align::Center);
+    try_entry.set_width_chars(20);
+    try_row.add_suffix(&try_entry);
+    try_row.set_activatable_widget(Some(&try_entry));
+    g.add(&try_row);
     let r = cx.switch(&g, "中英混打（實驗）", ws::VAL_ENGLISH, |s| s.english);
     info(&r, "打英文不用切換輸入法：打的字不可能是注音時直接變成英文，留在組字區；按空白才發現音節不存在（例如 so）也一樣，那一種要用 Backspace 修，不能按 Esc 變回注音；數字列的鍵也會打出數字（例如 2026年、3.14）。");
     let r = cx.switch(&g, "未完成音節顯示原始按鍵", ws::VAL_ENGLISH_RAW_PREEDIT, |s| s.english_raw_preedit);
@@ -610,7 +983,10 @@ fn build(app: &adw::Application) {
     info(&r, "fcitx5 只認右邊的 Shift；GNOME 上中英提示顯示在頂列。");
     let r = cx.combo(&g, "用哪一側的 Shift", &["左右都可", "只有右邊", "只有左邊"], ws::VAL_SHIFT_SIDE, |s| s.shift_side);
     info(&r, "fcitx5 只認右邊的 Shift，選「只有左邊」在 fcitx5 下不會觸發切換。");
-    not_yet(&cx.switch(&g, "中英文之間自動加空格", ws::VAL_CJK_SPACING, |s| s.cjk_spacing));
+    let r = cx.switch(&g, "中英文之間自動加空格", ws::VAL_CJK_SPACING, |s| s.cjk_spacing);
+    info(&r, CJK_SPACING_NOTE);
+    let r = cx.switch(&g, "簡體中文輸出", ws::VAL_SIMPLIFIED_OUTPUT, |s| s.simplified_output);
+    info(&r, SIMPLIFIED_OUTPUT_NOTE);
     cx.switch(&g, "避免把敏感字詞排在前面", ws::VAL_DEMOTE_SENSITIVE, |s| s.demote_sensitive);
     cx.switch(&g, "語意校正", ws::VAL_RERANK, |s| s.rerank);
     cx.combo(&g, "強度", &["保守", "標準", "積極"], ws::VAL_RERANK_LEVEL, |s| s.rerank_level);
@@ -623,6 +999,7 @@ fn build(app: &adw::Application) {
     cx.switch(&g, "醫學與藥品詞", ws::VAL_PACK_MEDICAL, |s| s.pack_medical);
     cx.switch(&g, "法律與法規詞", ws::VAL_PACK_LEGAL, |s| s.pack_legal);
     cx.switch(&g, "命理與占星詞", ws::VAL_PACK_ASTRO, |s| s.pack_astro);
+    cx.switch(&g, "動畫迷因台詞", ws::VAL_PACK_ACGMEME, |s| s.pack_acgmeme);
     let g = group(&p, "模糊輸入");
     for (bit, title) in ["ㄣ／ㄥ", "ㄓ／ㄗ", "ㄔ／ㄘ", "ㄕ／ㄙ"].into_iter().enumerate() {
         g.add(&cx.bit(title, ws::VAL_FUZZY_FLAGS, bit as u32, |s| s.fuzzy_flags));
@@ -641,9 +1018,14 @@ fn build(app: &adw::Application) {
     let g = group(&p, "外觀");
     cx.combo(&g, "候選窗方向", &["橫排", "直排"], ws::VAL_CANDIDATE_VERTICAL, |s| u8::from(s.candidate_vertical));
 
-    // 選字記憶: online IPC (`ibus.sock` / `engine.sock`) or hardened offline clear (LINUX-W2-CLEAR-FCITX §3.1).
+    // 選字記憶: read-only status probe (`status`) + online IPC / hardened offline clear (`clear`).
     let p = page(&win, "選字記憶", "user-trash-symbolic");
     let g = group(&p, "選字記憶");
+    let status_row = Ctx::row("狀態");
+    status_row.set_subtitle(&esc("檢查中…"));
+    info(&status_row, LEARNING_STATUS_NOTE);
+    g.add(&status_row);
+    cx.status_row.replace(Some(status_row));
     let r = Ctx::row("清除選字記憶…");
     let b = gtk::Button::with_label("清除");
     b.set_valign(gtk::Align::Center);
@@ -698,6 +1080,7 @@ fn build(app: &adw::Application) {
                         _ => MSG_CLEAR_FAIL,
                     };
                     me_bg.win.add_toast(adw::Toast::new(msg));
+                    me_bg.refresh_learning_status();
                 });
             });
             dlg.present();
@@ -705,10 +1088,187 @@ fn build(app: &adw::Application) {
     }
     g.add(&r);
 
-    // 診斷: only the engine's switch (no Linux diagnostics viewer).
+    // 診斷: toggle + modal diagnostic preview and `clear_gen`-verified clipboard copy (`SEC-02`, `SEC-03`).
     let p = page(&win, "診斷", "utilities-system-monitor-symbolic");
     let g = group(&p, "診斷");
-    cx.switch(&g, "記錄偶發問題的診斷資料", ws::VAL_DIAG_LOG, |s| s.diag_log);
+    let (diag_row, diag_sw) = cx.switch_with_widget(&g, "記錄偶發問題的診斷資料", ws::VAL_DIAG_LOG, |s| s.diag_log);
+    info(&diag_row, DIAG_LOG_NOTE);
+    let copy_row = Ctx::row("複製診斷紀錄…");
+    let copy_btn = gtk::Button::with_label("複製…");
+    copy_btn.set_valign(gtk::Align::Center);
+    copy_row.add_suffix(&copy_btn);
+    g.add(&copy_row);
+    {
+        let me = cx.clone();
+        let btn = copy_btn.clone();
+        cx.on_refresh(move |s| sync_copy_btn(&btn, s.diag_log, me.diag_busy.get()));
+    }
+    {
+        let me = cx.clone();
+        let btn = copy_btn.clone();
+        diag_sw.connect_active_notify(move |sw| sync_copy_btn(&btn, sw.is_active(), me.diag_busy.get()));
+    }
+    {
+        let me = cx.clone();
+        let btn = copy_btn.clone();
+        let d_sw = diag_sw.clone();
+        copy_btn.connect_clicked(move |_| {
+            if me.diag_busy.get() || !d_sw.is_active() {
+                return;
+            }
+            me.diag_busy.set(true);
+            sync_copy_btn(&btn, d_sw.is_active(), true);
+            let me_bg = me.clone();
+            let btn_bg = btn.clone();
+            let d_sw_bg = d_sw.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let res = gio::spawn_blocking(sf::diag::fetch_diag).await;
+                let snapshot = match res {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(sf::diag::DiagError::Empty)) => {
+                        me_bg.diag_busy.set(false);
+                        sync_copy_btn(&btn_bg, d_sw_bg.is_active(), false);
+                        me_bg.win.add_toast(adw::Toast::new(MSG_DIAG_EMPTY));
+                        return;
+                    }
+                    Ok(Err(sf::diag::DiagError::NoLiveEngine)) => {
+                        me_bg.diag_busy.set(false);
+                        sync_copy_btn(&btn_bg, d_sw_bg.is_active(), false);
+                        me_bg.win.add_toast(adw::Toast::new(MSG_DIAG_NO_ENGINE));
+                        return;
+                    }
+                    _ => {
+                        me_bg.diag_busy.set(false);
+                        sync_copy_btn(&btn_bg, d_sw_bg.is_active(), false);
+                        me_bg.win.add_toast(adw::Toast::new(MSG_DIAG_READ_FAIL));
+                        return;
+                    }
+                };
+
+                let dlg = gtk::Window::builder()
+                    .transient_for(&me_bg.win)
+                    .modal(true)
+                    .destroy_with_parent(true)
+                    .title("診斷紀錄預覽")
+                    .default_width(520)
+                    .default_height(360)
+                    .build();
+                let vbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+                vbox.set_margin_top(12);
+                vbox.set_margin_bottom(12);
+                vbox.set_margin_start(12);
+                vbox.set_margin_end(12);
+
+                let scroller = gtk::ScrolledWindow::new();
+                scroller.set_vexpand(true);
+                scroller.set_hexpand(true);
+                scroller.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+
+                let label = gtk::Label::new(None);
+                label.set_use_markup(false);
+                label.set_text(&snapshot.text);
+                label.set_selectable(false);
+                label.set_wrap(false);
+                label.set_xalign(0.0);
+                label.set_yalign(0.0);
+                label.add_css_class("monospace");
+                label.set_margin_top(6);
+                label.set_margin_bottom(6);
+                label.set_margin_start(6);
+                label.set_margin_end(6);
+                scroller.set_child(Some(&label));
+                vbox.append(&scroller);
+
+                let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                actions.set_halign(gtk::Align::End);
+                let cancel_btn = gtk::Button::with_label("取消");
+                let confirm_copy_btn = gtk::Button::with_label("複製");
+                confirm_copy_btn.add_css_class("suggested-action");
+                actions.append(&cancel_btn);
+                actions.append(&confirm_copy_btn);
+                vbox.append(&actions);
+                dlg.set_child(Some(&vbox));
+
+                let cancelled = Rc::new(Cell::new(false));
+                let copying = Rc::new(Cell::new(false));
+
+                let key_ctl = gtk::EventControllerKey::new();
+                {
+                    let dlg_esc = dlg.clone();
+                    key_ctl.connect_key_pressed(move |_, key, _, _| {
+                        if key == gtk::gdk::Key::Escape {
+                            dlg_esc.close();
+                            glib::Propagation::Stop
+                        } else {
+                            glib::Propagation::Proceed
+                        }
+                    });
+                }
+                dlg.add_controller(key_ctl);
+
+                {
+                    let me_close = me_bg.clone();
+                    let btn_close = btn_bg.clone();
+                    let sw_close = d_sw_bg.clone();
+                    let cancelled_close = cancelled.clone();
+                    dlg.connect_close_request(move |_| {
+                        cancelled_close.set(true);
+                        me_close.diag_dialog.replace(None);
+                        me_close.diag_busy.set(false);
+                        sync_copy_btn(&btn_close, sw_close.is_active(), false);
+                        glib::Propagation::Proceed
+                    });
+                }
+
+                {
+                    let dlg_cancel = dlg.clone();
+                    cancel_btn.connect_clicked(move |_| dlg_cancel.close());
+                }
+
+                {
+                    let me_copy = me_bg.clone();
+                    let dlg_copy = dlg.clone();
+                    let cancelled_copy = cancelled.clone();
+                    let copying_copy = copying.clone();
+                    let expected_tokens = snapshot.tokens;
+                    let preview_text = Rc::new(snapshot.text);
+                    confirm_copy_btn.connect_clicked(move |b| {
+                        if copying_copy.replace(true) {
+                            return;
+                        }
+                        b.set_sensitive(false);
+                        let me_v = me_copy.clone();
+                        let dlg_v = dlg_copy.clone();
+                        let cancelled_v = cancelled_copy.clone();
+                        let text_v = preview_text.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            let res = gio::spawn_blocking(move || sf::diag::verify_diag_unchanged(&expected_tokens)).await;
+                            if cancelled_v.get() {
+                                return;
+                            }
+                            let msg = match res {
+                                Ok(Ok(true)) => {
+                                    if let Some(display) = gtk::gdk::Display::default() {
+                                        display.clipboard().set_text(&text_v);
+                                        MSG_DIAG_COPIED
+                                    } else {
+                                        MSG_DIAG_CLIPBOARD_FAIL
+                                    }
+                                }
+                                Ok(Ok(false)) => MSG_DIAG_CHANGED,
+                                _ => MSG_DIAG_VERIFY_FAIL,
+                            };
+                            dlg_v.close();
+                            me_v.win.add_toast(adw::Toast::new(msg));
+                        });
+                    });
+                }
+
+                me_bg.diag_dialog.replace(Some(dlg.clone()));
+                dlg.present();
+            });
+        });
+    }
 
     // 關於: no update check (the package manager updates Linux).
     let p = page(&win, "關於", "help-about-symbolic");
@@ -759,22 +1319,67 @@ mod tests {
             (ws::VAL_KEY_SCHEME, 3),
             (ws::VAL_LAYOUT, LAYOUT_LABELS.len() as u32),
             (ws::VAL_SHUANGPIN_SCHEME, SHUANGPIN_ALL_LABELS.len() as u32),
-            (ws::VAL_PUNCT_LAYOUT, 3),
+            (ws::VAL_PUNCT_LAYOUT, PUNCT_LAYOUT_LABELS.len() as u32),
+            (ws::VAL_CTRL_PUNCT, 2),
+            (ws::VAL_SPACE_BEHAVIOR, u32::from(ws::SPACE_BEHAVIOR_MAX) + 1),
+            (sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 2),
             (ws::VAL_PROFILE_MODE, 3),
             (ws::VAL_SHIFT_SIDE, 3),
             (ws::VAL_RERANK_LEVEL, 3),
             (ws::VAL_CANDIDATE_VERTICAL, 2),
+            (ws::VAL_CANDIDATE_FORWARD, 2),
+            (ws::VAL_BROWSER_FIRST_SYLLABLE, 2),
             (ws::VAL_ENGLISH_RAW_PREEDIT, 2),
+            (ws::VAL_CJK_SPACING, 2),
+            (ws::VAL_SIMPLIFIED_OUTPUT, 2),
             (ws::VAL_PACK_MEDICAL, 2),
             (ws::VAL_PACK_LEGAL, 2),
             (ws::VAL_PACK_ASTRO, 2),
+            (ws::VAL_PACK_ACGMEME, 2),
         ] {
             assert!(sf::valid(name, n - 1) && !sf::valid(name, n), "{name}");
         }
+        assert!(!CJK_SPACING_NOTE.is_empty());
+        assert!(!SIMPLIFIED_OUTPUT_NOTE.is_empty());
+        assert!(SIMPLIFIED_OUTPUT_NOTE.contains("Ctrl+Alt+G"));
+        assert!(!BROWSER_FIRST_SYLLABLE_NOTE.is_empty());
+        assert!(!BROWSER_FIRST_SYLLABLE_DISABLED_LAYOUT.is_empty());
+        assert!(!BROWSER_FIRST_SYLLABLE_DISABLED_PREDICTION.is_empty());
+        assert!(!ABBREVIATION_NOTE.is_empty());
+        assert!(!LEARNING_STATUS_NOTE.is_empty());
+        assert!(!DIAG_LOG_NOTE.is_empty());
+        let notes = [
+            BROWSER_FIRST_SYLLABLE_NOTE,
+            ABBREVIATION_NOTE,
+            LEARNING_STATUS_NOTE,
+            DIAG_LOG_NOTE,
+            SIMPLIFIED_OUTPUT_NOTE,
+        ];
+        for i in 0..notes.len() {
+            for j in (i + 1)..notes.len() {
+                assert_ne!(notes[i], notes[j], "notes {i} and {j} must be distinct");
+            }
+        }
+        assert!(
+            sf::valid(ws::VAL_BROWSER_FIRST_SYLLABLE, 0)
+                && sf::valid(ws::VAL_BROWSER_FIRST_SYLLABLE, 1)
+                && !sf::valid(ws::VAL_BROWSER_FIRST_SYLLABLE, 2)
+        );
+        assert!(!CTRL_PUNCT_NOTE.is_empty());
+        assert!(!CTRL_PUNCT_DISABLED_MS.is_empty());
+        assert!(!SPACE_BEHAVIOR_NOTE.is_empty());
+        assert!(!SPACE_BEHAVIOR_DISABLED_LAYOUT.is_empty());
+        assert!(sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 0) && sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 1) && !sf::valid(sf::VAL_SHIFT_ENTER_COMMIT_ONLY, 2));
+        assert!(!SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT.is_empty());
+        assert!(!SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN.is_empty());
+        assert_ne!(SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT, SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN);
+        assert_eq!(SPACE_BEHAVIOR_LABELS.len(), usize::from(ws::SPACE_BEHAVIOR_MAX) + 1);
+        assert_eq!(SPACE_BEHAVIOR_LABELS, &["選字（原有規則）", "句尾送出並加空格", "插入空格"]);
         assert!(sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, 0) && sf::valid(ws::VAL_SHUANGPIN_CUSTOM_GEN, u32::MAX));
         assert_eq!(LAYOUT_LABELS[2], "雙拼");
         assert_eq!(SHUANGPIN_BUILTIN_LABELS, &["微軟雙拼", "國標雙拼"]);
         assert_eq!(SHUANGPIN_ALL_LABELS, &["微軟雙拼", "國標雙拼", "自訂"]);
+        assert_eq!(PUNCT_LAYOUT_LABELS[3], "拼音／雙拼");
         for (bit, _) in ws::HALF_PUNCT_ITEMS {
             assert!(sf::valid(ws::VAL_HALF_PUNCT_MASK, 1 << bit));
         }
@@ -802,6 +1407,95 @@ mod tests {
         assert_eq!(shuangpin_value_from_selection(2, false), None);
         assert_eq!(shuangpin_value_from_selection(2, true), Some(2));
         assert_eq!(shuangpin_value_from_selection(3, true), None);
+    }
+
+    #[test]
+    fn candidate_forward_sensitivity_matrix() {
+        for v in 0u8..=u8::MAX {
+            assert_eq!(combo_selected_u8(u32::from(v)), Some(v));
+        }
+        assert_eq!(combo_selected_u8(256), None);
+        assert_eq!(combo_selected_u8(u32::MAX - 1), None);
+        assert_eq!(combo_selected_u8(gtk::INVALID_LIST_POSITION), None);
+
+        assert!(!CANDIDATE_FORWARD_NOTE.is_empty());
+        assert!(!CANDIDATE_FORWARD_DISABLED_LAYOUT.is_empty());
+        assert!(!CANDIDATE_FORWARD_DISABLED_MS.is_empty());
+        assert_ne!(CANDIDATE_FORWARD_NOTE, CANDIDATE_FORWARD_DISABLED_LAYOUT);
+        assert_ne!(CANDIDATE_FORWARD_NOTE, CANDIDATE_FORWARD_DISABLED_MS);
+        assert_ne!(CANDIDATE_FORWARD_DISABLED_LAYOUT, CANDIDATE_FORWARD_DISABLED_MS);
+
+        for ks in [0u8, 1, 2, 3, u8::MAX] {
+            for ly in [0u8, 1, 2, 3, 4, u8::MAX] {
+                let expected = if ly >= 2 {
+                    (false, Some(CANDIDATE_FORWARD_DISABLED_LAYOUT))
+                } else if ks == 1 {
+                    (false, Some(CANDIDATE_FORWARD_DISABLED_MS))
+                } else {
+                    (true, None)
+                };
+                assert_eq!(candidate_forward_state(ks, ly), expected, "ks={ks} ly={ly}");
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_punct_and_space_behavior_sensitivity_matrices() {
+        assert_eq!(combo_selected_u8(gtk::INVALID_LIST_POSITION), None);
+        assert!(!CTRL_PUNCT_NOTE.is_empty());
+        assert!(!CTRL_PUNCT_DISABLED_MS.is_empty());
+        assert_ne!(CTRL_PUNCT_NOTE, CTRL_PUNCT_DISABLED_MS);
+        assert!(!SPACE_BEHAVIOR_NOTE.is_empty());
+        assert!(!SPACE_BEHAVIOR_DISABLED_LAYOUT.is_empty());
+        assert_ne!(SPACE_BEHAVIOR_NOTE, SPACE_BEHAVIOR_DISABLED_LAYOUT);
+        assert!(!SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT.is_empty());
+        assert!(!SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN.is_empty());
+        assert_ne!(SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT, SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN);
+
+        for ks in 0u8..=u8::MAX {
+            let expected = if ks == 1 { (false, Some(CTRL_PUNCT_DISABLED_MS)) } else { (true, None) };
+            assert_eq!(ctrl_punct_state(ks), expected, "ks={ks}");
+        }
+        for ly in 0u8..=u8::MAX {
+            let expected = if ly >= 2 { (false, Some(SPACE_BEHAVIOR_DISABLED_LAYOUT)) } else { (true, None) };
+            assert_eq!(space_behavior_state(ly), expected, "ly={ly}");
+        }
+        for ly in 0u8..=u8::MAX {
+            let expected = if ly == 3 { SHIFT_ENTER_COMMIT_ONLY_NOTE_PINYIN } else { SHIFT_ENTER_COMMIT_ONLY_NOTE_DEFAULT };
+            assert_eq!(shift_enter_commit_only_note(ly), expected, "ly={ly}");
+        }
+    }
+
+    #[test]
+    fn browser_first_syllable_sensitivity_matrix_and_learning_status_texts() {
+        for ly in 0u8..=u8::MAX {
+            for pred in [false, true] {
+                let expected = if ly >= 2 {
+                    (false, Some(BROWSER_FIRST_SYLLABLE_DISABLED_LAYOUT))
+                } else if !pred {
+                    (false, Some(BROWSER_FIRST_SYLLABLE_DISABLED_PREDICTION))
+                } else {
+                    (true, None)
+                };
+                assert_eq!(browser_first_syllable_state(ly, pred), expected, "ly={ly} pred={pred}");
+            }
+        }
+
+        let statuses = [
+            sf::status::LearningStatus::Ok,
+            sf::status::LearningStatus::Unavailable,
+            sf::status::LearningStatus::CannotSave,
+            sf::status::LearningStatus::NotReady,
+            sf::status::LearningStatus::NotRunning,
+            sf::status::LearningStatus::UnsafeRuntime,
+        ];
+        let texts: Vec<&str> = statuses.iter().map(|&s| learning_status_text(s)).collect();
+        for (i, t) in texts.iter().enumerate() {
+            assert!(!t.is_empty(), "status {i} text must not be empty");
+            for j in (i + 1)..texts.len() {
+                assert_ne!(texts[i], texts[j], "status {i} and {j} texts must be distinct");
+            }
+        }
     }
 
     #[test]

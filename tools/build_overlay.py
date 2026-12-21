@@ -306,7 +306,7 @@ def build(moedict_readings=False, reading_report=None, lexgap=None):
     overlay_words = {r.split("\t")[1] for r in rows}
     assert not overlay_words & words                # 疊加層和基底的詞表交集必須是 0（手動詞由 manual_rows 自己檢查）
     rows += colloq_rows(rows)
-    rows += tail_rows(words | overlay_words, length_scores(base), syllables, fixed=fixed_pairs(base))
+    rows += tail_rows(words | overlay_words, length_scores(base), syllables, fixed=fixed_pairs(base), refill_path=REFILL, earlier=list(rows))
     if pick:
         print(f"--moedict-readings: {len(kept_old)} words keep their reading because readings.py marks them CHECK or GAP"
               + (f" (listed in {reading_report})" if reading_report else " (give --reading-report to list them)"))
@@ -397,7 +397,7 @@ def rebuild_tails(out=OUT, refilter=False, supplement=None):
     會呼叫 build_counts.load_conv() 與 moe_titles()，需要 OpenCC 表、tw-clean 表（或 SHANJIE_TW_CLEAN=off，見 docs/spec/models.md §9.8）與 SHANJIE_MOEDICT，缺了就中止。"""
     with open(out, encoding="utf-8") as f:
         lines = f.readlines()
-    kept = [l for l in lines if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq", *([SUPPLEMENT_SRC] if supplement else []))]
+    kept = [l for l in lines if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", *REFILL_TAGS, "colloq", *([SUPPLEMENT_SRC] if supplement else []))]
     base = ime.Lexicon(BASE)
     words, syllables = set(base.by_word), base_syllables(base)
     kept, _ = prune(kept, drop_list(words).get)     # 清單是 repo 裡的檔，不必有 dump：改了清單用 --tails-only 就生效
@@ -406,8 +406,10 @@ def rebuild_tails(out=OUT, refilter=False, supplement=None):
         kept, gone = prune(kept, lambda w: phrase_twin(w, phrase, words, moe, keep))
         print(f"--refilter: {len(gone)} rows of {len({g.split(chr(9))[0] for g in gone})} words are whole-word Simplified forms of a base word")
     if supplement:
-        kept += supplement([l for l in lines if l.rstrip("\n").split("\t")[3] != SUPPLEMENT_SRC])   # 萌典補詞列算進已提交的疊加層：補詞段按詞、按 fold 都不再為它們產生列
-    return kept + colloq_rows(kept) + tail_rows(words | {l.split("\t")[1] for l in kept}, length_scores(base), syllables, fixed=fixed_pairs(base))
+        kept += supplement([l for l in lines if l.rstrip("\n").split("\t")[3] not in (SUPPLEMENT_SRC, *REFILL_TAGS)])   # 萌典補詞列算進已提交的疊加層：補詞段按詞、按 fold 都不再為它們產生列；舊的補讀音列不算（會重產，算進去會擋掉它要的來源詞）
+    colloq = colloq_rows(kept)
+    return kept + colloq + tail_rows(words | {l.split("\t")[1] for l in kept}, length_scores(base), syllables, fixed=fixed_pairs(base),
+                                     refill_path=REFILL, earlier=kept + colloq)
 
 
 def colloq_rows(rows, table=None, penalty=None):
@@ -444,9 +446,11 @@ def fixed_pairs(base, sandhi=SANDHI_ADD):
     return pairs
 
 
-def tail_rows(taken, scores, syllables, manual=MANUAL, slang=SLANG, fixed=None):
-    """overlay-add.tsv 的檔尾：手動詞（manual），再接網路用語（slang，檔案存在才有）。網路用語也不能是名單層、任何 *-add.tsv 詞包或手動詞的詞。
-    fixed＝fixed_pairs(base)：手動詞可以是基底詞（補讀音），只要它不在詞包、名單層，產生的（讀音, 詞）也都不在 fixed；空集合時手動詞照舊不能是基底詞。"""
+def tail_rows(taken, scores, syllables, manual=MANUAL, slang=SLANG, fixed=None, refill_path=None, earlier=()):
+    """overlay-add.tsv 的檔尾：手動詞（manual），再接網路用語（slang，檔案存在才有），最後接補讀音表（refill，給了 refill_path 而且檔案存在才有）。
+    網路用語也不能是名單層、任何 *-add.tsv 詞包或手動詞的詞。
+    fixed＝fixed_pairs(base)：手動詞可以是基底詞（補讀音），只要它不在詞包、名單層，產生的（讀音, 詞）也都不在 fixed；空集合時手動詞照舊不能是基底詞。
+    earlier：檔尾之前的疊加層列（產生的列與 colloq 列）；補讀音表用它和手動詞、網路用語的列找孿生列的來源、檢查重複。"""
     layers = other_layers()   # 名單層與每一個 *-add.tsv 詞包：同詞同讀音和它們重複，引擎整個載入失敗
     taken = taken | layers
     fixed, refill = fixed or {}, {}
@@ -456,6 +460,109 @@ def tail_rows(taken, scores, syllables, manual=MANUAL, slang=SLANG, fixed=None):
     rows = manual_rows(taken, scores, syllables, manual, refill=refill, fixed=fixed)
     if os.path.exists(slang):
         rows += slang_behind(manual_rows(taken | {r.split("\t")[1] for r in rows}, scores, syllables, slang, "slang"), boosted_words(slang))
+    if refill_path and os.path.exists(refill_path):
+        rows += refill_rows(refill_path, fixed, [*earlier, *rows], syllables, layers, names_words())
+    return rows
+
+
+# docs/spec/lexicon-and-packs.md §2.15（補讀音表）：data/lexicon/reading-refill.tsv 產生的列一律標這個標籤、接在 overlay-add.tsv 最後；
+# rebuild_tails 重建時先丟掉再重產，所以重建兩次逐位元組相同。
+REFILL = os.path.join(ROOT, "data", "lexicon", "reading-refill.tsv")
+REFILL_TAG = "refill"            # 詞庫已有的字的補讀音與孿生列：注音預測列不列這個讀音（docs/spec/prediction.md §2.6，核心 lm.rs PredExcl）
+REFILL_PRED_TAG = "refill-pred"  # 詞庫原本沒有的字：預測列照常列
+REFILL_TAGS = (REFILL_TAG, REFILL_PRED_TAG)
+# 補的次要讀音的分數上限：基底「未計數的次讀音」的既有值（和 ㄏㄜˋ、血 ㄒㄩㄝˋ 都是 −6.800000），讀音項把它當底分次讀音（core/src/reading.rs is_floor）。
+REFILL_SECONDARY = -6.8
+# 詞庫裡完全沒有的字：基底單字分數的眾數（未觀測單字那一級）。
+REFILL_NEW_CHAR = -7.90389321
+REFILL_KINDS = {"char": ("primary", "secondary", "reject", "held"), "twin": ("twin",)}   # held：讀音有依據，這一版被解碼閘門擋下（依據寫 閘門:<代號>）
+REFILL_HAN = re.compile("^[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0003ffff]+$")   # 補讀音表收擴充區的字（判決紀錄會有，例如 reject 的古字）
+
+
+# 第 7 欄「分數上限」（§2.15 擠位保護）：空白，或負的小數（`tools/reading_refill_audit.py pushcap` 照抄的既有項目分數）；只給 primary、secondary。
+REFILL_CAP = re.compile(r"^-[0-9]+\.[0-9]+$")
+
+
+def read_refill(path):
+    """reading-refill.tsv（docs/spec/lexicon-and-packs.md §2.15）→ [(行號, 種類, 字或詞, 音節 list, 政策, 分數上限 float 或 None)]，照檔案順序；
+    # 開頭與空行略過。格式不符就中止並指出行號：欄數、種類、政策、乾淨欄（twin 必須是 no）、依據不能空、字詞是漢字、char 一個字、音節數等於字數、
+    上限欄空白或負小數（只給 primary、secondary、twin）。tools/build_names.py 的名單層孿生列也用這一支（同一份檔、同一套規則）。"""
+    out = []
+    with open(path, encoding="utf-8-sig") as f:
+        lines = f.read().splitlines()
+    for n, line in enumerate(lines, 1):
+        if line.startswith("#") or not line.strip():
+            continue
+        p = line.split("\t")
+        ok = (len(p) == 7 and p[0] in REFILL_KINDS and p[3] in REFILL_KINDS[p[0]] and p[4] in ("yes", "no") and bool(p[5].strip())
+              and bool(REFILL_HAN.match(p[1])) and (len(p[1]) == 1) == (p[0] == "char") and not (p[0] == "twin" and p[4] == "yes")
+              and (p[6] == "" or (p[3] in ("primary", "secondary", "twin") and REFILL_CAP.match(p[6]) is not None)))
+        syls = p[2].split(" ") if ok else []
+        if not ok or len(syls) != len(p[1]):
+            raise SystemExit(f"{path}:{n}: bad refill row")
+        cap = float(p[6]) if p[6] else None
+        if cap is not None and not math.isfinite(cap):
+            raise SystemExit(f"{path}:{n}: the score cap {p[6]} is not a finite number")
+        out.append((n, p[0], p[1], syls, p[3], cap))
+    return out
+
+
+def twin_source(readings, syls):
+    """孿生列的來源分數（§2.15）：這個詞同字數的現有讀音裡，和新讀音不同的位置最少的那些讀音的最高分（只差一個位置時就是那些讀音；
+    W1 的辭典讀音與 W2 的多位置替換可能差兩個以上）。readings＝{讀音（以 - 連）: 分數}；沒有同字數的讀音或新讀音已經有了就回 None。"""
+    dist = {r: sum(a != b for a, b in zip(r.split("-"), syls)) for r in readings if len(r.split("-")) == len(syls)}
+    if not dist or 0 in dist.values():
+        return None
+    low = min(dist.values())
+    return max(readings[r] for r, d in dist.items() if d == low)
+
+
+def refill_rows(path, fixed, earlier, syllables, layers, names):
+    """reading-refill.tsv（種類、字或詞、讀音、政策、乾淨、依據、分數上限；# 開頭與空行略過）→ 補讀音的疊加層列，照檔案順序；不符就中止並指出行號。
+    標籤：既有字（primary、secondary）與 twin 是 REFILL_TAG（注音預測列不列）；詞庫原本沒有的字是 REFILL_PRED_TAG（預測列照常列）。兩種都不讓字詞變成疊加層詞。
+    char（單字）：primary 取這個字現有的最高單字分數，secondary 取 min(REFILL_SECONDARY, 那個分數)，詞庫沒有這個字時取 REFILL_NEW_CHAR，分數上限欄有值時再取 min；
+    reject（判為古音、生僻或錯音）與 held（讀音有依據、被解碼閘門擋下）不產生列，只留紀錄。
+    twin（多字詞的另一個讀音，乾淨欄必須是 no）：詞必須已在 fixed（基底、sandhi-add.tsv）或 earlier；分數＝twin_source（和新讀音不同的位置最少的現有讀音的最高分），
+    分數上限欄有值時再取 min；詞在名單層時這裡不產生（tools/build_names.py 寫），在詞包就中止。
+    讀音的每個音節都要是基底已有的音節；產生的（讀音, 詞）（含「一」「不」的變調列）不能已在 fixed 或 earlier，也不能重複。"""
+    have = collections.defaultdict(dict)        # 詞 → {讀音（以 - 連）: 最高分}
+    for (reading, w), sc in fixed.items():
+        have[w][reading] = max(sc, have[w].get(reading, sc))
+    for line in earlier:
+        reading, w, sc = line.split("\t")[:3]
+        have[w][reading] = max(float(sc), have[w].get(reading, float(sc)))
+    rows, seen = [], set()
+    for n, kind, w, syls, policy, cap in read_refill(path):
+        new = [s for s in syls if s not in syllables]
+        if new:
+            raise SystemExit(f"{path}:{n}: {w!r} has syllables the base lacks ({' '.join(new)}); new syllables are not refilled here")
+        if policy in ("reject", "held"):
+            continue
+        if kind == "char":
+            if w in layers:
+                raise SystemExit(f"{path}:{n}: {w!r} is a names-layer or pack word; its readings are not refilled here")
+            best = max((sc for r, sc in have.get(w, {}).items() if "-" not in r), default=None)
+            score = REFILL_NEW_CHAR if best is None else best if policy == "primary" else min(REFILL_SECONDARY, best)
+            tag = REFILL_TAG if best is not None else REFILL_PRED_TAG
+        else:
+            if w in names:
+                continue
+            if w in layers or w not in have:
+                raise SystemExit(f"{path}:{n}: twin {w!r} is not a base or overlay word")
+            if "-".join(syls) in have[w]:
+                raise SystemExit(f"{path}:{n}: {w!r} already has the reading {'-'.join(syls)} (sandhi rows count)")
+            score = twin_source(have[w], syls)
+            if score is None:
+                raise SystemExit(f"{path}:{n}: twin {w!r} {' '.join(syls)} has no reading of the same length to take a score from")
+            tag = REFILL_TAG
+        if cap is not None:
+            score = min(score, cap)
+        for r in overlay_rows(w, syls, round(score, 8), tag):
+            key = tuple(r.split("\t")[:2])
+            if key[0] in have.get(w, {}) or key in seen:
+                raise SystemExit(f"{path}:{n}: {w!r} already has the reading {key[0]} (sandhi rows count)")
+            seen.add(key)
+            rows.append(r)
     return rows
 
 
@@ -636,6 +743,18 @@ TONE_MARKS = "ˊˇˋ˙"
 def rime(syl):
     """音節去掉聲調符號（一聲沒有符號）。"""
     return syl.rstrip(TONE_MARKS)
+
+
+def is_valid_single_refill_syllable(syl: str, base_syls: set[str], base_rimes: set[str]) -> bool:
+    """單字手動補讀音（single_refill）的音節檢查：基底已有，或尾端至多 1 個 TONE_MARKS 聲調符號且去調後的非空韻基在基底韻基集合內。"""
+    if not syl:
+        return False
+    r = rime(syl)
+    if not r:
+        return False
+    if syl in base_syls:
+        return True
+    return len(syl) - len(r) <= 1 and r in base_rimes
 
 
 def base_tones(path=BASE):
@@ -936,13 +1055,14 @@ def names_words(path=NAMES):
 
 def manual_rows(taken, scores, syllables, path=MANUAL, tag="manual", refill=None, fixed=frozenset()):
     """overlay-manual.tsv 的列（詞、讀音、備註；# 開頭與空行略過），照檔案順序。每列都要：三欄（網路用語可以有第四欄，見最後）；詞是純漢字、字數在 scores 裡（2 字以上）、
-    不在 taken（基底、疊加層、詞包）；讀音的音節數等於字數，每個音節都是基底有的音節。產生的列（含 overlay_rows 自動加的變調列）
+    不在 taken（基底、疊加層、詞包）；讀音的音節數等於字數，每個音節都是基底有的音節（基底已有單字補讀音另允許同韻母新音節，見 §2.15）。產生的列（含 overlay_rows 自動加的變調列）
     同一個（讀音, 詞）不能出現兩次。不符就中止並指出行號。分數＝scores[字數]＋MANUAL_BONUS＋可選的第四欄「加分」（只有網路用語，tag="slang"；
     0.5 的倍數、0 < 加分 ≤ BOOST_MAX；網路用語輸給沒人這樣講的組合時加分，見 docs/spec/lexicon-and-packs.md §2.10）。
     refill（詞 → 它在基底與 sandhi-add.tsv 的最高分）裡的詞（基底詞，不在詞包與名單層）在 taken 裡也收，但產生的每一個（讀音, 詞）都不能在
     fixed（基底與 sandhi-add.tsv）：這種列是補讀音（§2.9），2 字以上分數取上面的分數與那個最高分的較大者（同一個詞換一個讀音，常用的程度不變）；
     基底已有的單字（tag="manual" 且 len(w) == 1 且 w in refill）也允許補讀音，分數直接取 refill[w]（不加 MANUAL_BONUS），不收基底沒有的單字。"""
     refill = refill or {}
+    base_rimes = {r for s in syllables if (r := rime(s))}
     rows, seen = [], set()
     with open(path, encoding="utf-8-sig") as f:
         lines = f.read().splitlines()
@@ -962,7 +1082,9 @@ def manual_rows(taken, scores, syllables, path=MANUAL, tag="manual", refill=None
             w, reading = fields[:2]
             syls = reading.split(" ")
             single_refill = len(w) == 1 and tag == "manual" and w in refill
-            ok = bool(MANUAL_WORD.match(w)) and (len(w) in scores or single_refill) and len(syls) == len(w) and all(s in syllables for s in syls) and (w not in taken or w in refill)
+            syl_ok = (all(is_valid_single_refill_syllable(s, syllables, base_rimes) for s in syls)
+                      if single_refill else all(s in syllables for s in syls))
+            ok = bool(MANUAL_WORD.match(w)) and (len(w) in scores or single_refill) and len(syls) == len(w) and syl_ok and (w not in taken or w in refill)
         if not ok:
             raise SystemExit(f"{path}:{n}: bad manual row")
         if len(w) == 1:

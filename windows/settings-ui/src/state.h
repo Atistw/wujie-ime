@@ -26,6 +26,9 @@ struct SettingsData {
     uint8_t key_scheme = 1;
     uint8_t layout = 0;
     uint8_t punct_layout = 0;
+    bool ctrl_punct = false;
+    uint8_t space_behavior = 0;
+    bool shift_enter_commit_only = false;
     bool half_punct = false;
     uint32_t half_punct_mask = 0x006099FFu;
     uint32_t half_punct_default_mask = 0x006099FFu;
@@ -44,6 +47,7 @@ struct SettingsData {
     bool shift_toggle = true;
     uint8_t shift_side = 0;
     bool cjk_spacing = false;
+    bool simplified_output = false;
     bool demote_sensitive = true;
     bool rerank = true;
     uint8_t rerank_level = 1;
@@ -56,6 +60,7 @@ struct SettingsData {
     bool pack_medical = false;
     bool pack_legal = false;
     bool pack_astro = false;
+    bool pack_acgmeme = false;
 
     uint32_t fuzzy_flags = 0;
     bool tone3_sandhi = true;
@@ -67,6 +72,9 @@ struct SettingsData {
     uint8_t shuangpin_scheme = 0;
     bool shuangpin_custom_installed = false;
     std::optional<std::string> shuangpin_custom_name;
+
+    // MEM-MODE-SWITCH-1: registry `AssetMode` 1 (speed first); 0 memory first is the default.
+    bool asset_mode_speed = false;
 };
 
 struct UpdateState {
@@ -173,7 +181,13 @@ inline AppState LoadInitialState() {
         auto& dst = out.settings;
         if (auto* p = s->Get("key_scheme")) dst.key_scheme = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(1), 1));
         if (auto* p = s->Get("layout")) dst.layout = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 3));
-        if (auto* p = s->Get("punct_layout")) dst.punct_layout = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 1));
+        if (auto* p = s->Get("punct_layout")) {
+            const uint32_t v = p->AsUInt32(0);
+            dst.punct_layout = static_cast<uint8_t>((v == 0u || v == 1u || v == 3u) ? v : 0u);
+        }
+        if (auto* p = s->Get("ctrl_punct")) dst.ctrl_punct = p->AsBool(false);
+        if (auto* p = s->Get("space_behavior")) dst.space_behavior = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
+        if (auto* p = s->Get("shift_enter_commit_only")) dst.shift_enter_commit_only = p->AsBool(false);
         if (auto* p = s->Get("half_punct")) dst.half_punct = p->AsBool(false);
         if (auto* p = s->Get("half_punct_mask")) dst.half_punct_mask = p->AsUInt32(0x006099FFu);
         if (auto* p = s->Get("half_punct_default_mask")) dst.half_punct_default_mask = p->AsUInt32(0x006099FFu);
@@ -200,6 +214,7 @@ inline AppState LoadInitialState() {
         if (auto* p = s->Get("shift_toggle")) dst.shift_toggle = p->AsBool(true);
         if (auto* p = s->Get("shift_side")) dst.shift_side = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
         if (auto* p = s->Get("cjk_spacing")) dst.cjk_spacing = p->AsBool(false);
+        if (auto* p = s->Get("simplified_output")) dst.simplified_output = p->AsBool(false);
         if (auto* p = s->Get("demote_sensitive")) dst.demote_sensitive = p->AsBool(true);
         if (auto* p = s->Get("rerank")) dst.rerank = p->AsBool(true);
         if (auto* p = s->Get("rerank_level")) dst.rerank_level = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(1), 2));
@@ -211,6 +226,7 @@ inline AppState LoadInitialState() {
         if (auto* p = s->Get("pack_medical")) dst.pack_medical = p->AsBool(false);
         if (auto* p = s->Get("pack_legal")) dst.pack_legal = p->AsBool(false);
         if (auto* p = s->Get("pack_astro")) dst.pack_astro = p->AsBool(false);
+        if (auto* p = s->Get("pack_acgmeme")) dst.pack_acgmeme = p->AsBool(false);
         if (auto* p = s->Get("fuzzy_flags")) dst.fuzzy_flags = p->AsUInt32(0);
         if (auto* p = s->Get("tone3_sandhi")) dst.tone3_sandhi = p->AsBool(true);
         if (auto* p = s->Get("candidate_vertical")) dst.candidate_vertical = p->AsBool(true);
@@ -218,6 +234,7 @@ inline AppState LoadInitialState() {
         if (auto* p = s->Get("diag_log")) dst.diag_log = p->AsBool(true);
         if (auto* p = s->Get("shuangpin_scheme")) dst.shuangpin_scheme = static_cast<uint8_t>(std::min<uint32_t>(p->AsUInt32(0), 2));
         if (auto* p = s->Get("shuangpin_custom_installed")) dst.shuangpin_custom_installed = p->AsBool(false);
+        if (auto* p = s->Get("asset_mode")) dst.asset_mode_speed = p->AsUInt32(0) == 1;
         if (auto* p = s->Get("shuangpin_custom_name"); p && p->IsString() && dst.shuangpin_custom_installed) {
             dst.shuangpin_custom_name = p->AsString();
         }

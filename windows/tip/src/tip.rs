@@ -21,7 +21,7 @@ use crate::doc::{self, Comp, CompSlot};
 use crate::guard;
 #[cfg(windows)]
 use crate::guids::{CLSID_SHANJIE, DISPLAY_ATTR_ACTIVE, DISPLAY_ATTR_COMPOSING, LANGID_ZH_TW, PROFILE_SHANJIE};
-use crate::keys::{self, map_key, may_eat, may_eat_either, Key, Mods};
+use crate::keys::{self, map_key, may_eat, may_eat_either, may_eat_in_mode, Key, Mods};
 #[cfg(windows)]
 use crate::langbar::{self, LangBarButton, LearningPause};
 #[cfg(windows)]
@@ -40,8 +40,10 @@ use crate::timing;
 use crate::token;
 use shanjie_win_proto::ClientConfig;
 use shanjie_win_proto::Out;
+#[cfg(any(windows, test))]
+use std::cell::Cell;
 #[cfg(windows)]
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
@@ -54,7 +56,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows::core::{BOOL, BSTR, PCWSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, FALSE, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, E_ACCESSDENIED, E_INVALIDARG, E_NOINTERFACE, HANDLE, HWND, LPARAM, WPARAM};
 #[cfg(windows)]
 use windows::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
 #[cfg(windows)]
@@ -78,7 +80,7 @@ use windows::Win32::UI::TextServices::{
     ITfFunction, ITfFunctionProvider, ITfFunctionProvider_Impl, ITfFunction_Impl, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemMgr,
     ITfSource, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfTextLayoutSink, ITfTextLayoutSink_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr,
     ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, ITfUIElementMgr, TfLayoutCode, GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-    GUID_PROP_ATTRIBUTE, TF_LC_CHANGE, TF_LC_DESTROY, TF_TMAE_SECUREMODE,
+    GUID_PROP_ATTRIBUTE, TF_LC_CHANGE, TF_LC_DESTROY, TF_MOD_ALT, TF_MOD_CONTROL, TF_MOD_ON_KEYUP, TF_PRESERVEDKEY, TF_TMAE_SECUREMODE,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, KillTimer, SetTimer, USER_TIMER_MINIMUM};
@@ -188,6 +190,7 @@ pub(crate) fn empty_out() -> Out {
         handled: true,
         pending: false,
         pred_pending: false,
+        full_width: false,
         commit: Vec::new(),
         preedit: Vec::new(),
         cursor_utf16: 0,
@@ -238,6 +241,8 @@ pub(crate) trait PendingKeySessionPort<S> {
     fn reap_pending_key(&mut self, wait_ms: Option<u64>) -> ReapResult;
     fn escape_pending_key(&mut self);
     fn ascii_on_cfg(&self) -> bool;
+    /// `key_scheme` of the live or last-seen config (`None` before any `Welcome`), for `keys::route_caps`.
+    fn key_scheme(&self) -> Option<u8>;
     fn allows_left_context_for(&self, k: Key) -> bool;
     fn sample_allow_learning(&mut self) -> bool;
     fn read_left_context(&mut self) -> Vec<u16>;
@@ -360,7 +365,7 @@ pub(crate) enum NextKeyOutcome<S> {
 pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
     port: &mut P,
     vk: u32,
-    mods: Mods,
+    raw_mods: Mods,
     ascii_mode: bool,
     t0_us: u64,
 ) -> NextKeyOutcome<S> {
@@ -394,6 +399,8 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
             }
         }
     };
+    // WIN-CAPS-SHIFT-1 §2.2: route Caps after reaping so a `config_gen` refresh on `Out(N)` takes effect for K+1.
+    let mods = keys::route_caps(vk, raw_mods, port.key_scheme(), ascii_mode, false);
 
     let composing_after = port.has_comp();
     let (page_keys_after, sel_after) = match &outcome_n {
@@ -450,7 +457,7 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
             let t_out_k1 = port.now_us();
             let meta_k1 = PendingKeyMeta {
                 vk,
-                mods: mods_to_bits(mods),
+                mods: mods_to_bits(raw_mods),
                 composing_before: k1_claimed_composing,
                 t_start_us: t0_us,
             };
@@ -462,7 +469,7 @@ pub(crate) fn process_next_key_during_pending<S, P: PendingKeySessionPort<S>>(
         Reply::Pending => {
             port.set_pending_meta(PendingKeyMeta {
                 vk,
-                mods: mods_to_bits(mods),
+                mods: mods_to_bits(raw_mods),
                 // Entering PendingKey returns Ok(true) (pfEaten = TRUE) from OnKeyDown, so deferred reap
                 // must treat the key as claimed when checking Rule 21 printable-ASCII passthrough.
                 composing_before: true,
@@ -553,15 +560,36 @@ pub(crate) fn decide_null_focus_return(
 }
 
 /// Pure guard for recording an external `OPENCLOSE = 0` transition into `ascii_dims`:
-/// ignores unseen documents (pre-focus window construction) and unfocused threads.
+/// ignores unseen documents (pre-focus window construction) and unfocused threads. `dim_seen` is asked about the
+/// document that holds the TSF focus at that moment: with none focused there is no document to take the transition.
 pub(crate) fn should_record_external_english(dim_seen: bool, thread_unfocused: bool) -> bool {
     dim_seen && !thread_unfocused
 }
 
+/// Pure decision for whether the keyboard is known to be on another thread. `receiver_thread` owns the window that gets
+/// the keys of the foreground queue (its focus window, else its active window); `None` (nothing to read) is not a proof.
+pub(crate) fn keyboard_is_elsewhere(receiver_thread: Option<u32>, this_thread: u32) -> bool {
+    receiver_thread.is_some_and(|t| t != this_thread)
+}
+
 /// Pure decision for whether `OnSetFocus(Some(d))` must restore `d`'s saved `ascii_dims` state
-/// into `OPENCLOSE` instead of reading a potentially stale external `OPENCLOSE`.
-pub(crate) fn should_restore_doc_openclose(switched_doc: bool, returning_from_thread_loss: bool) -> bool {
-    switched_doc || returning_from_thread_loss
+/// into `OPENCLOSE` instead of reading a potentially stale external `OPENCLOSE`: on a document switch, on the return
+/// after `OnKillThreadFocus`, and while `OPENCLOSE` holds a close that no document took (`unattributed_close`).
+pub(crate) fn should_restore_doc_openclose(switched_doc: bool, returning_from_thread_loss: bool, unattributed_close: bool) -> bool {
+    switched_doc || returning_from_thread_loss || unattributed_close
+}
+
+/// Pure decision on a key arriving (`on_key_focus_reconcile`): a key proves this thread has the keyboard, and it can be
+/// here before `OnSetThreadFocus` or `OnSetFocus`. The document's saved mode goes back into `OPENCLOSE` when the thread
+/// was marked unfocused or a close is unattributed, but never under a live composition or an in-flight `PendingKey`.
+pub(crate) fn key_restores_doc_openclose(returning_from_thread_loss: bool, unattributed_close: bool, composing: bool, has_pending_key: bool) -> bool {
+    (returning_from_thread_loss || unattributed_close) && !composing && !has_pending_key
+}
+
+/// Pure decision for whether `OPENCLOSE` holds an open that this text service has not taken in yet: it reads open while
+/// `last_openclose` (the last value seen by `OnChange`, by a read-back or in a write of our own) is still closed.
+pub(crate) fn open_awaits_read_back(open: bool, last_openclose: bool) -> bool {
+    open && !last_openclose
 }
 
 /// Pure decision for `ITfCompartmentEventSink::OnChange(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)` (WIN-SHIFT-TOGGLE §2.1).
@@ -663,6 +691,12 @@ pub(crate) fn should_show_break_hint(out: &Out, ascii_mode: bool) -> bool {
 }
 
 #[cfg(windows)]
+/// `key_scheme` of the live or last-seen config; `None` before any `Welcome` (treated as not scheme 1).
+fn last_key_scheme() -> Option<u8> {
+    client::last_config().map(|c| c.key_scheme)
+}
+
+#[cfg(windows)]
 fn ascii_on_last_config() -> bool {
     client::last_config().is_none_or(|c| c.ascii_on())
 }
@@ -687,13 +721,137 @@ pub(crate) fn focus_doc_switched(tracked_same_as_incoming: Option<bool>, prev_ar
     !tracked_same_as_incoming.unwrap_or(false) || prev_arg_differs
 }
 
-/// Pure `OnTestKeyDown` decision after context/keyboard-open gates (R2: no `Debug` because variant carries `Key`).
+/// Maximum per-context full-width entries tracked on one UI thread (`WIN-S1-FW-CAPSHIFT-1`, `SEC-02`).
+pub(crate) const FULL_WIDTH_CTXS_MAX: usize = 256;
+
+/// Pure connection/config-generation-synchronized per-context full-width tracker (`SEC-02`, `SEC-05`).
+/// On Windows `T` holds `(ITfContext, Option<ITfDocumentMgr>, u64)` matched via `same_com_identity` so
+/// heap addresses can never ABA-collide while tracked; removed entries are returned so callers drop
+/// COM references strictly outside any `RefCell` borrow.
+pub(crate) struct FullWidthTracker<T> {
+    entries: Vec<T>,
+    conn_gen: u64,
+    config_gen: u64,
+}
+
+impl<T> FullWidthTracker<T> {
+    pub(crate) const fn new() -> Self {
+        Self { entries: Vec::new(), conn_gen: 0, config_gen: 0 }
+    }
+
+    /// Synchronizes against `(conn_gen, live_cfg)`. Clears all entries if `conn_gen` advanced
+    /// (connect OR `Link::drop` / 60 s idle close), if `live_cfg` is `None`, if `config_gen` changed,
+    /// or if `key_scheme != 1 || layout > 1`. Returns cleared entries so COM refs drop outside borrow.
+    pub(crate) fn sync_generations(&mut self, conn_gen: u64, live_cfg: Option<ClientConfig>) -> Vec<T> {
+        let allowed = live_cfg.is_some_and(|c| c.key_scheme == 1 && c.layout <= 1);
+        let cfg_gen = live_cfg.map_or(0, |c| c.config_gen);
+        let invalidated = conn_gen != self.conn_gen || !allowed || cfg_gen != self.config_gen;
+        self.conn_gen = conn_gen;
+        self.config_gen = cfg_gen;
+        if invalidated && !self.entries.is_empty() {
+            std::mem::take(&mut self.entries)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn contains(&self, same: impl Fn(&T) -> bool) -> bool {
+        self.entries.iter().any(same)
+    }
+
+    /// Sets `on` for the context matching `same`, enforcing `FULL_WIDTH_CTXS_MAX` via FIFO-1 eviction
+    /// so at most one oldest entry is evicted at a time and can be cleared on the host in lockstep.
+    /// Returns `(membership_changed, removed_entries_to_drop_outside_borrow)`.
+    pub(crate) fn set(&mut self, on: bool, same: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> (bool, Vec<T>) {
+        if on {
+            if self.entries.iter().any(&same) {
+                return (false, Vec::new());
+            }
+            let evicted = if self.entries.len() >= FULL_WIDTH_CTXS_MAX {
+                vec![self.entries.remove(0)]
+            } else {
+                Vec::new()
+            };
+            self.entries.push(make());
+            (true, evicted)
+        } else if let Some(pos) = self.entries.iter().position(same) {
+            (true, vec![self.entries.remove(pos)])
+        } else {
+            (false, Vec::new())
+        }
+    }
+
+    /// Removes and returns all entries matching `pred` (for `OnUninitDocumentMgr` / `OnPopContext` / `deactivate`).
+    pub(crate) fn drain_matching(&mut self, mut pred: impl FnMut(&T) -> bool) -> Vec<T> {
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if pred(&self.entries[i]) {
+                removed.push(self.entries.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// True iff `(vk, raw_mods)` is `Shift+Space` (without Ctrl, Alt, Win).
+pub(crate) const fn is_shift_space(vk: u32, raw_mods: Mods) -> bool {
+    vk == 0x20 && raw_mods.shift && !raw_mods.ctrl && !raw_mods.alt && !raw_mods.win
+}
+
+/// Zero-IPC pre-gate for idle English full-width (`!open` or `ascii_mode && !composing`) and taskbar
+/// `toggle_full_width_from_langbar` (`SEC-01`): blocks password managers and Win32 `ES_PASSWORD`.
+pub(crate) fn idle_english_fw_pre_gate_ok(
+    process_allowed: bool,
+    edit_kind: crate::privacy_gate::HwndEditKind,
+) -> bool {
+    process_allowed && edit_kind != crate::privacy_gate::HwndEditKind::Password
+}
+
+/// Fail-closed `SYNC_READ` privacy gate for idle English `Shift+Space` and taskbar full-width toggle (`SEC-01`).
+pub(crate) fn idle_english_shift_space_privacy_ok(
+    granted_ok: bool,
+    verdict: Option<crate::privacy_gate::ScopeVerdict>,
+) -> bool {
+    granted_ok && verdict.is_some_and(|v| !v.blocks_hint())
+}
+
+/// Pure `OnTestKeyDown` decision after context/keyboard-open gates. `NeedReadyCheck`: connect, then decide again with
+/// `eat_after_ready` under the live `ClientConfig` (R2: still no `Debug`, kept from when the variant carried a `Key`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestKeyDecision {
     Eat,
-    NeedReadyCheck(Key),
+    /// Active composition / pending key with no candidate window on `Ctrl+A`: settle composition
+    /// synchronously in `OnTestKeyDown` and return `pfEaten = FALSE` so native TSF hosts (Win11
+    /// Notepad, Edge, Chrome, VS Code / Electron) receive the untouched `Ctrl+A` and select all.
+    /// Falls back to `Eat` -> `OnKeyDown` if `SYNC_WRITE` is refused. Known limitation: IMM32/CUAS
+    /// hosts (`Win+R` `Edit`, `Notepad++` `Scintilla`) commit the composition cleanly but still
+    /// absorb that `Ctrl+A` via `VK_PROCESSKEY` when CUAS ends composition during key processing.
+    SettleCtrlAPass,
+    NeedReadyCheck,
     PassKeepKind,
     PassUpdateKind,
+}
+
+/// Pure guard for `!open` (`GUID_COMPARTMENT_KEYBOARD_OPENCLOSE == 0`) in both `OnTestKeyDown` and `OnKeyDown`:
+/// when `OPENCLOSE` closed while a composition, candidate window, or `PendingKey` remained active
+/// (`OpenCloseAction::SyncIconOnly`), `Ctrl+A` MUST still reach the active `Ctrl+A` teardown path
+/// instead of exiting early with `EV_KD_CLOSED` / `EV_TEST_CLOSED`.
+pub(crate) fn closed_openclose_allows_active_ctrl_a(
+    has_comp: bool,
+    sel_open: bool,
+    has_pending_key: bool,
+    vk: u32,
+    mods: Mods,
+) -> bool {
+    (has_comp || sel_open || has_pending_key) && keys::is_ctrl_a(vk, mods)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,11 +864,28 @@ pub(crate) fn decide_test_key_down(
     has_pending_key: bool,
     ascii_mode: bool,
     cjk_spacing_han: bool,
+    full_width: bool,
     live_cfg: Option<ClientConfig>,
+    scheme: Option<u8>,
 ) -> TestKeyDecision {
     if has_pending_key && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
         return TestKeyDecision::Eat;
     }
+    if (has_comp || window || has_pending_key) && keys::is_ctrl_a(vk, mods) {
+        return if window { TestKeyDecision::Eat } else { TestKeyDecision::SettleCtrlAPass };
+    }
+    if preserves_last_char_kind(vk, mods) {
+        return TestKeyDecision::PassKeepKind;
+    }
+    // WIN-CAPS-SHIFT-1 §2.2: Caps Lock on in scheme 1 Chinese mode without Ctrl clears `caps`
+    // (except `Caps+Shift+letter`, which always preserves `caps` for `may_eat`/core routing).
+    // Caps on with no live connection, or a cached connection that may be stale (`key_scheme == 0` when the host restarted as 1):
+    // decide as scheme 1 while idle and connect first; `eat_after_ready` then settles the key under the live scheme,
+    // so neither a cold thread nor a stale scheme-0 slot passes Caps keys through when the live host is scheme 1.
+    let idle = !has_comp && !window && !has_pending_key;
+    let route_as_s1 = mods.caps && idle && live_cfg.is_none_or(|cfg| cfg.key_scheme != 1);
+    let route_scheme = if route_as_s1 { Some(1) } else { scheme };
+    let mods = keys::route_caps(vk, mods, route_scheme, ascii_mode, idle);
     let composing = has_comp || window || has_pending_key;
     if ascii_mode && !composing {
         if cjk_spacing_han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
@@ -722,21 +897,263 @@ pub(crate) fn decide_test_key_down(
         return if composing { TestKeyDecision::PassKeepKind } else { TestKeyDecision::PassUpdateKind };
     };
     let eat = if composing {
-        may_eat(&live_cfg.unwrap_or_default(), true, window, k)
+        let comp_cfg = live_cfg.unwrap_or_else(|| ClientConfig {
+            key_scheme: scheme.unwrap_or(1),
+            ..ClientConfig::default()
+        });
+        may_eat_in_mode(&comp_cfg, true, window, full_width, ascii_mode, k)
     } else {
         match live_cfg {
-            Some(cfg) => may_eat(&cfg, false, false, k),
+            Some(cfg) if route_as_s1 => may_eat(&ClientConfig { key_scheme: 1, ..cfg }, false, false, full_width, k),
+            Some(cfg) => may_eat(&cfg, false, false, full_width, k),
             None => may_eat_either(k),
         }
     };
     if eat && !composing {
-        TestKeyDecision::NeedReadyCheck(k)
+        TestKeyDecision::NeedReadyCheck
     } else if eat {
         TestKeyDecision::Eat
     } else if composing {
         TestKeyDecision::PassKeepKind
     } else {
         TestKeyDecision::PassUpdateKind
+    }
+}
+
+/// `OnTestKeyDown`'s answer once `client::ready()` connected (empty composition, no window, no pending key): the key is routed
+/// again from its raw `Mods` under the live `cfg.key_scheme` (WIN-CAPS-SHIFT-1 §2.2), so a scheme changed while the pipe was idle
+/// cannot leave Caps cleared for a key `OnKeyDown` then routes with Caps kept (an IMM32 host would lose it).
+pub(crate) fn eat_after_ready(vk: u32, raw_mods: Mods, cfg: &ClientConfig, ascii_mode: bool, page_keys_open: bool, full_width: bool) -> bool {
+    let mods = keys::route_caps(vk, raw_mods, Some(cfg.key_scheme), ascii_mode, true);
+    map_key(vk, mods, page_keys_open).is_some_and(|k| may_eat(cfg, false, false, full_width, k))
+}
+
+/// `OnKeyDown` without an `OnTestKeyDown` before it (Win11 Notepad, the first key of a new process): connect first when the
+/// key's Caps routing depends on a scheme not confirmed by a live connection (none, or the live one is not scheme 1), the same
+/// condition `decide_test_key_down` connects on, and only for a key scheme 1 Chinese mode would hand to the core, so Caps+F1 or
+/// an English-mode key never wakes the host.
+pub(crate) fn key_down_needs_ready(
+    vk: u32,
+    raw_mods: Mods,
+    idle: bool,
+    ascii_mode: bool,
+    live_cfg: Option<ClientConfig>,
+    page_keys_open: bool,
+) -> bool {
+    if !raw_mods.caps || !idle || ascii_mode || live_cfg.is_some_and(|c| c.key_scheme == 1) {
+        return false;
+    }
+    let mods = keys::route_caps(vk, raw_mods, Some(1), false, true);
+    map_key(vk, mods, page_keys_open).is_some_and(|k| match live_cfg {
+        Some(cfg) => may_eat(&ClientConfig { key_scheme: 1, ..cfg }, false, false, false, k),
+        None => may_eat_either(k),
+    })
+}
+
+/// True for bare `Ctrl` / `Alt` modifier key-downs (`!mods.win && !mods.shift`) that must preserve
+/// `CjkSpacing`'s `last_char_kind` across `Ctrl+Alt+G` sequences instead of resetting `Han` to `Unknown`.
+pub(crate) const fn preserves_last_char_kind(vk: u32, mods: Mods) -> bool {
+    keys::is_ctrl_or_alt_vk(vk) && !mods.win && !mods.shift
+}
+
+/// Maximum gap (ms) between consecutive `Ctrl+Alt+G` key-downs while held down before the latch self-heals.
+/// Exceeds the slowest Windows `SPI_GETKEYBOARDDELAY` (~1000 ms) while still self-healing if a host skips
+/// `OnKeyUp` / `TF_MOD_ON_KEYUP` on an exotic modifier release order.
+pub(crate) const SIMPLIFIED_HOTKEY_REPEAT_WINDOW_MS: u64 = 1200;
+
+/// True iff `advise()` may register `ITfKeystrokeMgr::PreserveKey` for `Ctrl+Alt+G` in this process
+/// (process-level gates only; per-context `ES_PASSWORD` / `InputScope` and dynamic `version_mismatch`
+/// remain enforced on every keystroke inside `handle_simplified_hotkey_down`).
+pub(crate) const fn should_preserve_simplified_hotkey(
+    may_connect: bool,
+    may_menu_action: bool,
+    allow_learning_process: bool,
+) -> bool {
+    may_connect && may_menu_action && allow_learning_process
+}
+
+/// True iff an earlier `Ctrl+Alt+G` press that already passed eligibility and the `SYNC_READ` privacy gate
+/// is still latched within `SIMPLIFIED_HOTKEY_REPEAT_WINDOW_MS` (suppresses `OnPreservedKey` autorepeat
+/// and any duplicate `OnKeyDown` delivery without re-running `SYNC_READ` or IPC).
+pub(crate) const fn is_simplified_hotkey_held(held_since_ms: Option<u64>, now_ms: u64) -> bool {
+    match held_since_ms {
+        Some(last_ms) => now_ms.saturating_sub(last_ms) <= SIMPLIFIED_HOTKEY_REPEAT_WINDOW_MS,
+        None => false,
+    }
+}
+
+/// Post-`SYNC_READ` action for an unlatched `Ctrl+Alt+G` press in `handle_simplified_hotkey_down`:
+/// ensures `PASSWORD_OR_PIN` / `FAIL_CLOSED` never eat or latch even when `lparam_repeat == true`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimplifiedHotkeyPostPrivacyAction {
+    /// Privacy gate denied (`PASSWORD_OR_PIN`, `FAIL_CLOSED`, or `SYNC_READ` refused): pass through, keep unlatched.
+    DenyPass,
+    /// Privacy gate allowed, but `lParam` indicates autorepeat: latch & consume without sending IPC.
+    RepeatEatNoIpc,
+    /// Privacy gate allowed and initial press: latch, send `ToggleSimplifiedOutput`, and consume.
+    ToggleAndEat,
+}
+
+pub(crate) const fn decide_simplified_hotkey_post_privacy(
+    allow_toggle: bool,
+    lparam_repeat: bool,
+) -> SimplifiedHotkeyPostPrivacyAction {
+    if !allow_toggle {
+        SimplifiedHotkeyPostPrivacyAction::DenyPass
+    } else if lparam_repeat {
+        SimplifiedHotkeyPostPrivacyAction::RepeatEatNoIpc
+    } else {
+        SimplifiedHotkeyPostPrivacyAction::ToggleAndEat
+    }
+}
+
+/// True iff a key-down `(vk, mods, is_repeat)` proves `Ctrl+Alt+G` is no longer held.
+pub(crate) const fn clears_simplified_hotkey_held_on_down(vk: u32, mods: Mods, is_repeat: bool) -> bool {
+    if keys::is_simplified_hotkey(vk, mods) {
+        false
+    } else if keys::is_ctrl_or_alt_vk(vk) {
+        !is_repeat
+    } else {
+        true
+    }
+}
+
+/// True iff a key-up `vk` releases part of the `Ctrl+Alt+G` chord.
+pub(crate) const fn clears_simplified_hotkey_held_on_up(vk: u32) -> bool {
+    vk == keys::VK_G || keys::is_ctrl_or_alt_vk(vk)
+}
+
+/// Shared authorization & eligibility gate for `Ctrl+Alt+G` in `test_key_down`, `key_down`, and `preserved_key`
+/// (evaluated strictly before repeat suppression and without calling `client::ready()`).
+pub(crate) const fn simplified_hotkey_eligible(
+    may_connect: bool,
+    may_menu_action: bool,
+    allow_learning_process: bool,
+    version_mismatch: bool,
+    edit_kind: crate::privacy_gate::HwndEditKind,
+) -> bool {
+    may_connect
+        && may_menu_action
+        && allow_learning_process
+        && !version_mismatch
+        && !matches!(edit_kind, crate::privacy_gate::HwndEditKind::Password)
+}
+
+/// Pre-`SYNC_READ` action for `Ctrl+Alt+G` in `key_down`: enforces eligibility strictly before repeat suppression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SimplifiedHotkeyKeyDownAction {
+    /// Ineligible context: pass through (`Ok(false)`), zero `SYNC_READ`, zero IPC.
+    IneligiblePass,
+    /// Eligible autorepeat press: consume (`Ok(true)`) without re-toggling, zero `SYNC_READ`, zero IPC.
+    RepeatEat,
+    /// Eligible initial press: proceed to fail-closed `SYNC_READ` privacy gate.
+    ProceedToPrivacyGate,
+}
+
+pub(crate) const fn decide_simplified_hotkey_key_down(eligible: bool, is_repeat: bool) -> SimplifiedHotkeyKeyDownAction {
+    if !eligible {
+        SimplifiedHotkeyKeyDownAction::IneligiblePass
+    } else if is_repeat {
+        SimplifiedHotkeyKeyDownAction::RepeatEat
+    } else {
+        SimplifiedHotkeyKeyDownAction::ProceedToPrivacyGate
+    }
+}
+
+/// Fail-closed evaluation of `Ctrl+Alt+G`'s `SYNC_READ` privacy sampling in `key_down`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SimplifiedPrivacyOutcome {
+    pub allow_toggle: bool,
+    pub field_sensitive: Option<bool>,
+    pub reset_last_char_kind: bool,
+}
+
+pub(crate) fn eval_simplified_hotkey_privacy(
+    granted_ok: bool,
+    verdict: Option<crate::privacy_gate::ScopeVerdict>,
+) -> SimplifiedPrivacyOutcome {
+    let field_sensitive = if granted_ok {
+        verdict.map(|v| !v.allow_learning)
+    } else {
+        None
+    };
+    let allow_toggle = granted_ok && verdict.is_some_and(|v| !v.blocks_hint());
+    let reset_last_char_kind = !granted_ok || verdict.is_none_or(|v| v.blocks_cjk_spacing());
+    SimplifiedPrivacyOutcome {
+        allow_toggle,
+        field_sensitive,
+        reset_last_char_kind,
+    }
+}
+
+/// True iff the caret `'簡'`/`'繁'` Vermilion Seal popup should appear after `ToggleSimplifiedOutput`:
+/// shows on cold start (`prev == None`) or actual toggle (`prev != Some(next)`), suppressing redundant
+/// popups when the host's `<150 ms` `MENU_WRITE_LAST` rate limit returned an unchanged config.
+pub(crate) const fn should_show_simplified_popup(prev_simplified: Option<bool>, next_simplified: bool) -> bool {
+    match prev_simplified {
+        Some(prev) => prev != next_simplified,
+        None => true,
+    }
+}
+
+/// Zero-syscall check: true iff a live taskbar button's cached `simplified` state mismatches `latest_simplified`.
+pub(crate) const fn simplified_state_mismatched(cached: Option<bool>, latest_simplified: bool) -> bool {
+    match cached {
+        Some(cur) => cur != latest_simplified,
+        None => false,
+    }
+}
+
+/// Zero-syscall check: true iff a live taskbar button's cached `simplified` or `full_width` state
+/// mismatches the latest observed state.
+pub(crate) const fn langbar_state_mismatched(
+    cached_simplified: Option<bool>,
+    latest_simplified: bool,
+    cached_full_width: Option<bool>,
+    latest_full_width: bool,
+) -> bool {
+    simplified_state_mismatched(cached_simplified, latest_simplified)
+        || simplified_state_mismatched(cached_full_width, latest_full_width)
+}
+
+/// Returns `Some(out_full_width)` iff the live connection is still alive under scheme 1 Zhuyin
+/// AND its `config_gen` matches `out_config_gen`, meaning the `Out`'s full-width state was actually
+/// adopted (and not invalidated by a failed `GetConfig` disconnect or config-generation bump).
+pub(crate) const fn full_width_out_adopted(live_cfg: Option<ClientConfig>, out_config_gen: u64, out_full_width: bool) -> Option<bool> {
+    match live_cfg {
+        Some(cfg) if cfg.key_scheme == 1 && cfg.layout <= 1 && cfg.config_gen == out_config_gen => Some(out_full_width),
+        _ => None,
+    }
+}
+
+/// Records deferred taskbar sync inside `DoEditSession` (zero COM / zero registry calls).
+#[cfg(test)]
+pub(crate) fn note_deferred_langbar_sync(pending: &Cell<bool>, cached: Option<bool>, latest_simplified: bool) -> bool {
+    if simplified_state_mismatched(cached, latest_simplified) {
+        pending.set(true);
+        true
+    } else {
+        false
+    }
+}
+
+/// Consumes `pending` outside `DoEditSession` and returns `true` iff taskbar sync is still needed.
+#[cfg(test)]
+pub(crate) fn take_deferred_langbar_sync(pending: &Cell<bool>, cached: Option<bool>, latest_simplified: bool) -> bool {
+    pending.replace(false) && simplified_state_mismatched(cached, latest_simplified)
+}
+
+/// Pure decision for `OnKeyDown` when `idle_english_fw_pre_gate` fails on a printable full-width char:
+/// if `OnTestKeyDown` previously claimed `(vk, mods_bits)` (`IMM32`/`CUAS` would drop the key on `Ok(false)`),
+/// route to safe half-width fallback; otherwise (direct `OnKeyDown` without prior claim) return `false`.
+pub(crate) const fn idle_fw_pre_gate_fail_needs_half_fallback(
+    claimed: Option<(u32, u32)>,
+    vk: u32,
+    mods_bits: u32,
+) -> bool {
+    match claimed {
+        Some((cvk, cmods)) => cvk == vk && cmods == mods_bits,
+        None => false,
     }
 }
 
@@ -754,6 +1171,79 @@ pub(crate) fn process_focus_transfer<P: FocusTransferPort>(port: &mut P, release
     }
 }
 
+/// Result of the synchronous `Ctrl+A` teardown inside `SYNC_WRITE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CtrlASessionOutcome {
+    pub released_ctx: u64,
+    pub ended_open: bool,
+    pub transferred_pending: bool,
+}
+
+pub(crate) trait CtrlASessionPort {
+    /// Atomically takes `comp` and `pending_ctx`, computes `release_ctx`, and clears TIP caches/metadata.
+    /// Returns `(has_open_comp, release_ctx)` with zero `RefCell` borrows held.
+    fn take_and_clear_state(&mut self) -> (bool, u64);
+    /// Ends the taken composition via `end_stale` (identity-checked against the session's `ITfContext`).
+    fn end_stale_open(&mut self);
+    fn transfer_pending_to_late(&mut self);
+    fn release_host(&mut self, ctx: u64);
+}
+
+pub(crate) fn process_ctrl_a_session<P: CtrlASessionPort>(port: &mut P, has_pending: bool) -> CtrlASessionOutcome {
+    let (has_open, release_ctx) = port.take_and_clear_state();
+    if has_open {
+        port.end_stale_open();
+    }
+    if has_pending {
+        port.transfer_pending_to_late();
+    }
+    port.release_host(release_ctx);
+    CtrlASessionOutcome {
+        released_ctx: release_ctx,
+        ended_open: has_open,
+        transferred_pending: has_pending,
+    }
+}
+
+pub(crate) trait CtrlAOuterPort {
+    fn escape_pending_key(&mut self);
+    fn clear_pending_key_meta(&mut self);
+    fn end_own_composition(&mut self);
+    fn reset_last_char_kind(&mut self);
+    fn sync_openclose_if_idle_ascii(&mut self);
+    fn record_session_refused(&mut self, hresult: u64);
+    fn cand_closed(&mut self);
+    fn poll_ended(&mut self);
+    fn sync_layout_sink_for_comp(&mut self);
+}
+
+/// Completes `Ctrl+A` after `SYNC_WRITE` returns (zero `RefCell` borrows held).
+/// Returns `pfEaten`: `false` when `SYNC_WRITE` was refused; otherwise `sel_open`
+/// (`true` eats `Ctrl+A` when a candidate/prediction row is open, `false` lets the host select all).
+pub(crate) fn finish_ctrl_a<P: CtrlAOuterPort>(
+    port: &mut P,
+    has_pending: bool,
+    sel_open: bool,
+    refused_hresult: Option<u64>,
+) -> bool {
+    if let Some(hr) = refused_hresult {
+        if has_pending {
+            port.escape_pending_key();
+            port.clear_pending_key_meta();
+        }
+        port.end_own_composition();
+        port.reset_last_char_kind();
+        port.sync_openclose_if_idle_ascii();
+        port.record_session_refused(hr);
+        return false;
+    }
+    port.cand_closed();
+    port.poll_ended();
+    port.sync_layout_sink_for_comp();
+    port.sync_openclose_if_idle_ascii();
+    sel_open
+}
+
 /// `PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE` (`WinBase.h`): breaks a packaged Medium caller's child out of the MSIX container.
 #[cfg(windows)]
 const PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE: u32 = 4;
@@ -761,6 +1251,27 @@ const PROCESS_CREATION_DESKTOP_APP_BREAKAWAY_OVERRIDE: u32 = 4;
 const SHOW_RATE_LIMIT: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 static LAST_SHOW: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Compile-time `ITfKeystrokeMgr::PreserveKey` GUIDs for `Ctrl+Alt+G` (distinct per `release-ids` build so
+/// release and dev TIPs never collide in TSF's preserved-key table).
+#[cfg(all(windows, feature = "release-ids"))]
+const GUID_PRESERVEDKEY_SIMPLIFIED: GUID = GUID::from_u128(0x9b6e_3e2a_8f4c_4d1a_9a3c_1f7e_2b8d_4c01);
+#[cfg(all(windows, not(feature = "release-ids")))]
+const GUID_PRESERVEDKEY_SIMPLIFIED: GUID = GUID::from_u128(0x9b6e_3e2a_8f4c_4d1a_9a3c_1f7e_2b8d_4c02);
+#[cfg(all(windows, feature = "release-ids"))]
+const GUID_PRESERVEDKEY_SIMPLIFIED_UP: GUID = GUID::from_u128(0x9b6e_3e2a_8f4c_4d1a_9a3c_1f7e_2b8d_4c03);
+#[cfg(all(windows, not(feature = "release-ids")))]
+const GUID_PRESERVEDKEY_SIMPLIFIED_UP: GUID = GUID::from_u128(0x9b6e_3e2a_8f4c_4d1a_9a3c_1f7e_2b8d_4c04);
+#[cfg(windows)]
+const SIMPLIFIED_PRESERVED_KEY: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
+    uVKey: keys::VK_G,
+    uModifiers: TF_MOD_CONTROL | TF_MOD_ALT,
+};
+#[cfg(windows)]
+const SIMPLIFIED_PRESERVED_KEY_UP: TF_PRESERVEDKEY = TF_PRESERVEDKEY {
+    uVKey: keys::VK_G,
+    uModifiers: TF_MOD_CONTROL | TF_MOD_ALT | TF_MOD_ON_KEYUP,
+};
 
 #[cfg(windows)]
 /// Pending `ITfTextLayoutSink::OnLayoutChange` anchor retry state (R2: omits `Debug`; owns `cand::Show` which zeroes on `Drop`).
@@ -788,6 +1299,12 @@ pub struct TextService {
     /// False before `ActivateEx`, after `Deactivate`, and in secure mode: the TIP does nothing.
     active: Cell<bool>,
     key_sink_on: Cell<bool>,
+    /// True when `ITfKeystrokeMgr::PreserveKey` registered `Ctrl+Alt+G` down/up on this thread.
+    simplified_key_preserved: Cell<bool>,
+    simplified_key_up_preserved: Cell<bool>,
+    /// Monotonic ms timestamp of the last handled `Ctrl+Alt+G` key-down while the chord remains held
+    /// (suppresses `OnPreservedKey` autorepeat and any duplicate `OnKeyDown` delivery).
+    simplified_hotkey_held: Cell<Option<u64>>,
     mgr_cookie: Cell<Option<u32>>,
     focus_cookie: Cell<Option<u32>>,
     /// `ITfSource` of `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` and its advise cookie (broken in `unadvise()`).
@@ -817,6 +1334,10 @@ pub struct TextService {
     /// Document managers currently in per-document ASCII mode (toggled via taskbar `OnClick`).
     /// Cleaned on `OnUninitDocumentMgr` / `Deactivate`.
     ascii_dims: RefCell<Vec<ITfDocumentMgr>>,
+    /// Per-`ITfContext` COM-identity full-width state (`WIN-S1-FW-CAPSHIFT-1`, `SEC-02`, `SEC-05`).
+    /// Synchronized against `(client::conn_gen(), client::config())`, cleaned on `OnUninitDocumentMgr`,
+    /// `OnPopContext`, and `Deactivate`.
+    full_width_ctxs: RefCell<FullWidthTracker<FwCtxEntry>>,
     /// Most recently focused document manager on this thread: fallback when taskbar `OnClick` / `InitMenu` steals focus (§1.1).
     last_focus_dim: RefCell<Option<ITfDocumentMgr>>,
     /// Cached per-field privacy verdict from the latest key in the current focus; cleared on focus change / Deactivate.
@@ -825,6 +1346,17 @@ pub struct TextService {
     commit_tail_ctx: RefCell<Option<ITfContext>>,
     /// Native TSF taskbar input-indicator button (`GUID_LBI_INPUTMODE`, WIN-W12).
     langbar: RefCell<Option<ComObject<LangBarButton>>>,
+    /// Deferred taskbar sync flag set inside `DoEditSession` (`poll_session`/`pending_key_session`)
+    /// when `cached_simplified()` or `cached_full_width()` mismatches live state, flushed strictly outside
+    /// `DoEditSession` in `poll_tick` and `flush_presentation` (zero COM re-entrancy).
+    langbar_sync_pending: Cell<bool>,
+    /// Deferred `"全"` / `"半"` mode-hint popup `(target, on, ctx_id, conn_gen, config_gen)` captured inside
+    /// `RealPendingKeyPort::doc_apply` when a pending `Shift+Space` completes; re-validated against
+    /// the focused context, live `conn_gen`, and `client::config()` strictly outside `DoEditSession`.
+    pending_fw_hint: RefCell<Option<(modehint::HintTarget, bool, u64, u64, u64)>>,
+    /// `(vk, mods_bits)` claimed by `test_key_down_idle_english_fw` for a printable full-width char,
+    /// so if a field turns into `ES_PASSWORD` before `OnKeyDown`, IMM32/CUAS still gets a safe half-width fallback.
+    idle_fw_claimed: Cell<Option<(u32, u32)>>,
     /// Lone Shift tap state machine (`shift_tap.rs`).
     shift_tap: RefCell<ShiftTap>,
     /// Focus-switch and >= 30 s idle reminder tracker (`shift_tap.rs`, docs/spec/keys-and-composition.md §9.4).
@@ -855,6 +1387,9 @@ pub struct TextService {
     layout_retry: RefCell<Option<LayoutRetry>>,
     /// True after `OnKillThreadFocus` until focus returns to a concrete document or keystroke on this thread.
     thread_unfocused: Cell<bool>,
+    /// `OPENCLOSE` holds a `0` that this text service did not write and that no document took (it came with no document
+    /// focused, or with the keyboard on another thread): the next focus arrival or key restores the document's own mode.
+    unattributed_close: Cell<bool>,
     /// Monotonic ms timestamp recorded when `OnSetFocus(NULL)` deferred composition teardown (decoupled from timer arming).
     null_focus_since_ms: Cell<Option<u64>>,
     /// Per-slot armed guards so disarm/kill paths never initialize `thread_local!` timer slots on untouched threads.
@@ -865,6 +1400,13 @@ pub struct TextService {
     null_focus_armed: Cell<bool>,
     #[cfg(test)]
     drop_flag: RefCell<Option<Rc<Cell<bool>>>>,
+}
+
+#[cfg(windows)]
+struct FwCtxEntry {
+    ctx: ITfContext,
+    dim: Option<ITfDocumentMgr>,
+    ctx_id: u64,
 }
 
 #[cfg(windows)]
@@ -1057,6 +1599,9 @@ impl poll::Port for PollSession<'_> {
         let Some(c) = self.svc.comp.borrow().clone() else {
             return WriteOutcome::Failed;
         };
+        if !out.core_error && self.svc.set_full_width_ctx(&c.ctx, out.full_width, Some(out.config_gen)) {
+            self.svc.langbar_sync_pending.set(true);
+        }
         let hl = doc::highlight_span(out);
         let changed = {
             let prev = self.svc.last_preedit.borrow();
@@ -1130,6 +1675,9 @@ impl TextService {
             thread_mgr: RefCell::new(None),
             active: Cell::new(false),
             key_sink_on: Cell::new(false),
+            simplified_key_preserved: Cell::new(false),
+            simplified_key_up_preserved: Cell::new(false),
+            simplified_hotkey_held: Cell::new(None),
             mgr_cookie: Cell::new(None),
             focus_cookie: Cell::new(None),
             openclose_source: RefCell::new(None),
@@ -1144,11 +1692,15 @@ impl TextService {
             sel_open: Cell::new(false),
             seen_dims: RefCell::new(Vec::new()),
             ascii_dims: RefCell::new(Vec::new()),
+            full_width_ctxs: RefCell::new(FullWidthTracker::new()),
             last_focus_dim: RefCell::new(None),
             last_field_sensitive: Cell::new(false),
             commit_tail: RefCell::new(leftctx::CommitTail::default()),
             commit_tail_ctx: RefCell::new(None),
             langbar: RefCell::new(None),
+            langbar_sync_pending: Cell::new(false),
+            pending_fw_hint: RefCell::new(None),
+            idle_fw_claimed: Cell::new(None),
             shift_tap: RefCell::new(ShiftTap::default()),
             idle_hint: RefCell::new(IdleModeHintTracker::default()),
             last_char_kind: Cell::new(LastCharKind::Unknown),
@@ -1165,6 +1717,7 @@ impl TextService {
             layout_retry_seq: Cell::new(0),
             layout_retry: RefCell::new(None),
             thread_unfocused: Cell::new(false),
+            unattributed_close: Cell::new(false),
             null_focus_since_ms: Cell::new(None),
             poll_timer_armed: Cell::new(false),
             present_timer_armed: Cell::new(false),
@@ -1179,6 +1732,31 @@ impl TextService {
     fn clear_pending_key_meta(&self) {
         let _old_meta = self.pending_key_meta.try_borrow_mut().ok().and_then(|mut s| s.take());
         let _old_ctx = self.pending_ctx.try_borrow_mut().ok().and_then(|mut c| c.take());
+    }
+
+    /// Disarms `NULL_FOCUS_TIMER` without touching TLS when not armed; returns whether it was armed.
+    fn cancel_null_focus_timer(&self) -> bool {
+        if !self.null_focus_armed.replace(false) {
+            return false;
+        }
+        mark_timer_tls_touched();
+        let _ = NULL_FOCUS_TIMER.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if let Some((id, _)) = slot.take() {
+                    // SAFETY: a thread timer set by this thread.
+                    unsafe {
+                        let _ = KillTimer(None, id);
+                    }
+                }
+            }
+        });
+        true
+    }
+
+    /// Cancels `NULL_FOCUS_TIMER` AND clears `null_focus_since_ms`.
+    fn clear_null_focus_defer(&self) {
+        let _ = self.cancel_null_focus_timer();
+        self.null_focus_since_ms.set(None);
     }
 
     fn clear_anchor_cache(&self) {
@@ -1310,6 +1888,89 @@ impl TextService {
         self.is_ascii_dim(&dim)
     }
 
+    /// Synchronizes `full_width_ctxs` against `(client::conn_gen(), client::config())`, dropping any
+    /// cleared COM entries strictly outside the `RefCell` borrow (`SEC-02`, `SEC-05`).
+    fn sync_full_width_generations(&self) -> bool {
+        let conn_gen = client::conn_gen();
+        let live_cfg = client::config();
+        let removed = self.full_width_ctxs.borrow_mut().sync_generations(conn_gen, live_cfg);
+        let cleared = !removed.is_empty();
+        drop(removed);
+        cleared
+    }
+
+    /// Returns whether `ctx` (matched by COM identity) is currently full-width under a live
+    /// `key_scheme == 1 && layout <= 1` connection (`SEC-02`, `SEC-05`).
+    fn is_full_width_ctx(&self, ctx: &ITfContext) -> bool {
+        let _ = self.sync_full_width_generations();
+        self.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, ctx))
+    }
+
+    /// Records `on` for `ctx` (matched by COM identity), enforcing `key_scheme == 1 && layout <= 1`
+    /// and matching `out_config_gen` against `live_cfg.config_gen` so an `Out` computed under a superseded
+    /// generation is never stored as active under the new generation. Queues any FIFO-evicted oldest context
+    /// for host cleanup without performing pipe I/O inside `DoEditSession`, and drops evicted/removed COM refs
+    /// strictly outside the `RefCell` borrow (`SEC-02`, `SEC-05`).
+    fn set_full_width_ctx(&self, ctx: &ITfContext, on: bool, out_config_gen: Option<u64>) -> bool {
+        let dim = if on { self.doc_mgr_for(ctx) } else { None };
+        let id = ctx_id(ctx);
+        let conn_gen = client::conn_gen();
+        let live_cfg = client::config();
+        let allowed = live_cfg.is_some_and(|c| {
+            c.key_scheme == 1 && c.layout <= 1 && out_config_gen.is_none_or(|g| g == c.config_gen)
+        });
+        let eff = on && allowed;
+        let (cleared_entries, changed, removed) = {
+            let mut tracker = self.full_width_ctxs.borrow_mut();
+            let cleared_entries = tracker.sync_generations(conn_gen, live_cfg);
+            let (changed, removed) = tracker.set(
+                eff,
+                |e| same_com_identity(&e.ctx, ctx),
+                || FwCtxEntry { ctx: ctx.clone(), dim, ctx_id: id },
+            );
+            (cleared_entries, changed, removed)
+        };
+        if eff {
+            client::unqueue_full_width_clear(id);
+            for e in &removed {
+                client::queue_full_width_clear(e.ctx_id);
+            }
+        }
+        let cleared = !cleared_entries.is_empty();
+        drop(cleared_entries);
+        drop(removed);
+        cleared || changed
+    }
+
+    /// Removes tracked full-width entries belonging to `doc` on `OnUninitDocumentMgr` and clears
+    /// each removed `ctx_id` on the host if connected (zero `RefCell` borrows held across IPC or COM drop; `SEC-02`).
+    fn clear_full_width_for_doc(&self, d: &ITfDocumentMgr) -> bool {
+        let removed = self
+            .full_width_ctxs
+            .borrow_mut()
+            .drain_matching(|e| e.dim.as_ref().is_some_and(|ed| same_com_identity(ed, d)));
+        let had = !removed.is_empty();
+        for e in &removed {
+            client::set_full_width_if_connected(e.ctx_id, false);
+        }
+        drop(removed);
+        had
+    }
+
+    /// Removes tracked full-width entries matching `ctx` on `OnPopContext` and clears host state if connected (`SEC-02`).
+    fn clear_full_width_for_ctx(&self, ctx: &ITfContext) -> bool {
+        let removed = self
+            .full_width_ctxs
+            .borrow_mut()
+            .drain_matching(|e| same_com_identity(&e.ctx, ctx));
+        let had = !removed.is_empty();
+        for e in &removed {
+            client::set_full_width_if_connected(e.ctx_id, false);
+        }
+        drop(removed);
+        had
+    }
+
     /// Whether this thread's keyboard is open (default: yes when the compartment is empty).
     fn keyboard_open(&self) -> bool {
         self.thread_mgr.borrow().as_ref().and_then(|m| m.cast::<ITfCompartmentMgr>().ok()).and_then(|cm| flag(&cm, &GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)).unwrap_or(true)
@@ -1380,6 +2041,34 @@ fn read_mods() -> Mods {
     Mods { shift: down(0x10), ctrl: down(0x11), alt: down(0x12), win: down(0x5B) || down(0x5C), caps }
 }
 
+/// Whether the keyboard is on another thread right now, read from the foreground queue itself. `OnKillThreadFocus`
+/// arrives about 100 ms after the window lost the focus, so `thread_unfocused` alone still says "focused" in between.
+#[cfg(all(windows, not(test)))]
+fn keyboard_elsewhere_now() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: `gui` is a sized out structure; thread id 0 asks for the foreground thread. The two ids are plain queries.
+    unsafe {
+        if GetGUIThreadInfo(0, &mut gui).is_err() {
+            return false;
+        }
+        let receiver = if gui.hwndFocus.is_invalid() { gui.hwndActive } else { gui.hwndFocus };
+        let tid = if receiver.is_invalid() { 0 } else { GetWindowThreadProcessId(receiver, None) };
+        keyboard_is_elsewhere((tid != 0).then_some(tid), GetCurrentThreadId())
+    }
+}
+
+/// The test process never owns the foreground: the tests say where the keyboard is.
+#[cfg(all(windows, test))]
+fn keyboard_elsewhere_now() -> bool {
+    TEST_KEYBOARD_ELSEWHERE.with(Cell::get)
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static TEST_KEYBOARD_ELSEWHERE: Cell<bool> = const { Cell::new(false) };
+}
+
 /// A compartment holding a non-zero number.
 #[cfg(windows)]
 fn flag(mgr: &ITfCompartmentMgr, guid: &GUID) -> Option<bool> {
@@ -1409,6 +2098,10 @@ struct Outcome {
     action: RowAction<PopupShow>,
     /// Mode hint target captured inside the edit session (used by `SetAscii`).
     mode_hint: Option<modehint::HintTarget>,
+    /// True when full-width membership changed on this key (`Key` reply synced `full_width_ctxs`).
+    fw_changed: bool,
+    /// Full-width toggle hint `(target, full_width)` captured strictly via `modehint::capture_from_context`.
+    fw_hint: Option<(modehint::HintTarget, bool)>,
     /// True when `SetAscii` received `Reply::Pass` (ends composition, `cand_closed()`, `poll_ended()`).
     pass: bool,
     /// The answer carried the rerank pending flag, and when it arrived (µs).
@@ -1436,6 +2129,8 @@ impl Default for Outcome {
             sel_open: false,
             action: RowAction::Hide,
             mode_hint: None,
+            fw_changed: false,
+            fw_hint: None,
             pass: false,
             pending: false,
             pred_pending: false,
@@ -1543,6 +2238,25 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         client::release(self.me);
     }
     fn doc_apply(&mut self, out: &Out) -> std::result::Result<(), u32> {
+        if !out.core_error {
+            let fw_before = self.svc.is_full_width_ctx(self.ctx);
+            let fw_changed = self.svc.set_full_width_ctx(self.ctx, out.full_width, Some(out.config_gen));
+            let adopted_fw = full_width_out_adopted(client::config(), out.config_gen, out.full_width);
+            if fw_changed || adopted_fw.is_some_and(|fw| fw != fw_before) {
+                self.svc.langbar_sync_pending.set(true);
+            }
+            if let Some(fw) = adopted_fw.filter(|&fw| fw != fw_before) {
+                let privacy = self.sample_privacy_once();
+                if !privacy.blocks_hint() {
+                    let hint_comp = self.svc.comp.borrow().clone();
+                    if let Some(target) = modehint::capture_from_context(self.ec, self.ctx, hint_comp.as_ref().map(|c| &c.composition)) {
+                        if let Ok(mut slot) = self.svc.pending_fw_hint.try_borrow_mut() {
+                            *slot = Some((target, fw, ctx_id(self.ctx), client::conn_gen(), out.config_gen));
+                        }
+                    }
+                }
+            }
+        }
         let mut kind = self.svc.last_char_kind.get();
         match self.svc.apply_doc(self.ec, self.ctx, self.sink, self.atoms, out, self.spacing_on, &mut kind) {
             Ok(hl_applied) => {
@@ -1612,6 +2326,9 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
     fn ascii_on_cfg(&self) -> bool {
         ascii_on_last_config()
     }
+    fn key_scheme(&self) -> Option<u8> {
+        last_key_scheme()
+    }
     fn allows_left_context_for(&self, k: Key) -> bool {
         self.svc.active.get() && leftctx::should_read_for_key(k) && client::allows_left_context()
     }
@@ -1620,8 +2337,9 @@ impl PendingKeySessionPort<PopupShow> for RealPendingKeyPort<'_> {
         self.svc.active.get() && privacy.allow_learning
     }
     fn read_left_context(&mut self) -> Vec<u16> {
+        let trim_spaces = client::last_config().is_some_and(|c| c.space_behavior == 1 && matches!(c.layout, 0 | 1));
         match appinfo::process_info() {
-            Some(info) if !info.privacy_blocked => self.svc.choose_context(self.ctx, doc::read_left_context(self.ec, self.ctx, info.is_terminal), info.is_terminal),
+            Some(info) if !info.privacy_blocked => self.svc.choose_context(self.ctx, doc::read_left_context(self.ec, self.ctx, info.is_terminal, trim_spaces), info.is_terminal),
             _ => Vec::new(),
         }
     }
@@ -1686,6 +2404,83 @@ impl FocusTransferPort for WinFocusPort<'_> {
     }
     fn release_host(&mut self, ctx: u64) {
         client::release(ctx);
+    }
+}
+
+#[cfg(windows)]
+struct RealCtrlATeardownPort<'a> {
+    svc: &'a TextService,
+    ec: u32,
+    ctx: &'a ITfContext,
+    tid: u32,
+    me: u64,
+    open: Option<Comp>,
+}
+
+#[cfg(windows)]
+impl CtrlASessionPort for RealCtrlATeardownPort<'_> {
+    fn take_and_clear_state(&mut self) -> (bool, u64) {
+        let open = self.svc.comp.borrow_mut().take();
+        let pending_ctx = self.svc.pending_ctx.borrow_mut().take();
+        let release_ctx = open
+            .as_ref()
+            .map(|c| ctx_id(&c.ctx))
+            .or_else(|| pending_ctx.as_ref().map(ctx_id))
+            .unwrap_or(self.me);
+        self.svc.clear_null_focus_defer();
+        *self.svc.last_preedit.borrow_mut() = (Vec::new(), 0, None);
+        self.svc.clear_anchor_cache();
+        self.svc.clear_layout_retry();
+        self.svc.last_char_kind.set(LastCharKind::Unknown);
+        self.svc.clear_pending_key_meta();
+        let has_open = open.is_some();
+        self.open = open;
+        (has_open, release_ctx)
+    }
+    fn end_stale_open(&mut self) {
+        if let Some(c) = self.open.take() {
+            end_stale(self.ec, self.ctx, self.tid, c);
+        }
+    }
+    fn transfer_pending_to_late(&mut self) {
+        client::transfer_pending_to_late();
+    }
+    fn release_host(&mut self, ctx: u64) {
+        client::release(ctx);
+    }
+}
+
+#[cfg(windows)]
+struct RealCtrlAOuterPort<'a>(&'a TextService_Impl);
+
+#[cfg(windows)]
+impl CtrlAOuterPort for RealCtrlAOuterPort<'_> {
+    fn escape_pending_key(&mut self) {
+        client::escape_pending_key();
+    }
+    fn clear_pending_key_meta(&mut self) {
+        self.0.clear_pending_key_meta();
+    }
+    fn end_own_composition(&mut self) {
+        self.0.end_own_composition();
+    }
+    fn reset_last_char_kind(&mut self) {
+        self.0.last_char_kind.set(LastCharKind::Unknown);
+    }
+    fn sync_openclose_if_idle_ascii(&mut self) {
+        self.0.sync_openclose_if_idle_ascii();
+    }
+    fn record_session_refused(&mut self, hresult: u64) {
+        timing::diag_value(timing::EV_KEY_SESSION_REFUSED, hresult);
+    }
+    fn cand_closed(&mut self) {
+        self.0.cand_closed();
+    }
+    fn poll_ended(&mut self) {
+        self.0.poll_ended();
+    }
+    fn sync_layout_sink_for_comp(&mut self) {
+        self.0.sync_layout_sink_for_comp();
     }
 }
 
@@ -1776,6 +2571,9 @@ impl SetAsciiSessionPort for RealSetAsciiPort<'_> {
         self.svc.last_char_kind.set(LastCharKind::Unknown);
     }
     fn apply_out(&mut self, out: &Out) -> bool {
+        if !out.core_error && self.svc.set_full_width_ctx(self.ctx, out.full_width, Some(out.config_gen)) {
+            self.svc.langbar_sync_pending.set(true);
+        }
         let mut kind = self.svc.last_char_kind.get();
         match self.svc.apply_doc(self.ec, self.ctx, self.sink, self.atoms, out, self.spacing_on, &mut kind) {
             Ok(hl_applied) => {
@@ -1898,9 +2696,13 @@ impl TextService_Impl {
             let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
             self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
+            self.simplified_hotkey_held.set(None);
             self.cand_closed();
             modehint::hide();
             self.poll_ended();
+            self.langbar_sync_pending.set(false);
+            let _ = self.pending_fw_hint.try_borrow_mut().map(|mut s| s.take());
+            self.idle_fw_claimed.set(None);
             if self.layout_source.try_borrow().ok().is_some_and(|s| s.is_some()) {
                 self.schedule_layout_unadvise();
             }
@@ -1921,9 +2723,13 @@ impl TextService_Impl {
             let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
             self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
+            self.simplified_hotkey_held.set(None);
             self.cand_closed();
             modehint::hide();
             self.poll_ended();
+            self.langbar_sync_pending.set(false);
+            let _ = self.pending_fw_hint.try_borrow_mut().map(|mut s| s.take());
+            self.idle_fw_claimed.set(None);
             if self.layout_source.try_borrow().ok().is_some_and(|s| s.is_some()) {
                 self.schedule_layout_unadvise();
             }
@@ -2035,31 +2841,6 @@ impl TextService_Impl {
             .unwrap_or(false)
     }
 
-    /// Disarms `NULL_FOCUS_TIMER` without touching TLS when not armed; returns whether it was armed.
-    fn cancel_null_focus_timer(&self) -> bool {
-        if !self.null_focus_armed.replace(false) {
-            return false;
-        }
-        mark_timer_tls_touched();
-        let _ = NULL_FOCUS_TIMER.try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                if let Some((id, _)) = slot.take() {
-                    // SAFETY: a thread timer set by this thread.
-                    unsafe {
-                        let _ = KillTimer(None, id);
-                    }
-                }
-            }
-        });
-        true
-    }
-
-    /// Cancels `NULL_FOCUS_TIMER` AND clears `null_focus_since_ms`.
-    fn clear_null_focus_defer(&self) {
-        let _ = self.cancel_null_focus_timer();
-        self.null_focus_since_ms.set(None);
-    }
-
     /// Fired when `NULL_FOCUS_GRACE_MS` elapsed after `OnSetFocus(NULL)` without returning to the same doc+context.
     fn flush_null_focus_timeout(&self) {
         let _ = self.guarded(|| {
@@ -2084,13 +2865,33 @@ impl TextService_Impl {
 
     /// Called on entering `test_key_down` / `key_down`: clears `thread_unfocused` and resolves any pending
     /// `OnSetFocus(NULL)` deferral (disarming the timer; keeping `null_focus_since_ms` only for a matching `ctx`).
+    /// A key that gets here before the focus sinks, or while `OPENCLOSE` holds an unattributed close, first puts the
+    /// saved mode of its document back into `OPENCLOSE` (`key_restores_doc_openclose`). An open that no `OnChange`
+    /// reported is taken before that (`open_awaits_read_back`), as `sync_observed_openclose` would take it.
     fn on_key_focus_reconcile(&self, ctx: &ITfContext) {
-        self.thread_unfocused.set(false);
+        let returning = self.thread_unfocused.replace(false);
         let was_armed = self.cancel_null_focus_timer();
         if was_armed || self.null_focus_since_ms.get().is_some() {
             if !self.active_comp_matches_ctx(ctx) {
                 self.null_focus_since_ms.set(None);
                 self.end_own_composition();
+            }
+        }
+        if !self.active.get() {
+            return;
+        }
+        let composing = self.comp.borrow().is_some();
+        if key_restores_doc_openclose(returning, self.unattributed_close.get(), composing, client::has_pending_key()) {
+            if let Some(d) = self.doc_mgr_for(ctx) {
+                // The restore would write this open back to closed, and the read-back after it could no longer tell it apart.
+                if open_awaits_read_back(self.keyboard_open(), self.last_openclose.get()) {
+                    self.last_openclose.set(true);
+                    self.unattributed_close.set(false);
+                    let _ = self.remove_ascii_dim(&d);
+                }
+                // `open_if_new` clears `unattributed_close` once `OPENCLOSE` matches the document: a failed write leaves it for the next key.
+                self.open_if_new(Some(&d), true);
+                self.sync_langbar_icon(false);
             }
         }
     }
@@ -2387,14 +3188,7 @@ impl TextService_Impl {
         }
     }
 
-    fn schedule_poll_action(&self, expected_gen: u64, action: RowAction<PopupShow>) -> bool {
-        let scheduled = self.presentation.try_borrow_mut().is_ok_and(|mut pr| pr.schedule(expected_gen, action));
-        if !scheduled {
-            return false;
-        }
-        // Invalidate any armed `LayoutRetry` from an older same-generation snapshot so an in-flight retry
-        // cannot overwrite the newer `pending` action in `Presentation`.
-        self.clear_layout_retry();
+    fn arm_present_timer(&self) -> bool {
         mark_timer_tls_touched();
         PRESENT_TIMER
             .try_with(|cell| {
@@ -2413,12 +3207,25 @@ impl TextService_Impl {
             .unwrap_or(false)
     }
 
+    fn schedule_poll_action(&self, expected_gen: u64, action: RowAction<PopupShow>) -> bool {
+        let scheduled = self.presentation.try_borrow_mut().is_ok_and(|mut pr| pr.schedule(expected_gen, action));
+        if !scheduled {
+            return false;
+        }
+        // Invalidate any armed `LayoutRetry` from an older same-generation snapshot so an in-flight retry
+        // cannot overwrite the newer `pending` action in `Presentation`.
+        self.clear_layout_retry();
+        self.arm_present_timer()
+    }
+
     fn flush_presentation(&self) {
         let due = self.presentation.try_borrow_mut().ok().and_then(|mut pr| pr.take_due());
         if let Some(action) = due {
             self.apply_row_action(action);
             self.sync_layout_sink_for_comp();
         }
+        // Flush deferred taskbar sync, pending full-width hint, and queued host clears strictly outside `DoEditSession`.
+        self.flush_pending_langbar_sync();
     }
 
     fn check_inertia(&self) {
@@ -2537,6 +3344,13 @@ impl TextService_Impl {
     /// The poll timer fired: when the poller says so, ask for an asynchronous edit session on the context the composition lives in; the poll and the write
     /// happen inside it (`poll_session`), now if the app grants it at once, else when it runs it.
     fn poll_tick(&self) {
+        self.poll_tick_inner();
+        // Flush any deferred taskbar sync unconditionally on EVERY poll_tick exit path
+        // (`in_pending_key()`, `req == None`, and normal `poll_session`), strictly outside `DoEditSession`.
+        self.flush_pending_langbar_sync();
+    }
+
+    fn poll_tick_inner(&self) {
         if self.poller.borrow().in_pending_key() {
             match client::peek_pending_key() {
                 PeekPending::None => {
@@ -2635,6 +3449,7 @@ impl TextService_Impl {
         );
         let outcome = process_pending_timer_reap(&mut port);
         self.finish_pending_key_reap(expected_ui_gen, outcome);
+        self.note_langbar_sync_if_mismatched();
     }
 
     fn finish_pending_key_reap(&self, expected_ui_gen: u64, outcome: TimerReapOutcome<PopupShow>) {
@@ -2689,6 +3504,7 @@ impl TextService_Impl {
         if let Ok(mut p) = self.poller.try_borrow_mut() {
             p.session(req, &mut PollSession { ec, svc: self, expected_ui_gen, t_out: Cell::new(0) });
         }
+        self.note_langbar_sync_if_mismatched();
     }
 
     /// The core's candidate window / prediction row is gone, or the composition it belonged to ended.
@@ -2724,6 +3540,26 @@ impl TextService_Impl {
             }
         }
         self.last_focus_dim.borrow().clone()
+    }
+
+    /// The document that holds the TSF focus right now. Unlike `focused_dim` it never falls back to the last one:
+    /// Windows reports `OnSetFocus(NULL)` as soon as a window is left, and what is written then belongs to no document.
+    fn tsf_focus_dim(&self) -> Option<ITfDocumentMgr> {
+        let mgr = self.thread_mgr.borrow().clone()?;
+        // SAFETY: live interface; `thread_mgr` borrow dropped before COM call.
+        unsafe { mgr.GetFocus() }.ok()
+    }
+
+    /// Files an `OPENCLOSE = 0` that this text service did not write. It becomes the English choice of a document only
+    /// where the user can have made it (`should_record_external_english` on the document that holds the TSF focus);
+    /// anything else is kept as `unattributed_close`. Returns the document that took it.
+    fn take_external_close(&self, thread_unfocused: bool) -> Option<ITfDocumentMgr> {
+        let dim = self.tsf_focus_dim().filter(|d| should_record_external_english(self.is_seen_dim(d), thread_unfocused));
+        if let Some(d) = dim.as_ref() {
+            self.add_ascii_dim(d);
+        }
+        self.unattributed_close.set(dim.is_none());
+        dim
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -2817,7 +3653,8 @@ impl TextService_Impl {
             return;
         };
         let initial_ascii = self.current_ascii_mode();
-        let btn = ComObject::new(LangBarButton::new(self.to_object(), initial_ascii));
+        let initial_simplified = client::last_config().is_some_and(|c| c.simplified_output);
+        let btn = ComObject::new(LangBarButton::new(self.to_object(), initial_ascii, initial_simplified));
         let item: ITfLangBarItem = btn.to_interface::<ITfLangBarItemButton>().into();
         // Zero `RefCell` borrows held across `AddItem`, because TSF synchronously calls `GetInfo`/`GetStatus`/`GetIcon`/`AdviseSink`.
         // SAFETY: live `ITfLangBarItemMgr` and live COM `ITfLangBarItem`.
@@ -2831,12 +3668,490 @@ impl TextService_Impl {
         }
     }
 
+    /// Zero-syscall read of the live taskbar button's cached `simplified` state.
+    fn cached_langbar_simplified(&self) -> Option<bool> {
+        self.langbar
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|b| b.cached_simplified()))
+    }
+
+    /// Zero-syscall read of the live taskbar button's cached `full_width` state.
+    fn cached_langbar_full_width(&self) -> Option<bool> {
+        self.langbar
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|b| b.cached_full_width()))
+    }
+
+    /// Zero-IPC pre-gate for idle English full-width (`!open` / `ascii_mode && !composing`) and taskbar
+    /// `toggle_full_width_from_langbar` (`SEC-01`).
+    fn idle_english_fw_pre_gate(&self, ctx: &ITfContext) -> bool {
+        if !appinfo::process_info().is_some_and(|i| !i.privacy_blocked) {
+            return false;
+        }
+        // SAFETY: live `ITfContext`; read-only TSF view/window query (zero `SendMessage`, zero `RefCell` borrows).
+        let edit_kind = unsafe { crate::privacy_gate::classify_context_edit(ctx) };
+        idle_english_fw_pre_gate_ok(true, edit_kind)
+    }
+
+    /// `OnTestKeyDown` handler for idle English (`!open` or `ascii_mode && !composing`) `Shift+Space`
+    /// and printable full-width output (`SEC-01`, `SEC-05`).
+    /// Returns `Some(true/false)` if handled here, or `None` to fall through to existing logic.
+    fn test_key_down_idle_english_fw(&self, ctx: &ITfContext, vk: u32, raw_mods: Mods) -> Option<bool> {
+        if is_shift_space(vk, raw_mods) {
+            if !self.idle_english_fw_pre_gate(ctx) {
+                return Some(false);
+            }
+            // SEC-01: fail-closed `SYNC_READ` `privacy_gate::sample_context` BEFORE `client::ready()`
+            // so `IS_PASSWORD` / `IS_NUMERIC_PIN` / `FAIL_CLOSED` fields never wake the host or claim `Shift+Space`.
+            let sampled = Rc::new(Cell::new(None));
+            let (s2, ctx2) = (sampled.clone(), ctx.clone());
+            let granted = doc::request(ctx, self.tid.get(), doc::SYNC_READ, move |ec| {
+                // SAFETY: `ec` is the active read edit session for `ctx2`.
+                let verdict = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, None) };
+                s2.set(Some(verdict));
+                Ok(())
+            });
+            if !idle_english_shift_space_privacy_ok(granted.is_ok(), sampled.get()) {
+                return Some(false);
+            }
+            if !client::ready() {
+                return Some(false);
+            }
+            self.sync_langbar_if_simplified_mismatched();
+            let allowed = client::config().is_some_and(|c| c.key_scheme == 1 && c.layout <= 1);
+            return Some(allowed);
+        }
+        if self.is_full_width_ctx(ctx) && keys::idle_english_full_width_char(vk, raw_mods).is_some() {
+            if !self.idle_english_fw_pre_gate(ctx) {
+                return Some(false);
+            }
+            self.idle_fw_claimed.set(Some((vk, mods_to_bits(raw_mods))));
+            return Some(true);
+        }
+        None
+    }
+
+    /// `OnKeyDown` handler for idle English (`!open` or `ascii_mode && !composing`) `Shift+Space`
+    /// and printable full-width output (`SEC-01`, `SEC-05`).
+    /// Returns `Some(true/false)` if handled here, or `None` to fall through to existing logic.
+    fn key_down_idle_english_fw(&self, ctx: &ITfContext, vk: u32, raw_mods: Mods) -> Option<bool> {
+        let claimed = self.idle_fw_claimed.take();
+        if is_shift_space(vk, raw_mods) {
+            if !self.idle_english_fw_pre_gate(ctx) {
+                return Some(false);
+            }
+            // SEC-01: fail-closed `SYNC_READ` `privacy_gate::sample_context` + caret target capture BEFORE `client::ready()`.
+            let sampled = Rc::new(Cell::new(None));
+            let target = Rc::new(Cell::new(None));
+            let (s2, t2, ctx2) = (sampled.clone(), target.clone(), ctx.clone());
+            let granted = doc::request(ctx, self.tid.get(), doc::SYNC_READ, move |ec| {
+                // SAFETY: `ec` is the active read edit session for `ctx2`.
+                let verdict = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, None) };
+                s2.set(Some(verdict));
+                if !verdict.blocks_hint() {
+                    t2.set(modehint::capture_from_context(ec, &ctx2, None));
+                }
+                Ok(())
+            });
+            if !idle_english_shift_space_privacy_ok(granted.is_ok(), sampled.get()) {
+                return Some(false);
+            }
+            // SEC-05: cold-start `key_down` (skipping `test_key_down`) must connect and check live `cfg` before toggling.
+            if !client::ready() {
+                return Some(false);
+            }
+            if !client::config().is_some_and(|c| c.key_scheme == 1 && c.layout <= 1) {
+                return Some(false);
+            }
+            let cur_fw = self.is_full_width_ctx(ctx);
+            let me = ctx_id(ctx);
+            if let Reply::Out(o) = client::set_full_width(me, !cur_fw) {
+                if !o.core_error && self.active.get() {
+                    let _ = self.set_full_width_ctx(ctx, o.full_width, Some(o.config_gen));
+                    client::flush_pending_full_width_clears();
+                    self.sync_langbar_icon(false);
+                    if let Some(adopted_fw) = full_width_out_adopted(client::config(), o.config_gen, o.full_width) {
+                        if let Some(hint_target) = target.take() {
+                            modehint::show_full_width(hint_target, adopted_fw);
+                        }
+                    }
+                }
+            }
+            return Some(true);
+        }
+        if self.is_full_width_ctx(ctx) {
+            if let Some((full_ch, half_ch)) = keys::idle_english_full_width_char(vk, raw_mods) {
+                let pre_gate_ok = self.idle_english_fw_pre_gate(ctx);
+                if !pre_gate_ok {
+                    if !idle_fw_pre_gate_fail_needs_half_fallback(claimed, vk, mods_to_bits(raw_mods)) {
+                        return Some(false);
+                    }
+                }
+                // If `OnTestKeyDown` claimed this char and the field flipped to `ES_PASSWORD` before `OnKeyDown`,
+                // route through `insert_idle_english_fw_char` with `(half_ch, half_ch)` so IMM32/CUAS never
+                // loses the key while guaranteeing zero full-width characters enter a password field.
+                let emit_full = if pre_gate_ok { full_ch } else { half_ch };
+                let tid = self.tid.get();
+                let svc = self.to_object();
+                let ctx2 = ctx.clone();
+                let ok = Rc::new(Cell::new(false));
+                let blocked = Rc::new(Cell::new(!pre_gate_ok));
+                let (ok2, b2) = (ok.clone(), blocked.clone());
+                let granted = doc::request(ctx, tid, doc::SYNC_WRITE, move |ec| {
+                    let svc = svc.get();
+                    let mut kind = svc.last_char_kind.get();
+                    match doc::insert_idle_english_fw_char(ec, &ctx2, emit_full, half_ch, &mut kind) {
+                        Ok(was_blocked) => {
+                            svc.last_char_kind.set(kind);
+                            ok2.set(true);
+                            if was_blocked {
+                                b2.set(true);
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            svc.last_char_kind.set(LastCharKind::Unknown);
+                            Err(e)
+                        }
+                    }
+                });
+                if let Err(e) = &granted {
+                    self.last_char_kind.set(LastCharKind::Unknown);
+                    timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
+                } else if blocked.get() {
+                    // Field transitioned to Password/PIN/FailClosed: downgrade this context to half-width immediately.
+                    let _ = self.set_full_width_ctx(ctx, false, None);
+                    client::set_full_width_if_connected(ctx_id(ctx), false);
+                    self.sync_langbar_icon(false);
+                }
+                return Some(granted.is_ok() && ok.get());
+            }
+        }
+        None
+    }
+
+    /// Current focused context's full-width state for `langbar.rs` right-click menu & tooltip.
+    pub(crate) fn current_full_width_for_menu(&self) -> bool {
+        let Some(dim) = self.focused_dim() else {
+            let _ = self.sync_full_width_generations();
+            return false;
+        };
+        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrow held.
+        let Ok(ctx) = (unsafe { dim.GetTop() }) else {
+            let _ = self.sync_full_width_generations();
+            return false;
+        };
+        self.is_full_width_ctx(&ctx)
+    }
+
+    /// Taskbar right-click menu handler for `MenuCmd::ToggleFullWidth` (`SEC-01`, `SEC-04`).
+    /// Guarded by `has_pending_key`, `context_usable`, `privacy_blocked`, `classify_context_edit != Password`,
+    /// and fail-closed `SYNC_READ` `privacy_gate::sample_context` before any pipe IPC.
+    pub(crate) fn toggle_full_width_from_langbar(&self) {
+        if should_ignore_langbar_ascii_toggle(self.active.get(), client::blocked(), client::has_pending_key()) {
+            return;
+        }
+        let Some(dim) = self.focused_dim() else {
+            return;
+        };
+        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrow held.
+        let Ok(ctx) = (unsafe { dim.GetTop() }) else {
+            return;
+        };
+        if !Self::context_usable(&ctx) {
+            return;
+        }
+        if !self.idle_english_fw_pre_gate(&ctx) {
+            return;
+        }
+        let sampled = Rc::new(Cell::new(None));
+        let target = Rc::new(Cell::new(None));
+        let (s2, t2, ctx2) = (sampled.clone(), target.clone(), ctx.clone());
+        let svc = self.to_object();
+        let granted = doc::request(&ctx, self.tid.get(), doc::SYNC_READ, move |ec| {
+            let svc = svc.get();
+            let comp_owned = svc.comp.try_borrow().ok().and_then(|slot| slot.clone());
+            let matching_comp = comp_owned
+                .filter(|c| same_com_identity(&c.ctx, &ctx2))
+                .map(|c| c.composition);
+            let comp_range = matching_comp.as_ref().and_then(|comp| {
+                // SAFETY: live composition verified to belong to `ctx2` in `ec`.
+                unsafe { comp.GetRange().ok() }
+            });
+            // SAFETY: `ec` is the active read edit session for `ctx2`.
+            let verdict = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
+            s2.set(Some(verdict));
+            if !verdict.blocks_hint() {
+                t2.set(modehint::capture_from_context(ec, &ctx2, matching_comp.as_ref()));
+            }
+            Ok(())
+        });
+        if !idle_english_shift_space_privacy_ok(granted.is_ok(), sampled.get()) {
+            return;
+        }
+        if !client::ready() {
+            return;
+        }
+        if !client::config().is_some_and(|c| c.key_scheme == 1 && c.layout <= 1) {
+            return;
+        }
+        let cur_fw = self.is_full_width_ctx(&ctx);
+        let me = ctx_id(&ctx);
+        if let Reply::Out(o) = client::set_full_width(me, !cur_fw) {
+            if !o.core_error && self.active.get() {
+                let _ = self.set_full_width_ctx(&ctx, o.full_width, Some(o.config_gen));
+                client::flush_pending_full_width_clears();
+                self.sync_langbar_icon(true);
+                if let Some(adopted_fw) = full_width_out_adopted(client::config(), o.config_gen, o.full_width) {
+                    if let Some(hint_target) = target.take() {
+                        modehint::show_full_width(hint_target, adopted_fw);
+                    }
+                }
+            }
+        }
+    }
+
     /// Synchronizes the taskbar icon and tooltip with the focused document's current mode (zero borrow across `OnUpdate`).
     pub(crate) fn sync_langbar_icon(&self, force_notify: bool) {
+        self.langbar_sync_pending.set(false);
         let btn = self.langbar.try_borrow().ok().and_then(|slot| slot.clone());
         if let Some(btn) = btn {
-            btn.sync_state(self.current_ascii_mode(), force_notify);
+            let simplified = client::last_config().is_some_and(|c| c.simplified_output);
+            let full_width = self.current_full_width_for_menu();
+            btn.sync_state(self.current_ascii_mode(), simplified, full_width, force_notify);
         }
+    }
+
+    /// Shows any deferred full-width mode-hint popup ONLY if the focused context, connection, and
+    /// config generation that produced it are still live and valid (strictly outside `DoEditSession`).
+    fn flush_pending_fw_hint(&self) {
+        if let Some((target, on, saved_ctx_id, saved_conn_gen, saved_cfg_gen)) =
+            self.pending_fw_hint.try_borrow_mut().ok().and_then(|mut s| s.take())
+        {
+            let ctx_matches = self.focused_dim().is_some_and(|dim| {
+                // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrow held.
+                unsafe { dim.GetTop() }
+                    .ok()
+                    .is_some_and(|ctx| ctx_id(&ctx) == saved_ctx_id && self.is_full_width_ctx(&ctx) == on)
+            });
+            if ctx_matches
+                && client::conn_gen() == saved_conn_gen
+                && full_width_out_adopted(client::config(), saved_cfg_gen, on) == Some(on)
+            {
+                modehint::show_full_width(target, on);
+            }
+        }
+    }
+
+    /// Zero-syscall mismatch check against `client::last_config().simplified_output` AND the focused
+    /// context's `full_width` state; also flushes any pending full-width mode-hint or queued host clears.
+    /// MUST be called strictly outside `DoEditSession` with zero `RefCell` borrows held.
+    fn sync_langbar_if_simplified_mismatched(&self) {
+        self.flush_pending_fw_hint();
+        client::flush_pending_full_width_clears();
+        let latest_simp = client::last_config().is_some_and(|c| c.simplified_output);
+        let latest_fw = self.current_full_width_for_menu();
+        let was_pending = self.langbar_sync_pending.replace(false);
+        if was_pending
+            || langbar_state_mismatched(
+                self.cached_langbar_simplified(),
+                latest_simp,
+                self.cached_langbar_full_width(),
+                latest_fw,
+            )
+        {
+            self.sync_langbar_icon(false);
+        }
+    }
+
+    /// Records a deferred taskbar sync inside `DoEditSession` (zero COM `OnUpdate` / zero registry / zero `RefCell` borrows held across calls).
+    /// Arms `PRESENT_TIMER` if a deferred UI sync or pending full-width hint is waiting so async sessions
+    /// always flush outside `DoEditSession` even when `RowAction` is `Keep`.
+    fn note_langbar_sync_if_mismatched(&self) {
+        let latest_simp = client::last_config().is_some_and(|c| c.simplified_output);
+        let latest_fw = self.current_full_width_for_menu();
+        if langbar_state_mismatched(
+            self.cached_langbar_simplified(),
+            latest_simp,
+            self.cached_langbar_full_width(),
+            latest_fw,
+        ) {
+            self.langbar_sync_pending.set(true);
+        }
+        let has_fw_hint = self.pending_fw_hint.try_borrow().ok().is_some_and(|s| s.is_some());
+        if (self.langbar_sync_pending.get() || has_fw_hint || client::has_pending_fw_clears()) && !self.present_timer_armed.get() {
+            let _ = self.arm_present_timer();
+        }
+    }
+
+    /// Flushes `langbar_sync_pending`, `pending_fw_hint`, and queued host full-width clears strictly
+    /// outside `DoEditSession` with zero `RefCell` borrows held.
+    fn flush_pending_langbar_sync(&self) {
+        self.flush_pending_fw_hint();
+        client::flush_pending_full_width_clears();
+        let latest_simp = client::last_config().is_some_and(|c| c.simplified_output);
+        let latest_fw = self.current_full_width_for_menu();
+        if self.langbar_sync_pending.replace(false)
+            && langbar_state_mismatched(
+                self.cached_langbar_simplified(),
+                latest_simp,
+                self.cached_langbar_full_width(),
+                latest_fw,
+            )
+        {
+            self.sync_langbar_icon(false);
+        }
+    }
+
+    /// Shared authorization & eligibility gate for `Ctrl+Alt+G` (runs in `test_key_down`, `key_down`, and
+    /// `preserved_key`, strictly before repeat suppression and without calling `client::ready()`).
+    fn is_simplified_hotkey_eligible(&self, ctx: &ITfContext) -> bool {
+        if !client::may_connect()
+            || !client::may_menu_action()
+            || !client::allow_learning_process()
+            || client::version_mismatch()
+        {
+            return false;
+        }
+        // SAFETY: live `ITfContext`; read-only TSF view/window query (zero `SendMessage`, zero `RefCell` borrows held).
+        let edit_kind = unsafe { crate::privacy_gate::classify_context_edit(ctx) };
+        simplified_hotkey_eligible(true, true, true, false, edit_kind)
+    }
+
+    /// Handles `Ctrl+Alt+G` from either `OnPreservedKey` (native TSF hosts) or `key_down` (IMM32/CUAS fallback),
+    /// with zero `RefCell` borrows held across COM or pipe calls.
+    fn handle_simplified_hotkey_down(&self, ctx: &ITfContext, lparam_repeat: bool) -> Result<bool> {
+        let now = client::now_ms();
+        // Only an already-latched press (which previously passed eligibility + SYNC_READ in this focus) may
+        // short-circuit before SYNC_READ; an unlatched `lparam_repeat` still runs SYNC_READ so PASSWORD_OR_PIN
+        // / FAIL_CLOSED contexts never eat or latch on autorepeat.
+        let held_repeat = is_simplified_hotkey_held(self.simplified_hotkey_held.get(), now);
+        match decide_simplified_hotkey_key_down(
+            self.is_simplified_hotkey_eligible(ctx),
+            held_repeat,
+        ) {
+            SimplifiedHotkeyKeyDownAction::IneligiblePass => {
+                self.simplified_hotkey_held.set(None);
+                self.last_char_kind.set(LastCharKind::Unknown);
+                return Ok(false);
+            }
+            SimplifiedHotkeyKeyDownAction::RepeatEat => {
+                self.simplified_hotkey_held.set(Some(now));
+                return Ok(true);
+            }
+            SimplifiedHotkeyKeyDownAction::ProceedToPrivacyGate => {}
+        }
+        // Fail-closed SYNC_READ privacy gate + best-effort caret target capture strictly before any pipe IPC.
+        let sampled = Rc::new(Cell::new(None));
+        let target = Rc::new(Cell::new(None));
+        let (s2, t2, ctx2) = (sampled.clone(), target.clone(), ctx.clone());
+        let svc = self.to_object();
+        let granted = doc::request(ctx, self.tid.get(), doc::SYNC_READ, move |ec| {
+            let svc = svc.get();
+            // Clone `Comp` out of `self.comp` BEFORE any COM call (`same_com_identity` / `GetRange`).
+            let comp_owned = svc.comp.try_borrow().ok().and_then(|slot| slot.clone());
+            let matching_comp = comp_owned
+                .filter(|c| same_com_identity(&c.ctx, &ctx2))
+                .map(|c| c.composition);
+            let comp_range = matching_comp.as_ref().and_then(|comp| {
+                // SAFETY: live composition verified to belong to `ctx2` in `ec`.
+                unsafe { comp.GetRange().ok() }
+            });
+            // SAFETY: `ec` is the active read edit session for `ctx2`.
+            let verdict = unsafe { crate::privacy_gate::sample_context(ec, &ctx2, comp_range.as_ref()) };
+            s2.set(Some(verdict));
+            if !verdict.blocks_hint() {
+                t2.set(modehint::capture_from_context(ec, &ctx2, matching_comp.as_ref()));
+            }
+            Ok(())
+        });
+        let privacy = eval_simplified_hotkey_privacy(granted.is_ok(), sampled.get());
+        if let Some(sens) = privacy.field_sensitive {
+            self.last_field_sensitive.set(sens);
+        }
+        if privacy.reset_last_char_kind {
+            self.last_char_kind.set(LastCharKind::Unknown);
+        }
+        match decide_simplified_hotkey_post_privacy(privacy.allow_toggle, lparam_repeat) {
+            SimplifiedHotkeyPostPrivacyAction::DenyPass => {
+                self.simplified_hotkey_held.set(None);
+                return Ok(false);
+            }
+            SimplifiedHotkeyPostPrivacyAction::RepeatEatNoIpc => {
+                self.simplified_hotkey_held.set(Some(now));
+                return Ok(true);
+            }
+            SimplifiedHotkeyPostPrivacyAction::ToggleAndEat => {}
+        }
+        // Latch before IPC so held autorepeat or any duplicate OnKeyDown delivery is eaten without double-toggling.
+        self.simplified_hotkey_held.set(Some(now));
+        // All security/privacy gates passed: toggle via host (zero RefCell borrows held).
+        // Return Ok(true) even if `menu_action_with_prev` returns `None` so IMM32/CUAS matches `test_key_down`.
+        match client::menu_action_with_prev(shanjie_win_proto::MenuAction::ToggleSimplifiedOutput) {
+            Some((prev_simplified, cfg)) => {
+                if self.active.get() {
+                    self.sync_langbar_icon(true);
+                    if should_show_simplified_popup(prev_simplified, cfg.simplified_output) {
+                        if let Some(hint_target) = target.take() {
+                            modehint::show_simplified(hint_target, cfg.simplified_output);
+                        }
+                    }
+                }
+            }
+            None => {
+                if self.active.get() {
+                    self.sync_langbar_if_simplified_mismatched();
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Handles `ITfKeyEventSink::OnPreservedKey` for `Ctrl+Alt+G` (required on native TSF hosts such as
+    /// Windows 11 Notepad and Chromium, where TSF bypasses `OnTestKeyDown`/`OnKeyDown` for `Alt`-modified chords).
+    fn preserved_key(&self, pic: Ref<'_, ITfContext>, rguid: *const GUID) -> Result<bool> {
+        if rguid.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: checked non-null; TSF passes a valid GUID pointer.
+        let guid = unsafe { *rguid };
+        if guid == GUID_PRESERVEDKEY_SIMPLIFIED_UP {
+            self.simplified_hotkey_held.set(None);
+            return Ok(false);
+        }
+        if guid != GUID_PRESERVEDKEY_SIMPLIFIED {
+            return Ok(false);
+        }
+        self.shift_tap.borrow_mut().interrupt();
+        if !self.active.get() || client::blocked() {
+            self.simplified_hotkey_held.set(None);
+            self.last_char_kind.set(LastCharKind::Unknown);
+            return Ok(false);
+        }
+        if client::has_pending_key() {
+            self.simplified_hotkey_held.set(None);
+            return Ok(false);
+        }
+        let Ok(ctx) = pic.ok() else {
+            self.simplified_hotkey_held.set(None);
+            return Ok(false);
+        };
+        let ctx = ctx.clone();
+        self.on_key_focus_reconcile(&ctx);
+        let _ = self.sync_observed_openclose();
+        if !Self::context_usable(&ctx) {
+            self.simplified_hotkey_held.set(None);
+            self.last_char_kind.set(LastCharKind::Unknown);
+            return Ok(false);
+        }
+        // Verify exact Ctrl+Alt (!Shift, !Win) via GetKeyState so Ctrl+Alt+Shift+G / Ctrl+Alt+Win+G pass through.
+        if !keys::is_simplified_hotkey(keys::VK_G, read_mods()) {
+            self.simplified_hotkey_held.set(None);
+            return Ok(false);
+        }
+        self.handle_simplified_hotkey_down(&ctx, false)
     }
 
     /// Shared mode-toggle entry point for both taskbar `OnClick` and lone Shift release (WIN-SHIFT-TOGGLE §2.1).
@@ -3036,6 +4351,23 @@ impl TextService_Impl {
             let ks: ITfKeystrokeMgr = mgr.cast()?;
             ks.AdviseKeyEventSink(tid, &self.to_interface::<ITfKeyEventSink>(), true)?;
             self.key_sink_on.set(true);
+            // Best-effort TSF PreserveKey for Ctrl+Alt+G (native TSF hosts skip OnTestKeyDown/OnKeyDown
+            // for Alt-modified chords). Gated on process-level privileges (zero pipe, zero HKCU) and never
+            // fails ActivateEx if another TIP already reserved the chord.
+            if should_preserve_simplified_hotkey(
+                client::may_connect(),
+                client::may_menu_action(),
+                client::allow_learning_process(),
+            ) {
+                let desc_down: Vec<u16> = "Shanjie Toggle Simplified Output".encode_utf16().collect();
+                if ks.PreserveKey(tid, &GUID_PRESERVEDKEY_SIMPLIFIED, &SIMPLIFIED_PRESERVED_KEY, &desc_down).is_ok() {
+                    self.simplified_key_preserved.set(true);
+                    let desc_up: Vec<u16> = "Shanjie Toggle Simplified Output (Up)".encode_utf16().collect();
+                    if ks.PreserveKey(tid, &GUID_PRESERVEDKEY_SIMPLIFIED_UP, &SIMPLIFIED_PRESERVED_KEY_UP, &desc_up).is_ok() {
+                        self.simplified_key_up_preserved.set(true);
+                    }
+                }
+            }
             let src: ITfSource = mgr.cast()?;
             let a: IUnknown = self.to_interface::<ITfThreadMgrEventSink>().cast()?;
             self.mgr_cookie.set(Some(src.AdviseSink(&ITfThreadMgrEventSink::IID, &a)?));
@@ -3097,22 +4429,25 @@ impl TextService_Impl {
         };
         if wrote_ok {
             self.last_openclose.set(open);
+            self.unattributed_close.set(false);
         }
         was_closed
     }
 
     /// Reads `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` and reconciles `ascii_dims` + taskbar icon
     /// if the compartment changed externally (e.g. `Ctrl+Space`) without a prior `OnChange` call.
+    /// A close goes through `take_external_close`, under the same guard as in `OnChange`.
     fn sync_observed_openclose(&self) -> bool {
         let open = self.keyboard_open();
         let prev = self.last_openclose.replace(open);
         if open != prev && self.comp.borrow().is_none() && !client::has_pending_key() {
-            if let Some(d) = self.focused_dim() {
-                if open {
+            if open {
+                self.unattributed_close.set(false);
+                if let Some(d) = self.focused_dim() {
                     let _ = self.remove_ascii_dim(&d);
-                } else {
-                    self.add_ascii_dim(&d);
                 }
+            } else {
+                let _ = self.take_external_close(self.thread_unfocused.get() || keyboard_elsewhere_now());
             }
             self.sync_langbar_icon(false);
         }
@@ -3161,6 +4496,7 @@ impl TextService_Impl {
                 let _ = self.set_open_val(&m, self.tid.get(), want_open);
             } else {
                 self.last_openclose.set(want_open);
+                self.unattributed_close.set(false);
             }
         }
     }
@@ -3202,6 +4538,18 @@ impl TextService_Impl {
                     let _ = src.UnadviseSink(c);
                 }
             }
+            let unpreserve_down = self.simplified_key_preserved.replace(false);
+            let unpreserve_up = self.simplified_key_up_preserved.replace(false);
+            if unpreserve_down || unpreserve_up {
+                if let Ok(ks) = mgr.cast::<ITfKeystrokeMgr>() {
+                    if unpreserve_up {
+                        let _ = ks.UnpreserveKey(&GUID_PRESERVEDKEY_SIMPLIFIED_UP, &SIMPLIFIED_PRESERVED_KEY_UP);
+                    }
+                    if unpreserve_down {
+                        let _ = ks.UnpreserveKey(&GUID_PRESERVEDKEY_SIMPLIFIED, &SIMPLIFIED_PRESERVED_KEY);
+                    }
+                }
+            }
             if self.key_sink_on.replace(false) {
                 if let Ok(ks) = mgr.cast::<ITfKeystrokeMgr>() {
                     let _ = ks.UnadviseKeyEventSink(self.tid.get());
@@ -3232,6 +4580,7 @@ impl TextService_Impl {
         self.guarded(|| {
             self.clear_null_focus_defer();
             self.thread_unfocused.set(false);
+            self.unattributed_close.set(false);
             self.end_own_composition();
             self.clear_anchor_cache();
             self.clear_layout_retry();
@@ -3240,6 +4589,10 @@ impl TextService_Impl {
             self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
+            self.langbar_sync_pending.set(false);
+            let _ = self.pending_fw_hint.try_borrow_mut().map(|mut s| s.take());
+            self.idle_fw_claimed.set(None);
+            self.simplified_hotkey_held.set(None);
             cand::destroy();
             self.kill_present_timer();
             self.kill_inertia_timer();
@@ -3249,6 +4602,8 @@ impl TextService_Impl {
             client::close();
             self.seen_dims.borrow_mut().clear();
             self.ascii_dims.borrow_mut().clear();
+            let old_fw = self.full_width_ctxs.borrow_mut().drain_matching(|_| true);
+            drop(old_fw);
             *self.last_focus_dim.borrow_mut() = None;
             *self.thread_mgr.borrow_mut() = None;
             self.last_openclose.set(true);
@@ -3291,6 +4646,7 @@ impl TextService_Impl {
         let vk = wparam.0 as u32;
         if self.observe_shift_or_interrupt_down(vk, lparam) {
             self.clear_commit_tail();
+            self.simplified_hotkey_held.set(None);
             return Ok(false);
         }
 
@@ -3311,77 +4667,147 @@ impl TextService_Impl {
         let ctx = pic.ok()?;
         self.on_key_focus_reconcile(ctx);
         let open = self.sync_observed_openclose();
+        self.idle_fw_claimed.set(None);
+        if !Self::context_usable(ctx) {
+            self.clear_commit_tail();
+            self.last_char_kind.set(LastCharKind::Unknown);
+            timing::diag(if open { timing::EV_TEST_CONTEXT } else { timing::EV_TEST_CLOSED });
+            return Ok(false);
+        }
+        let mods = read_mods();
+        if clears_simplified_hotkey_held_on_down(vk, mods, shift_tap::is_repeat_lparam(lparam.0)) {
+            self.simplified_hotkey_held.set(None);
+        }
+        let has_pending = client::has_pending_key();
+        if !has_pending && keys::is_simplified_hotkey(vk, mods) {
+            if self.is_simplified_hotkey_eligible(ctx) {
+                // SAFETY: no preconditions.
+                timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                return Ok(true);
+            }
+            self.forget_tail_for_passthrough(vk, mods);
+            self.last_char_kind.set(LastCharKind::Unknown);
+            return Ok(false);
+        }
         if !open {
-            if Self::context_usable(ctx) {
-                let mods = read_mods();
-                if closed_openclose_allows_cjk_spacing(
-                    self.comp.borrow().is_some(),
-                    self.sel_open.get(),
-                    client::has_pending_key(),
-                    self.cjk_spacing_active(),
-                    self.last_char_kind.get() == LastCharKind::Han,
-                    cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
-                ) {
+            let has_comp = self.comp.borrow().is_some();
+            let sel_open = self.sel_open.get();
+            if closed_openclose_allows_active_ctrl_a(has_comp, sel_open, has_pending, vk, mods) {
+                if sel_open {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                     return Ok(true);
                 }
-                self.forget_tail_for_passthrough(vk, mods);
-                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
-                self.maybe_show_passthrough_idle_hint(ctx, vk, mods, true);
-            } else {
                 self.clear_commit_tail();
-                self.last_char_kind.set(LastCharKind::Unknown);
+                return self.settle_ctrl_a_in_test_key_down(ctx, has_pending);
             }
+            if !has_comp && !sel_open && !has_pending {
+                if let Some(eat) = self.test_key_down_idle_english_fw(ctx, vk, mods) {
+                    if !eat {
+                        self.forget_tail_for_passthrough(vk, mods);
+                    }
+                    if eat {
+                        // SAFETY: no preconditions.
+                        timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                    } else if !preserves_last_char_kind(vk, mods) {
+                        self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                    }
+                    return Ok(eat);
+                }
+            }
+            if closed_openclose_allows_cjk_spacing(
+                self.comp.borrow().is_some(),
+                self.sel_open.get(),
+                has_pending,
+                self.cjk_spacing_active(),
+                self.last_char_kind.get() == LastCharKind::Han,
+                cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
+            ) {
+                // SAFETY: no preconditions.
+                timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                return Ok(true);
+            }
+            self.forget_tail_for_passthrough(vk, mods);
+            if !preserves_last_char_kind(vk, mods) {
+                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+            }
+            self.maybe_show_passthrough_idle_hint(ctx, vk, mods, true);
             timing::diag(timing::EV_TEST_CLOSED);
             return Ok(false);
         }
-        if !Self::context_usable(ctx) {
-            self.clear_commit_tail();
-            self.last_char_kind.set(LastCharKind::Unknown);
-            timing::diag(timing::EV_TEST_CONTEXT);
-            return Ok(false);
-        }
-        let mods = read_mods();
-        let has_pending = client::has_pending_key();
         let has_comp = self.comp.borrow().is_some();
         let ascii_mode = self.is_ascii_mode(ctx);
         let cjk_spacing_han = self.cjk_spacing_active() && self.last_char_kind.get() == LastCharKind::Han;
-        let live_cfg = if has_pending { None } else { client::config() };
+        let live_cfg = if has_pending { client::last_config() } else { client::config() };
+        let scheme = last_key_scheme();
+        let raw_mods = mods;
+        let idle = !has_comp && !self.sel_open.get() && !has_pending;
+        if ascii_mode && idle {
+            if let Some(eat) = self.test_key_down_idle_english_fw(ctx, vk, raw_mods) {
+                if !eat {
+                    self.forget_tail_for_passthrough(vk, raw_mods);
+                }
+                if eat {
+                    // SAFETY: no preconditions.
+                    timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+                } else if !preserves_last_char_kind(vk, raw_mods) {
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, raw_mods));
+                }
+                return Ok(eat);
+            }
+        }
+        let full_width = self.is_full_width_ctx(ctx);
+        let mods = keys::route_caps(vk, raw_mods, scheme, ascii_mode, idle);
+        let route_mods = |s: Option<u8>| keys::route_caps(vk, raw_mods, s, ascii_mode, idle);
         match decide_test_key_down(
             vk,
-            mods,
+            raw_mods,
             has_comp,
             self.sel_open.get(),
             self.page_keys_open.get(),
             has_pending,
             ascii_mode,
             cjk_spacing_han,
+            full_width,
             live_cfg,
+            scheme,
         ) {
             TestKeyDecision::Eat => {
                 // SAFETY: no preconditions.
                 timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                 Ok(true)
             }
-            TestKeyDecision::NeedReadyCheck(k) => {
+            TestKeyDecision::SettleCtrlAPass => {
+                self.clear_commit_tail();
+                self.settle_ctrl_a_in_test_key_down(ctx, has_pending)
+            }
+            TestKeyDecision::NeedReadyCheck => {
                 // §5.4, §5.6: a key that would only pass through must be refused here, not let go in OnKeyDown (an IMM32 host loses it).
                 if !client::ready() {
                     timing::diag(timing::EV_TEST_UNUSABLE);
-                    self.forget_tail_for_passthrough(vk, mods);
-                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
-                    self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
+                    self.forget_tail_for_passthrough(vk, raw_mods);
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, raw_mods));
+                    self.maybe_show_passthrough_idle_hint(ctx, vk, raw_mods, ascii_mode);
                     return Ok(false);
                 }
-                // A connection made or replaced just now may belong to a host with another ClientConfig: decide again with the live one.
-                let eat = client::config().is_some_and(|cfg| may_eat(&cfg, false, false, k));
+                // Cold-start / post-60s-idle reconnect: Welcome just populated `LAST_CONFIG`;
+                // zero-syscall mismatch check updates taskbar "解" <-> "簡" outside any edit session.
+                self.sync_langbar_if_simplified_mismatched();
+                // A connection made or replaced just now may belong to a host with another ClientConfig: decide again with the live one,
+                // routing Caps Lock again from the raw Mods under its key scheme (WIN-CAPS-SHIFT-1: the first decision used the last-seen
+                // scheme, or scheme 1 for a Caps-on key on a thread without a live connection).
+                let fw_after = self.is_full_width_ctx(ctx);
+                let eat = client::config().is_some_and(|cfg| {
+                    eat_after_ready(vk, raw_mods, &cfg, ascii_mode, self.page_keys_open.get(), fw_after)
+                });
                 if eat {
                     // SAFETY: no preconditions.
                     timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
                 } else {
-                    self.forget_tail_for_passthrough(vk, mods);
-                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
-                    self.maybe_show_passthrough_idle_hint(ctx, vk, mods, ascii_mode);
+                    let live_mods = route_mods(client::config().map(|c| c.key_scheme));
+                    self.forget_tail_for_passthrough(vk, live_mods);
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, live_mods));
+                    self.maybe_show_passthrough_idle_hint(ctx, vk, live_mods, ascii_mode);
                 }
                 Ok(eat)
             }
@@ -3396,6 +4822,34 @@ impl TextService_Impl {
                 Ok(false)
             }
         }
+    }
+
+    /// Settles an active composition (no candidate window open) on `Ctrl+A` directly inside
+    /// `OnTestKeyDown` via `SYNC_WRITE` and returns `Ok(false)` (`pfEaten = FALSE`), so native TSF
+    /// hosts (Win11 Notepad, Edge, Chrome, VS Code / Electron) receive the untouched `Ctrl+A` and
+    /// select all. If the host refuses `SYNC_WRITE` inside `OnTestKeyDown`, leaves state untouched
+    /// and returns `Ok(true)` so `OnKeyDown` runs teardown/fallback. Known limitation (188 VM):
+    /// IMM32/CUAS hosts (`Win+R` `Edit`, `Notepad++` `Scintilla`) settle/commit the composition
+    /// cleanly but CUAS still absorbs that `Ctrl+A` via `VK_PROCESSKEY`.
+    fn settle_ctrl_a_in_test_key_down(&self, ctx: &ITfContext, has_pending: bool) -> Result<bool> {
+        let me = ctx_id(ctx);
+        let tid = self.tid.get();
+        let svc = self.to_object();
+        let ctx2 = ctx.clone();
+        let granted = doc::request(ctx, tid, doc::SYNC_WRITE, move |ec| {
+            let svc = svc.get();
+            let mut port = RealCtrlATeardownPort { svc, ec, ctx: &ctx2, tid, me, open: None };
+            let _ = process_ctrl_a_session(&mut port, has_pending);
+            Ok(())
+        });
+        if granted.is_err() {
+            // SAFETY: no preconditions.
+            timing::diag_value(timing::EV_TEST_TRUE_THREAD, unsafe { GetCurrentThreadId() } as u64);
+            return Ok(true);
+        }
+        self.poller.borrow_mut().key();
+        self.invalidate_presentation();
+        Ok(finish_ctrl_a(&mut RealCtrlAOuterPort(self), has_pending, false, None))
     }
 
     /// Handles a Shift key-up (from either `OnTestKeyUp` or `OnKeyUp`).
@@ -3419,13 +4873,18 @@ impl TextService_Impl {
         if !self.active.get() || client::blocked() || client::has_pending_key() {
             return Ok(false);
         }
-        let ctx = pic.ok()?.clone();
+        let Ok(ctx) = pic.ok() else {
+            self.simplified_hotkey_held.set(None);
+            return Ok(false);
+        };
+        let ctx = ctx.clone();
         if !Self::context_usable(&ctx) {
             return Ok(false);
         }
         let Some(cfg) = client::config_for_shift_tap() else {
             return Ok(false);
         };
+        self.sync_langbar_if_simplified_mismatched();
         if !cfg.shift_toggle || !shift_tap::side_allowed(cfg.shift_side, side) {
             return Ok(false);
         }
@@ -3437,10 +4896,16 @@ impl TextService_Impl {
     }
 
     fn test_key_up(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
+        if clears_simplified_hotkey_held_on_up(wparam.0 as u32) {
+            self.simplified_hotkey_held.set(None);
+        }
         self.handle_shift_up(pic, wparam, lparam)
     }
 
     fn key_up(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<bool> {
+        if clears_simplified_hotkey_held_on_up(wparam.0 as u32) {
+            self.simplified_hotkey_held.set(None);
+        }
         self.handle_shift_up(pic, wparam, lparam)
     }
 
@@ -3449,13 +4914,10 @@ impl TextService_Impl {
         let vk = wparam.0 as u32;
         if self.observe_shift_or_interrupt_down(vk, lparam) {
             self.clear_commit_tail();
+            self.simplified_hotkey_held.set(None);
             return Ok(false);
         }
         let t0 = timing::now_us();
-        // Every key: an edit session the poll timer asked for before it must not ask or write after it,
-        // and any deferred poll presentation is invalidated.
-        self.poller.borrow_mut().key();
-        self.invalidate_presentation();
         // SAFETY: no preconditions.
         timing::diag_value(timing::EV_KEYDOWN_THREAD, unsafe { GetCurrentThreadId() } as u64);
         if !self.active.get() {
@@ -3470,40 +4932,81 @@ impl TextService_Impl {
             timing::diag(timing::EV_KD_UNUSABLE);
             return Ok(false);
         }
-        let ctx = pic.ok()?.clone();
+        let Ok(ctx) = pic.ok() else {
+            self.clear_commit_tail();
+            self.simplified_hotkey_held.set(None);
+            return Ok(false);
+        };
+        let ctx = ctx.clone();
         self.on_key_focus_reconcile(&ctx);
         let open = self.sync_observed_openclose();
         let mods = read_mods();
+        if clears_simplified_hotkey_held_on_down(vk, mods, shift_tap::is_repeat_lparam(lparam.0)) {
+            self.simplified_hotkey_held.set(None);
+        }
+        if !Self::context_usable(&ctx) {
+            self.clear_commit_tail();
+            self.last_char_kind.set(LastCharKind::Unknown);
+            timing::diag(if open { timing::EV_KD_CONTEXT } else { timing::EV_KD_CLOSED });
+            return Ok(false);
+        }
+        if !client::has_pending_key() && keys::is_simplified_hotkey(vk, mods) {
+            self.clear_commit_tail();
+            return self.handle_simplified_hotkey_down(&ctx, shift_tap::is_repeat_lparam(lparam.0));
+        }
+        // Every normal key: an edit session the poll timer asked for before it must not ask or write after it,
+        // and any deferred poll presentation is invalidated.
+        self.poller.borrow_mut().key();
+        self.invalidate_presentation();
         if !open {
-            if !Self::context_usable(&ctx) {
-                self.clear_commit_tail();
-                self.last_char_kind.set(LastCharKind::Unknown);
-                timing::diag(timing::EV_KD_CLOSED);
-                return Ok(false);
+            let has_comp = self.comp.borrow().is_some();
+            let sel_open = self.sel_open.get();
+            let has_pending = client::has_pending_key();
+            if !has_comp && !sel_open && !has_pending {
+                if let Some(eat) = self.key_down_idle_english_fw(&ctx, vk, mods) {
+                    if eat {
+                        self.clear_commit_tail();
+                    } else {
+                        self.forget_tail_for_passthrough(vk, mods);
+                    }
+                    if !eat && !preserves_last_char_kind(vk, mods) {
+                        self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                    }
+                    return Ok(eat);
+                }
             }
-            if !closed_openclose_allows_cjk_spacing(
-                self.comp.borrow().is_some(),
-                self.sel_open.get(),
-                client::has_pending_key(),
-                self.cjk_spacing_active(),
-                self.last_char_kind.get() == LastCharKind::Han,
-                cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
-            ) {
+            if !closed_openclose_allows_active_ctrl_a(has_comp, sel_open, has_pending, vk, mods)
+                && !closed_openclose_allows_cjk_spacing(
+                    has_comp,
+                    sel_open,
+                    has_pending,
+                    self.cjk_spacing_active(),
+                    self.last_char_kind.get() == LastCharKind::Han,
+                    cjk_spacing::strict_ascii_alnum(vk, mods).is_some(),
+                )
+            {
                 self.forget_tail_for_passthrough(vk, mods);
-                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                if !preserves_last_char_kind(vk, mods) {
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+                }
                 self.maybe_show_passthrough_idle_hint(&ctx, vk, mods, true);
                 timing::diag(timing::EV_KD_CLOSED);
                 return Ok(false);
             }
         }
-        if !Self::context_usable(&ctx) {
-            self.clear_commit_tail();
-            self.last_char_kind.set(LastCharKind::Unknown);
-            timing::diag(timing::EV_KD_CONTEXT);
-            return Ok(false);
-        }
         let ascii_mode = !open || self.is_ascii_mode(&ctx);
         let shift_toggle_on = client::last_config().is_some_and(|c| c.shift_toggle);
+        let raw_mods = mods;
+        // WIN-CAPS-SHIFT-1 §2.2: same route as `OnTestKeyDown`: scheme 1 Chinese mode clears `caps` so keys behave like Caps off.
+        let idle = self.comp.borrow().is_none() && !self.sel_open.get() && !client::has_pending_key();
+        // A host can send `OnKeyDown` with no `OnTestKeyDown` before it (Win11 Notepad, the first key of a new process: 188 VM
+        // 2026-12-19). Without a live connection the scheme is unknown or cached from before an idle close (the host may have
+        // restarted with another), and a Caps-on letter would be routed under it. Connect first, as `OnTestKeyDown` does, so the
+        // key is routed under the live scheme.
+        if key_down_needs_ready(vk, raw_mods, idle, ascii_mode, client::config(), self.page_keys_open.get()) {
+            let _ = client::ready();
+        }
+        let mods = keys::route_caps(vk, raw_mods, last_key_scheme(), ascii_mode, idle);
         if client::has_pending_key() && vk == 0x1B && !mods.alt && !mods.win && !mods.ctrl {
             let me = ctx_id(&ctx);
             let tid = self.tid.get();
@@ -3534,6 +5037,25 @@ impl TextService_Impl {
             self.sync_openclose_if_idle_ascii();
             return Ok(true);
         }
+        let has_comp = self.comp.borrow().is_some();
+        let sel_open = self.sel_open.get();
+        let has_pending = client::has_pending_key();
+        if (has_comp || sel_open || has_pending) && keys::is_ctrl_a(vk, raw_mods) {
+            // Liu: Ctrl+A settles the composition and the app then selects all, so the recorded tail no longer sits before the caret.
+            self.clear_commit_tail();
+            let me = ctx_id(&ctx);
+            let tid = self.tid.get();
+            let svc = self.to_object();
+            let ctx2 = ctx.clone();
+            let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
+                let svc = svc.get();
+                let mut port = RealCtrlATeardownPort { svc, ec, ctx: &ctx2, tid, me, open: None };
+                let _ = process_ctrl_a_session(&mut port, has_pending);
+                Ok(())
+            });
+            let refused_hr = granted.as_ref().err().map(|e| e.code().0 as u32 as u64);
+            return Ok(finish_ctrl_a(&mut RealCtrlAOuterPort(self), has_pending, sel_open, refused_hr));
+        }
         if client::has_pending_key() {
             if keys::is_typing_key(vk, mods) {
                 let _ = self.idle_hint.borrow_mut().on_typing_key(shift_toggle_on, true, client::now_ms());
@@ -3549,7 +5071,7 @@ impl TextService_Impl {
             let granted = doc::request(&ctx, tid, doc::SYNC_WRITE, move |ec| {
                 let svc = svc.get();
                 let mut port = RealPendingKeyPort::new(svc, ec, &ctx2, tid, me, atoms, &sink, spacing_on);
-                let res = process_next_key_during_pending(&mut port, vk, mods, ascii_mode, t0);
+                let res = process_next_key_during_pending(&mut port, vk, raw_mods, ascii_mode, t0);
                 let out = match res {
                     NextKeyOutcome::Applied { applied, emit_ev_key } => Outcome {
                         ran: applied.ran,
@@ -3599,12 +5121,14 @@ impl TextService_Impl {
                 timing::diag_value(timing::EV_KEY_SESSION_REFUSED, e.code().0 as u32 as u64);
                 self.poll_sync();
                 self.sync_layout_sink_for_comp();
+                self.sync_langbar_if_simplified_mismatched();
                 return Ok(false);
             }
             let o = outcome.take();
             if o.still_pending {
                 cand::prewarm();
                 self.poll_sync();
+                self.sync_langbar_if_simplified_mismatched();
                 return Ok(true);
             }
             if o.entered_pending {
@@ -3617,6 +5141,7 @@ impl TextService_Impl {
                 self.poller.borrow_mut().enter_pending_key(client::now_ms());
                 self.poll_sync();
                 self.sync_layout_sink_for_comp();
+                self.sync_langbar_if_simplified_mismatched();
                 return Ok(true);
             }
             if o.pass {
@@ -3624,6 +5149,7 @@ impl TextService_Impl {
                 self.poll_ended();
                 self.sync_layout_sink_for_comp();
                 self.sync_openclose_if_idle_ascii();
+                self.sync_langbar_if_simplified_mismatched();
                 return Ok(o.eaten);
             }
             if o.ran || o.eaten {
@@ -3650,6 +5176,7 @@ impl TextService_Impl {
                 self.sync_layout_sink_for_comp();
                 self.sync_openclose_if_idle_ascii();
             }
+            self.sync_langbar_if_simplified_mismatched();
             return Ok(o.eaten);
         }
         let window = self.sel_open.get();
@@ -3658,6 +5185,17 @@ impl TextService_Impl {
         let idle_due = keys::is_typing_key(vk, mods)
             && self.idle_hint.borrow_mut().on_typing_key(true, composing_now, client::now_ms());
         if ascii_mode && !composing_now {
+            if let Some(eat) = self.key_down_idle_english_fw(&ctx, vk, raw_mods) {
+                if eat {
+                    self.clear_commit_tail();
+                } else {
+                    self.forget_tail_for_passthrough(vk, raw_mods);
+                }
+                if !eat && !preserves_last_char_kind(vk, raw_mods) {
+                    self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, raw_mods));
+                }
+                return Ok(eat);
+            }
             if self.cjk_spacing_active() && self.last_char_kind.get() == LastCharKind::Han {
                 if let Some(ch) = cjk_spacing::strict_ascii_alnum(vk, mods) {
                     let tid = self.tid.get();
@@ -3694,7 +5232,9 @@ impl TextService_Impl {
                 self.show_idle_mode_hint(&ctx, true);
             }
             self.forget_tail_for_passthrough(vk, mods);
-            self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+            if !preserves_last_char_kind(vk, mods) {
+                self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
+            }
             return Ok(false);
         }
         let Some(raw_k) = map_key(vk, mods, self.page_keys_open.get()) else {
@@ -3703,6 +5243,8 @@ impl TextService_Impl {
             }
             if !composing_now {
                 self.forget_tail_for_passthrough(vk, mods);
+            }
+            if !composing_now && !preserves_last_char_kind(vk, mods) {
                 self.last_char_kind.set(cjk_spacing::passthrough_next_kind(vk, mods));
             }
             timing::diag(timing::EV_KD_UNMAPPED);
@@ -3754,13 +5296,15 @@ impl TextService_Impl {
                 && leftctx::should_read_for_key(k)
                 && client::allows_left_context()
             {
+                let trim_spaces = client::last_config().is_some_and(|c| c.space_behavior == 1 && matches!(c.layout, 0 | 1));
                 match appinfo::process_info() {
-                    Some(info) if !info.privacy_blocked => svc.choose_context(&ctx2, doc::read_left_context(ec, &ctx2, info.is_terminal), info.is_terminal),
+                    Some(info) if !info.privacy_blocked => svc.choose_context(&ctx2, doc::read_left_context(ec, &ctx2, info.is_terminal, trim_spaces), info.is_terminal),
                     _ => Vec::new(),
                 }
             } else {
                 Vec::new()
             };
+            let fw_before = svc.is_full_width_ctx(&ctx2);
             let reply = client::key(me, k, composing, allow_learning, left_context);
             // Event 66 starts when the answer is in hand.
             let t_out = timing::now_us();
@@ -3769,7 +5313,7 @@ impl TextService_Impl {
                 Reply::Pending => {
                     let _old_meta = svc.pending_key_meta.borrow_mut().replace(PendingKeyMeta {
                         vk,
-                        mods: mods_to_bits(mods),
+                        mods: mods_to_bits(raw_mods),
                         // Entering PendingKey returns Ok(true) (pfEaten = TRUE) from OnKeyDown, so deferred reap
                         // must treat the key as claimed when checking Rule 21 printable-ASCII passthrough.
                         composing_before: true,
@@ -3817,17 +5361,20 @@ impl TextService_Impl {
             if out.core_error {
                 return Ok(());
             }
+            let fw_synced = svc.set_full_width_ctx(&ctx2, out.full_width, Some(out.config_gen));
+            let adopted_fw = full_width_out_adopted(client::config(), out.config_gen, out.full_width);
+            let fw_toggled = adopted_fw.is_some_and(|fw| fw != fw_before);
             let mut kind = svc.last_char_kind.get();
             match svc.apply_doc(ec, &ctx2, &sink, atoms, &out, spacing_on, &mut kind) {
                 Ok(hl_applied) => {
-                    let eaten = if let Some(ch) = passthrough_commit_char(composing_before, &out, vk, mods) {
+                    let eaten = if let Some(ch) = passthrough_commit_char(composing_before, &out, vk, raw_mods) {
                         svc.clear_commit_tail();
-                        let res = if spacing_on && kind == LastCharKind::Han && cjk_spacing::strict_ascii_alnum(vk, mods).is_some() {
+                        let res = if spacing_on && kind == LastCharKind::Han && cjk_spacing::strict_ascii_alnum(vk, raw_mods).is_some() {
                             doc::insert_spaced_ascii(ec, &ctx2, ch, &mut kind)
                         } else {
                             let r = doc::insert_plain_ascii(ec, &ctx2, ch);
                             if r.is_ok() {
-                                kind = cjk_spacing::passthrough_next_kind(vk, mods);
+                                kind = cjk_spacing::passthrough_next_kind(vk, raw_mods);
                             }
                             r
                         };
@@ -3840,7 +5387,7 @@ impl TextService_Impl {
                     } else {
                         if !out.handled {
                             svc.clear_commit_tail();
-                            kind = cjk_spacing::passthrough_next_kind(vk, mods);
+                            kind = cjk_spacing::passthrough_next_kind(vk, raw_mods);
                         }
                         out.handled
                     };
@@ -3850,7 +5397,14 @@ impl TextService_Impl {
                     let page_keys_open = keys::page_keys_open(&out);
                     let sel_open = out.candidate_selected >= 0;
                     let action = capture_action(ec, &ctx2, &svc.comp, &svc.last_anchor, &out, t_out, privacy.suppress_cand, ascii_mode);
-                    let mode_hint = if should_show_post_key_idle_hint(idle_due, client::last_config(), privacy.blocks_hint()) {
+                    let fw_hint = if fw_toggled && !privacy.blocks_hint() {
+                        let hint_comp = svc.comp.borrow().clone();
+                        modehint::capture_from_context(ec, &ctx2, hint_comp.as_ref().map(|c| &c.composition))
+                            .map(|t| (t, out.full_width))
+                    } else {
+                        None
+                    };
+                    let mode_hint = if fw_hint.is_none() && should_show_post_key_idle_hint(idle_due, client::last_config(), privacy.blocks_hint()) {
                         let hint_comp = svc.comp.borrow().clone();
                         modehint::capture_from_context(ec, &ctx2, hint_comp.as_ref().map(|c| &c.composition))
                     } else {
@@ -3863,6 +5417,8 @@ impl TextService_Impl {
                         sel_open,
                         action,
                         mode_hint,
+                        fw_changed: fw_synced || fw_toggled,
+                        fw_hint,
                         pending: out.pending,
                         pred_pending: out.pred_pending,
                         keep_ui: false,
@@ -3897,6 +5453,7 @@ impl TextService_Impl {
                 self.poller.borrow_mut().enter_pending_key(client::now_ms());
                 self.poll_sync();
                 self.sync_layout_sink_for_comp();
+                self.sync_langbar_if_simplified_mismatched();
                 return Ok(true);
             }
             self.clear_pending_key_meta();
@@ -3905,6 +5462,7 @@ impl TextService_Impl {
             self.cand_closed();
             self.poll_ended();
             self.sync_layout_sink_for_comp();
+            self.sync_langbar_if_simplified_mismatched();
             return Ok(false);
         }
         // The candidate window / prediction bar follows the answer, outside the edit session.
@@ -3921,9 +5479,14 @@ impl TextService_Impl {
             }
         }
         if granted.is_ok() {
-            if let Some(hint_target) = o.mode_hint {
+            if let Some((target, fw)) = o.fw_hint {
+                modehint::show_full_width(target, fw);
+            } else if let Some(hint_target) = o.mode_hint {
                 modehint::show(hint_target, ascii_mode);
             }
+        }
+        if o.fw_changed {
+            self.sync_langbar_icon(false);
         }
         if o.ran {
             // Event 3 ends after the window is updated: the DLL's whole share of one key.
@@ -3953,6 +5516,7 @@ impl TextService_Impl {
         } else if granted.is_err() {
             self.sync_layout_sink_for_comp();
         }
+        self.sync_langbar_if_simplified_mismatched();
         Ok(o.eaten && granted.is_ok())
     }
 
@@ -4056,6 +5620,7 @@ impl TextService_Impl {
                                     self.sync_layout_sink_for_comp();
                                 }
                             }
+                            self.sync_langbar_if_simplified_mismatched();
                             return;
                         }
                         CandPendingAction::Proceed => {}
@@ -4167,6 +5732,9 @@ impl TextService_Impl {
                         });
                         return Ok(());
                     }
+                    if svc.set_full_width_ctx(&ctx2, out.full_width, Some(out.config_gen)) {
+                        svc.langbar_sync_pending.set(true);
+                    }
                     if matches!(action, cand::CandAction::Page(_)) && !out.handled {
                         o2.set(Outcome {
                             ran: true,
@@ -4221,6 +5789,7 @@ impl TextService_Impl {
                         self.poller.borrow_mut().enter_pending_key(client::now_ms());
                         self.poll_sync();
                         self.sync_layout_sink_for_comp();
+                        self.sync_langbar_if_simplified_mismatched();
                         return;
                     }
                     self.clear_pending_key_meta();
@@ -4229,6 +5798,7 @@ impl TextService_Impl {
                     self.cand_closed();
                     self.poll_ended();
                     self.sync_layout_sink_for_comp();
+                    self.sync_langbar_if_simplified_mismatched();
                     return;
                 }
                 if o.ran || o.eaten {
@@ -4266,6 +5836,7 @@ impl TextService_Impl {
                 } else {
                     self.sync_layout_sink_for_comp();
                 }
+                self.sync_langbar_if_simplified_mismatched();
             },
             || {
                 self.clear_null_focus_defer();
@@ -4282,6 +5853,9 @@ impl TextService_Impl {
                 self.cand_closed();
                 modehint::hide();
                 self.poll_ended();
+                self.langbar_sync_pending.set(false);
+                let _ = self.pending_fw_hint.try_borrow_mut().map(|mut s| s.take());
+                self.idle_fw_claimed.set(None);
                 if self.layout_source.try_borrow().ok().is_some_and(|s| s.is_some()) {
                     self.schedule_layout_unadvise();
                 }
@@ -4359,6 +5933,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         self.guarded(|| {
             let _ = self.shift_tap.try_borrow_mut().map(|mut s| s.interrupt());
             let _ = self.idle_hint.try_borrow_mut().map(|mut h| h.on_focus_or_deactivate());
+            self.simplified_hotkey_held.set(None);
             Ok(())
         })
     }
@@ -4374,8 +5949,8 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnKeyUp(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         self.guarded_key(|| self.key_up(pic, wparam, lparam))
     }
-    fn OnPreservedKey(&self, _pic: Ref<'_, ITfContext>, _rguid: *const GUID) -> Result<BOOL> {
-        Ok(FALSE)
+    fn OnPreservedKey(&self, pic: Ref<'_, ITfContext>, rguid: *const GUID) -> Result<BOOL> {
+        self.guarded_key(|| self.preserved_key(pic, rguid))
     }
 }
 
@@ -4395,6 +5970,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
     fn OnUninitDocumentMgr(&self, pdim: Ref<'_, ITfDocumentMgr>) -> Result<()> {
         self.guarded(|| {
             let mut removed_ascii = false;
+            let mut removed_fw = false;
             let mut matches_layout_doc_mgr = false;
             let mut matches_last_focus = false;
             if let Ok(d) = pdim.ok() {
@@ -4406,6 +5982,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                     dims.retain(|x| !same_com_identity(x, d));
                     removed_ascii = dims.len() != before;
                 }
+                removed_fw = self.clear_full_width_for_doc(d);
                 {
                     let mut last = self.last_focus_dim.borrow_mut();
                     if last.as_ref().is_some_and(|x| same_com_identity(x, d)) {
@@ -4420,7 +5997,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                     self.end_own_composition();
                 }
             }
-            if removed_ascii {
+            if removed_ascii || removed_fw {
                 self.sync_langbar_icon(false);
             }
             if matches_layout_doc_mgr {
@@ -4451,6 +6028,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
+            self.simplified_hotkey_held.set(None);
             if let Ok(d) = pdimfocus.ok() {
                 let _ = self.cancel_null_focus_timer();
                 let since = self.null_focus_since_ms.take();
@@ -4468,7 +6046,7 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
                     self.end_own_composition();
                 }
                 let returning = self.thread_unfocused.replace(false);
-                let restore_doc = should_restore_doc_openclose(switched_doc, returning);
+                let restore_doc = should_restore_doc_openclose(switched_doc, returning, self.unattributed_close.get());
                 if !restore_doc {
                     let _ = self.sync_observed_openclose();
                 }
@@ -4511,6 +6089,9 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
             let Ok(ctx) = pic.ok() else {
                 return Ok(());
             };
+            if self.clear_full_width_for_ctx(ctx) {
+                self.sync_langbar_icon(false);
+            }
             let popped_key = com_identity_key(ctx);
             let matches_layout = self.layout_ctx_key.get() == Some(popped_key);
             let matches_comp = self
@@ -4554,6 +6135,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
             self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
+            self.simplified_hotkey_held.set(None);
             let cur_dim = self
                 .thread_mgr
                 .borrow()
@@ -4585,6 +6167,7 @@ impl ITfThreadFocusSink_Impl for TextService_Impl {
             self.clear_commit_tail();
             self.last_char_kind.set(LastCharKind::Unknown);
             self.last_field_sensitive.set(false);
+            self.simplified_hotkey_held.set(None);
             modehint::hide();
             self.end_own_composition();
             self.sync_openclose_if_idle_ascii();
@@ -4610,13 +6193,16 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
             }
             let open = self.keyboard_open();
             self.last_openclose.set(open);
+            if open {
+                self.unattributed_close.set(false);
+            }
             let composing = self.comp.borrow().is_some();
             let has_pending_key = client::has_pending_key();
-            let thread_unfocused = self.thread_unfocused.get();
-            let dim = self.focused_dim();
+            // `OnKillThreadFocus` is about 100 ms late: the foreground queue says where the keyboard is right now.
+            let thread_unfocused = self.thread_unfocused.get() || keyboard_elsewhere_now();
             match decide_openclose_change(open, composing, has_pending_key, thread_unfocused) {
                 OpenCloseAction::SyncChineseIdle => {
-                    if let Some(d) = dim {
+                    if let Some(d) = self.focused_dim() {
                         let _ = self.remove_ascii_dim(&d);
                         // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
                         if let Ok(ctx) = unsafe { d.GetTop() } {
@@ -4629,21 +6215,22 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                     self.sync_langbar_icon(false);
                 }
                 OpenCloseAction::SyncEnglishIdle => {
-                    if let Some(d) = dim {
-                        if should_record_external_english(self.is_seen_dim(&d), thread_unfocused) {
-                            self.add_ascii_dim(&d);
-                            // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
-                            if let Ok(ctx) = unsafe { d.GetTop() } {
-                                if Self::context_usable(&ctx) {
-                                    self.show_idle_mode_hint(&ctx, true);
-                                }
+                    if let Some(d) = self.take_external_close(thread_unfocused) {
+                        // SAFETY: live `ITfDocumentMgr`; zero `RefCell` borrows held.
+                        if let Ok(ctx) = unsafe { d.GetTop() } {
+                            if Self::context_usable(&ctx) {
+                                self.show_idle_mode_hint(&ctx, true);
                             }
-                            self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
                         }
+                        self.idle_hint.borrow_mut().on_toggle_shown(client::now_ms());
                     }
                     self.sync_langbar_icon(false);
                 }
                 OpenCloseAction::SyncIconOnly => {
+                    // A close that lands while the keyboard is on another thread is nobody's choice either.
+                    if !open && thread_unfocused {
+                        self.unattributed_close.set(true);
+                    }
                     self.sync_langbar_icon(false);
                 }
             }
@@ -4953,6 +6540,7 @@ mod tests {
             handled: false,
             pending: false,
             pred_pending: false,
+            full_width: false,
             commit: vec![0x300C],
             preedit: Vec::new(),
             cursor_utf16: 0,
@@ -5074,6 +6662,8 @@ mod tests {
         read_left_calls: u32,
         left_context_value: Vec<u16>,
         ascii_on_cfg: bool,
+        key_scheme: Option<u8>,
+        key_scheme_after_reap: Option<Option<u8>>,
         now_us: u64,
         timings: Vec<(u32, u64, u64)>,
         kind_reset_calls: u32,
@@ -5103,6 +6693,8 @@ mod tests {
                 read_left_calls: 0,
                 left_context_value: "前文".encode_utf16().collect(),
                 ascii_on_cfg: true,
+                key_scheme: None,
+                key_scheme_after_reap: None,
                 now_us: 1_800_000,
                 timings: Vec::new(),
                 kind_reset_calls: 0,
@@ -5185,6 +6777,9 @@ mod tests {
             self.timings.push((event, a, b));
         }
         fn reap_pending_key(&mut self, _wait_ms: Option<u64>) -> ReapResult {
+            if let Some(next) = self.key_scheme_after_reap {
+                self.key_scheme = next;
+            }
             self.reap_result.clone()
         }
         fn escape_pending_key(&mut self) {
@@ -5192,6 +6787,9 @@ mod tests {
         }
         fn ascii_on_cfg(&self) -> bool {
             self.ascii_on_cfg
+        }
+        fn key_scheme(&self) -> Option<u8> {
+            self.key_scheme
         }
         fn allows_left_context_for(&self, k: Key) -> bool {
             crate::leftctx::should_read_for_key(k)
@@ -5222,6 +6820,7 @@ mod tests {
             handled: true,
             pending: false,
             pred_pending: false,
+            full_width: false,
             commit: commit_u16,
             cursor_utf16: preedit.len() as u32,
             preedit,
@@ -5411,10 +7010,36 @@ mod tests {
         assert!(!should_record_external_english(false, true));
 
         // Focus restoration triggers on either doc switch OR returning after OnKillThreadFocus (incl. OnSetThreadFocus cur_dim==None).
-        assert!(!should_restore_doc_openclose(false, false));
-        assert!(should_restore_doc_openclose(true, false));
-        assert!(should_restore_doc_openclose(false, true));
-        assert!(should_restore_doc_openclose(true, true));
+        assert!(!should_restore_doc_openclose(false, false, false));
+        assert!(should_restore_doc_openclose(true, false, false));
+        assert!(should_restore_doc_openclose(false, true, false));
+        assert!(should_restore_doc_openclose(true, true, false));
+        // ... OR while OPENCLOSE holds a close that no document took, even on the same document with no thread loss.
+        assert!(should_restore_doc_openclose(false, false, true));
+    }
+
+    #[test]
+    fn keyboard_is_elsewhere_needs_a_positive_reading() {
+        assert!(!keyboard_is_elsewhere(None, 7), "nothing to read is not a proof");
+        assert!(!keyboard_is_elsewhere(Some(7), 7));
+        assert!(keyboard_is_elsewhere(Some(8), 7));
+    }
+
+    #[test]
+    fn key_restores_doc_openclose_only_while_idle() {
+        assert!(!key_restores_doc_openclose(false, false, false, false), "an ordinary key restores nothing");
+        assert!(key_restores_doc_openclose(true, false, false, false), "first key after OnKillThreadFocus, before any focus sink");
+        assert!(key_restores_doc_openclose(false, true, false, false), "a key that meets an unattributed close");
+        assert!(!key_restores_doc_openclose(true, true, true, false), "never under a live composition");
+        assert!(!key_restores_doc_openclose(true, true, false, true), "never with a PendingKey in flight");
+    }
+
+    #[test]
+    fn open_awaits_read_back_only_while_the_last_seen_value_is_closed() {
+        assert!(open_awaits_read_back(true, false), "open now, closed when last seen");
+        assert!(!open_awaits_read_back(true, true), "an open already seen is not new");
+        assert!(!open_awaits_read_back(false, false));
+        assert!(!open_awaits_read_back(false, true), "a close is not taken here: it goes through take_external_close");
     }
 
     #[test]
@@ -5504,7 +7129,7 @@ mod tests {
         // unchanged `ascii` is verified behaviorally on Windows by
         // `langbar::win_tests::sync_state_force_notify_emits_icon_tooltip_and_status_on_unchanged_ascii`.
         assert!(!should_defer_null_focus(false, false));
-        assert!(!should_restore_doc_openclose(false, false));
+        assert!(!should_restore_doc_openclose(false, false, false));
         assert_eq!(decide_null_focus_return(false, false, true), NullFocusReturnAction::EndComp);
     }
 
@@ -5739,6 +7364,300 @@ mod tests {
         assert_eq!(port.released_ctxs, vec![7]);
     }
 
+    struct MockCtrlASessionPort {
+        events: Vec<&'static str>,
+        has_open: bool,
+        comp_ctx: Option<u64>,
+        pending_ctx: Option<u64>,
+        me: u64,
+        last_preedit_cleared: bool,
+        anchor_cleared: bool,
+        layout_retry_cleared: bool,
+        null_focus_cleared: bool,
+        char_kind_reset: bool,
+        pending_meta_cleared: bool,
+        released_ctxs: Vec<u64>,
+    }
+
+    impl MockCtrlASessionPort {
+        fn new(comp_ctx: Option<u64>, pending_ctx: Option<u64>, me: u64) -> Self {
+            Self {
+                events: Vec::new(),
+                has_open: comp_ctx.is_some(),
+                comp_ctx,
+                pending_ctx,
+                me,
+                last_preedit_cleared: false,
+                anchor_cleared: false,
+                layout_retry_cleared: false,
+                null_focus_cleared: false,
+                char_kind_reset: false,
+                pending_meta_cleared: false,
+                released_ctxs: Vec::new(),
+            }
+        }
+    }
+
+    impl CtrlASessionPort for MockCtrlASessionPort {
+        fn take_and_clear_state(&mut self) -> (bool, u64) {
+            self.events.push("take_and_clear");
+            let open = self.comp_ctx.take();
+            let pending = self.pending_ctx.take();
+            let release_ctx = open.or(pending).unwrap_or(self.me);
+            self.null_focus_cleared = true;
+            self.last_preedit_cleared = true;
+            self.anchor_cleared = true;
+            self.layout_retry_cleared = true;
+            self.char_kind_reset = true;
+            self.pending_meta_cleared = true;
+            self.has_open = false;
+            (open.is_some(), release_ctx)
+        }
+        fn end_stale_open(&mut self) {
+            self.events.push("end_stale_open");
+        }
+        fn transfer_pending_to_late(&mut self) {
+            self.events.push("transfer_pending_to_late");
+        }
+        fn release_host(&mut self, ctx: u64) {
+            self.events.push("release_host");
+            self.released_ctxs.push(ctx);
+        }
+    }
+
+    #[derive(Default)]
+    struct MockCtrlAOuterPort {
+        events: Vec<&'static str>,
+        escaped: u32,
+        cleared_meta: u32,
+        ended_own: u32,
+        reset_kind: u32,
+        synced_openclose: u32,
+        refused_hrs: Vec<u64>,
+        cand_closed: u32,
+        poll_ended: u32,
+        synced_layout: u32,
+    }
+
+    impl CtrlAOuterPort for MockCtrlAOuterPort {
+        fn escape_pending_key(&mut self) {
+            self.events.push("escape_pending_key");
+            self.escaped += 1;
+        }
+        fn clear_pending_key_meta(&mut self) {
+            self.events.push("clear_pending_key_meta");
+            self.cleared_meta += 1;
+        }
+        fn end_own_composition(&mut self) {
+            self.events.push("end_own_composition");
+            self.ended_own += 1;
+        }
+        fn reset_last_char_kind(&mut self) {
+            self.events.push("reset_last_char_kind");
+            self.reset_kind += 1;
+        }
+        fn sync_openclose_if_idle_ascii(&mut self) {
+            self.events.push("sync_openclose_if_idle_ascii");
+            self.synced_openclose += 1;
+        }
+        fn record_session_refused(&mut self, hresult: u64) {
+            self.events.push("record_session_refused");
+            self.refused_hrs.push(hresult);
+        }
+        fn cand_closed(&mut self) {
+            self.events.push("cand_closed");
+            self.cand_closed += 1;
+        }
+        fn poll_ended(&mut self) {
+            self.events.push("poll_ended");
+            self.poll_ended += 1;
+        }
+        fn sync_layout_sink_for_comp(&mut self) {
+            self.events.push("sync_layout_sink_for_comp");
+            self.synced_layout += 1;
+        }
+    }
+
+    #[test]
+    fn decide_test_key_down_ctrl_a_eats_only_when_active_including_caps_on() {
+        let plain = Mods::default();
+        let ctrl_a = Mods { ctrl: true, ..plain };
+        let caps_ctrl_a = Mods { ctrl: true, caps: true, ..plain };
+        let ctrl_shift_a = Mods { ctrl: true, shift: true, ..plain };
+        let alt_ctrl_a = Mods { ctrl: true, alt: true, ..plain };
+        let win_ctrl_a = Mods { ctrl: true, win: true, ..plain };
+
+        for scheme in [0u8, 1] {
+            let cfg = Some(ClientConfig { key_scheme: scheme, ..ClientConfig::default() });
+            // Idle: Ctrl+A and Caps+Ctrl+A pass through immediately without connecting.
+            for m in [ctrl_a, caps_ctrl_a] {
+                for full_width in [false, true] {
+                    assert!(
+                        decide_test_key_down(0x41, m, false, false, false, false, false, false, full_width, cfg, Some(scheme))
+                            == TestKeyDecision::PassUpdateKind,
+                        "idle scheme={scheme} fw={full_width} caps={}",
+                        m.caps
+                    );
+                }
+            }
+            // Active (has_comp / window / has_pending_key): S3 (`window == true`) -> Eat;
+            // S1/S2/pending (`window == false`) -> SettleCtrlAPass (regardless of Caps Lock, ascii_mode, or full_width).
+            for (has_comp, window, has_pending) in [
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+                (true, true, false),
+                (false, true, true),
+            ] {
+                let expected = if window { TestKeyDecision::Eat } else { TestKeyDecision::SettleCtrlAPass };
+                for ascii_mode in [false, true] {
+                    for full_width in [false, true] {
+                        for m in [ctrl_a, caps_ctrl_a] {
+                            assert!(
+                                decide_test_key_down(0x41, m, has_comp, window, false, has_pending, ascii_mode, false, full_width, cfg, Some(scheme))
+                                    == expected,
+                                "scheme={scheme} comp={has_comp} win={window} pending={has_pending} ascii={ascii_mode} fw={full_width} caps={}",
+                                m.caps
+                            );
+                        }
+                    }
+                }
+            }
+            // Non-Ctrl+A variants (Alt/Win/Shift) are unaffected by the Ctrl+A rule.
+            assert!(
+                decide_test_key_down(0x41, alt_ctrl_a, true, false, false, false, false, false, false, cfg, Some(scheme))
+                    == TestKeyDecision::PassKeepKind
+            );
+            assert!(
+                decide_test_key_down(0x41, win_ctrl_a, true, false, false, false, false, false, false, cfg, Some(scheme))
+                    == TestKeyDecision::PassKeepKind
+            );
+            assert!(
+                decide_test_key_down(0x41, ctrl_shift_a, true, false, false, false, false, false, false, cfg, Some(scheme))
+                    == TestKeyDecision::Eat
+            );
+        }
+
+        // `!open` symmetry gate: allows active composing/S3/pending Ctrl+A (including Caps+Ctrl+A) through to teardown;
+        // refuses idle Ctrl+A or non-Ctrl+A keys.
+        assert!(!closed_openclose_allows_active_ctrl_a(false, false, false, 0x41, ctrl_a));
+        assert!(closed_openclose_allows_active_ctrl_a(true, false, false, 0x41, ctrl_a));
+        assert!(closed_openclose_allows_active_ctrl_a(false, true, false, 0x41, caps_ctrl_a));
+        assert!(closed_openclose_allows_active_ctrl_a(false, false, true, 0x41, ctrl_a));
+        assert!(!closed_openclose_allows_active_ctrl_a(true, true, true, 0x41, ctrl_shift_a));
+        assert!(!closed_openclose_allows_active_ctrl_a(true, true, true, 0x42, ctrl_a));
+    }
+
+    #[test]
+    fn ctrl_a_s1_s2_ends_comp_clears_state_releases_and_passes_through() {
+        let mut session = MockCtrlASessionPort::new(Some(0x1111), None, 0x9999);
+        let res = process_ctrl_a_session(&mut session, false);
+        assert_eq!(
+            res,
+            CtrlASessionOutcome { released_ctx: 0x1111, ended_open: true, transferred_pending: false }
+        );
+        assert_eq!(session.events, vec!["take_and_clear", "end_stale_open", "release_host"]);
+        assert_eq!(session.released_ctxs, vec![0x1111]);
+        assert!(session.comp_ctx.is_none());
+        assert!(session.null_focus_cleared);
+        assert!(session.last_preedit_cleared);
+        assert!(session.anchor_cleared);
+        assert!(session.layout_retry_cleared);
+        assert!(session.char_kind_reset);
+        assert!(session.pending_meta_cleared);
+
+        let mut outer = MockCtrlAOuterPort::default();
+        let eaten = finish_ctrl_a(&mut outer, false, false, None);
+        assert!(!eaten, "Primary S1/S2 must pass Ctrl+A through after ending composition");
+        assert_eq!(
+            outer.events,
+            vec!["cand_closed", "poll_ended", "sync_layout_sink_for_comp", "sync_openclose_if_idle_ascii"]
+        );
+    }
+
+    #[test]
+    fn ctrl_a_s3_sel_open_eats_without_depending_on_page_keys_open() {
+        // Horizontal candidate window or entered prediction row: `sel_open == true` while `page_keys_open == false`.
+        let page_keys_open = false;
+        let sel_open = true;
+        let cfg = Some(ClientConfig { key_scheme: 1, ..ClientConfig::default() });
+        assert!(
+            decide_test_key_down(0x41, Mods { ctrl: true, ..Mods::default() }, true, sel_open, page_keys_open, false, false, false, false, cfg, Some(1))
+                == TestKeyDecision::Eat
+        );
+
+        let mut session = MockCtrlASessionPort::new(Some(0x2222), None, 0x9999);
+        let res = process_ctrl_a_session(&mut session, false);
+        assert_eq!(res.released_ctx, 0x2222);
+        assert!(res.ended_open);
+        assert!(!res.transferred_pending);
+        assert_eq!(session.events, vec!["take_and_clear", "end_stale_open", "release_host"]);
+
+        let mut outer = MockCtrlAOuterPort::default();
+        let eaten = finish_ctrl_a(&mut outer, false, sel_open, None);
+        assert!(eaten, "S3 must eat Ctrl+A whenever sel_open is true, even if page_keys_open is false");
+        assert_eq!(outer.cand_closed, 1);
+        assert_eq!(outer.poll_ended, 1);
+        assert_eq!(outer.synced_layout, 1);
+        assert_eq!(outer.synced_openclose, 1);
+    }
+
+    #[test]
+    fn ctrl_a_pending_key_idle_first_key_transfers_to_late_and_releases_pending_ctx() {
+        let mut session = MockCtrlASessionPort::new(None, Some(0x3333), 0x9999);
+        let res = process_ctrl_a_session(&mut session, true);
+        assert_eq!(
+            res,
+            CtrlASessionOutcome { released_ctx: 0x3333, ended_open: false, transferred_pending: true }
+        );
+        assert_eq!(session.events, vec!["take_and_clear", "transfer_pending_to_late", "release_host"]);
+        assert_eq!(session.released_ctxs, vec![0x3333]);
+        assert!(session.pending_ctx.is_none());
+        assert!(session.pending_meta_cleared);
+
+        let mut outer = MockCtrlAOuterPort::default();
+        assert!(!finish_ctrl_a(&mut outer, true, false, None));
+
+        // When no open comp and no pending_ctx exist (e.g. sel_open only), release falls back to `me`.
+        let mut fallback = MockCtrlASessionPort::new(None, None, 0x4444);
+        let res_fb = process_ctrl_a_session(&mut fallback, true);
+        assert_eq!(res_fb.released_ctx, 0x4444);
+        assert!(res_fb.transferred_pending);
+
+        // Pending + sel_open stays eaten (S3).
+        let mut outer_s3 = MockCtrlAOuterPort::default();
+        assert!(finish_ctrl_a(&mut outer_s3, true, true, None));
+    }
+
+    #[test]
+    fn ctrl_a_sync_write_refused_falls_back_and_passes_through() {
+        let mut outer_no_pending = MockCtrlAOuterPort::default();
+        assert!(!finish_ctrl_a(&mut outer_no_pending, false, true, Some(0x8000_4005)));
+        assert_eq!(
+            outer_no_pending.events,
+            vec!["end_own_composition", "reset_last_char_kind", "sync_openclose_if_idle_ascii", "record_session_refused"]
+        );
+        assert_eq!(outer_no_pending.escaped, 0);
+        assert_eq!(outer_no_pending.refused_hrs, vec![0x8000_4005]);
+
+        let mut outer_pending = MockCtrlAOuterPort::default();
+        assert!(!finish_ctrl_a(&mut outer_pending, true, false, Some(0x8000_4005)));
+        assert_eq!(
+            outer_pending.events,
+            vec![
+                "escape_pending_key",
+                "clear_pending_key_meta",
+                "end_own_composition",
+                "reset_last_char_kind",
+                "sync_openclose_if_idle_ascii",
+                "record_session_refused"
+            ]
+        );
+        assert_eq!(outer_pending.escaped, 1);
+        assert_eq!(outer_pending.cleared_meta, 1);
+        assert_eq!(outer_pending.refused_hrs, vec![0x8000_4005]);
+    }
+
     #[test]
     fn test_key_down_decision_eats_space_backspace_enter_and_zhuyin_during_idle_pending_key() {
         let plain = Mods::default();
@@ -5746,20 +7665,20 @@ mod tests {
 
         // Baseline idle (no PendingKey): Space/Backspace/Enter pass through; 's' needs ready() check.
         assert!(matches!(
-            decide_test_key_down(0x20, plain, false, false, false, false, false, false, ms_cfg),
+            decide_test_key_down(0x20, plain, false, false, false, false, false, false, false, ms_cfg, None),
             TestKeyDecision::PassUpdateKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x08, plain, false, false, false, false, false, false, ms_cfg),
+            decide_test_key_down(0x08, plain, false, false, false, false, false, false, false, ms_cfg, None),
             TestKeyDecision::PassUpdateKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x0D, plain, false, false, false, false, false, false, ms_cfg),
+            decide_test_key_down(0x0D, plain, false, false, false, false, false, false, false, ms_cfg, None),
             TestKeyDecision::PassUpdateKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x53 /* 's' */, plain, false, false, false, false, false, false, ms_cfg),
-            TestKeyDecision::NeedReadyCheck(_)
+            decide_test_key_down(0x53 /* 's' */, plain, false, false, false, false, false, false, false, ms_cfg, None),
+            TestKeyDecision::NeedReadyCheck
         ));
 
         // Idle PendingKey (has_comp=false, window=false, has_pending_key=true):
@@ -5767,7 +7686,7 @@ mod tests {
         for vk in [0x20u32, 0x08, 0x0D, 0x25, 0x27, 0x1B, 0x53, 0x55, 0x33, 0x21, 0x22] {
             assert!(
                 matches!(
-                    decide_test_key_down(vk, plain, false, false, false, true, false, false, ms_cfg),
+                    decide_test_key_down(vk, plain, false, false, false, true, false, false, false, ms_cfg, None),
                     TestKeyDecision::Eat
                 ),
                 "vk {vk:#x} must be eaten during idle PendingKey without calling client::ready()"
@@ -5775,22 +7694,171 @@ mod tests {
         }
         // Even if ascii_mode is toggled, active PendingKey stays Eat (Wait/reap handles K+1 safely).
         assert!(matches!(
-            decide_test_key_down(0x20, plain, false, false, false, true, true, false, ms_cfg),
+            decide_test_key_down(0x20, plain, false, false, false, true, true, false, false, ms_cfg, None),
             TestKeyDecision::Eat
         ));
         // CapsLock, Alt/Win shortcuts, and unmapped keys (F1) still pass through without clobbering last_char_kind.
         assert!(matches!(
-            decide_test_key_down(0x41, Mods { caps: true, ..plain }, false, false, false, true, false, false, ms_cfg),
+            decide_test_key_down(0x41, Mods { caps: true, ..plain }, false, false, false, true, false, false, false, ms_cfg, None),
             TestKeyDecision::PassKeepKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x41, Mods { alt: true, ..plain }, false, false, false, true, false, false, ms_cfg),
+            decide_test_key_down(0x41, Mods { alt: true, ..plain }, false, false, false, true, false, false, false, ms_cfg, None),
             TestKeyDecision::PassKeepKind
         ));
         assert!(matches!(
-            decide_test_key_down(0x70, plain, false, false, false, true, false, false, ms_cfg),
+            decide_test_key_down(0x70, plain, false, false, false, true, false, false, false, ms_cfg, None),
             TestKeyDecision::PassKeepKind
         ));
+    }
+
+    #[test]
+    fn caps_on_scheme_1_test_key_down_decides_like_caps_off() {
+        // WIN-CAPS-SHIFT-1 §3: scheme 1 Chinese mode clears Caps before map_key/may_eat so decisions match Caps off.
+        let plain = Mods::default();
+        let caps = Mods { caps: true, ..plain };
+        let ms_cfg = Some(ClientConfig { key_scheme: 1, ..ClientConfig::default() });
+        let d = |vk, m, has_comp, window, pending, live, scheme| decide_test_key_down(vk, m, has_comp, window, false, pending, false, false, false, live, scheme);
+        // Zhuyin keys: same decision as Caps off (idle -> NeedReadyCheck; composing -> Eat).
+        for vk in [0x41u32, 0x31, 0xBC, 0xBE, 0xBF, 0xBD, 0xBA] {
+            assert!(d(vk, caps, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck, "idle vk {vk:#x}");
+            assert!(d(vk, plain, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck, "idle Caps off vk {vk:#x}");
+            assert!(d(vk, caps, true, false, false, None, Some(1)) == TestKeyDecision::Eat, "composing vk {vk:#x}");
+        }
+        // Shift+symbol and plain Space while idle in scheme 1 half-width: refused (passed straight through to Windows).
+        for (vk, m) in [(0x31, Mods { shift: true, ..caps }), (0xBC, Mods { shift: true, ..caps }), (0x20, caps)] {
+            assert!(d(vk, m, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind, "idle passthrough vk {vk:#x}");
+            assert!(d(vk, Mods { caps: false, ..m }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind, "idle Caps off vk {vk:#x}");
+        }
+        // Shift+Space in scheme 1 layout <= 1 toggles full-width (Caps cleared by route_caps -> NeedReadyCheck).
+        assert!(d(0x20, Mods { shift: true, ..caps }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck);
+        assert!(d(0x20, Mods { shift: true, ..plain }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::NeedReadyCheck);
+        // Shift+A while idle (A1): Caps kept, refused with mixed English on or off, so Windows types `a` as Microsoft Bopomofo does.
+        let no_en = Some(ClientConfig { key_scheme: 1, english: false, ..ClientConfig::default() });
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, no_en, Some(1)) == TestKeyDecision::PassUpdateKind);
+        // No live connection (a thread that never connected, or the pipe idle-closed with a possibly stale scheme): a Caps-on key that
+        // any layout in scheme 1 would eat connects first (NeedReadyCheck); `eat_after_ready` settles it under the live scheme.
+        // Includes Eten `'` (0xDE, ㄘ) and `=` (0xBB, ㄦ), plus standard Zhuyin. Shift+A passes through cold too (A1).
+        for scheme in [None, Some(0u8), Some(1)] {
+            assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, None, scheme) == TestKeyDecision::PassUpdateKind, "cold Shift+A scheme {scheme:?}");
+            for (vk, m) in [(0x48, caps), (0x41, caps), (0x31, caps), (0xDE, caps), (0xBB, caps)] {
+                assert!(d(vk, m, false, false, false, None, scheme) == TestKeyDecision::NeedReadyCheck, "cold scheme {scheme:?} vk {vk:#x}");
+            }
+            // Idle Space passes through in both schemes without triggering `client::ready()`, while Shift+, connects because scheme 0 eats it.
+            assert!(d(0x20, caps, false, false, false, None, scheme) == TestKeyDecision::PassUpdateKind, "cold passthrough scheme {scheme:?} Space");
+            assert!(d(0xBC, Mods { shift: true, ..caps }, false, false, false, None, scheme) == TestKeyDecision::NeedReadyCheck, "cold Shift+, scheme {scheme:?}");
+        }
+        // Composing Shift+A with Caps on under scheme 1 layout <= 1: eaten (core rule 2n emits lowercase `a`).
+        assert!(d(0x41, Mods { shift: true, ..caps }, true, false, false, no_en, Some(1)) == TestKeyDecision::Eat);
+        // A window or a pending key under scheme 1 layout <= 1: Shift+A with Caps on is eaten.
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, true, false, None, Some(1)) == d(0x41, Mods { shift: true, ..plain }, false, true, false, None, Some(1)));
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, false, true, None, Some(1)) == d(0x41, Mods { shift: true, ..plain }, false, false, true, None, Some(1)));
+        // Live connection with scheme 0 while idle: goes through NeedReadyCheck for Caps keys that scheme 1 would eat (so a
+        // restarted host now on scheme 1 is discovered via `client::ready()` and `eat_after_ready` settles scheme 0 vs 1).
+        let s0_cfg = Some(ClientConfig { key_scheme: 0, ..ClientConfig::default() });
+        assert!(d(0x41, caps, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::NeedReadyCheck, "scheme 0 idle Zhuyin key");
+        // Shift+A is refused in both schemes while idle, so it does not need the check.
+        assert!(d(0x41, Mods { shift: true, ..caps }, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::PassUpdateKind);
+        // In scheme 0 with a live connection, an idle Ctrl+Caps key still passes through.
+        assert!(d(0x41, Mods { ctrl: true, ..caps }, false, false, false, s0_cfg, Some(0)) == TestKeyDecision::PassUpdateKind);
+        // English mode: passes through.
+        assert!(decide_test_key_down(0x41, Mods { shift: true, ..caps }, false, false, false, false, true, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
+        // Ctrl+Caps+, stays refused.
+        assert!(d(0xBC, Mods { ctrl: true, ..caps }, false, false, false, ms_cfg, Some(1)) == TestKeyDecision::PassUpdateKind);
+    }
+
+    #[test]
+    fn eat_after_ready_routes_again_under_the_live_scheme() {
+        let caps = Mods { caps: true, ..Mods::default() };
+        let s1 = ClientConfig { key_scheme: 1, ..ClientConfig::default() };
+        let s0 = ClientConfig { key_scheme: 0, ..ClientConfig::default() };
+        // Zhuyin key with Caps on: eaten under scheme 1 (Caps cleared), refused under scheme 0 (rule 1), whatever scheme decided first.
+        assert!(eat_after_ready(0x41, caps, &s1, false, false, false));
+        assert!(!eat_after_ready(0x41, caps, &s0, false, false, false));
+        // Shift+A (A1): refused under scheme 1 with english on or off, and under scheme 0.
+        assert!(!eat_after_ready(0x41, Mods { shift: true, ..caps }, &s1, false, false, false));
+        assert!(!eat_after_ready(0x41, Mods { shift: true, ..caps }, &ClientConfig { english: false, ..s1 }, false, false, false));
+        assert!(!eat_after_ready(0x41, Mods { shift: true, ..caps }, &s0, false, false, false));
+        // Idle Space / Shift+, remain passed through in half-width, while full-width eats them under scheme 1 layout <= 1.
+        assert!(!eat_after_ready(0x20, caps, &s1, false, false, false));
+        assert!(eat_after_ready(0x20, caps, &s1, false, false, true));
+        assert!(!eat_after_ready(0xBC, Mods { shift: true, ..caps }, &s1, false, false, false));
+        assert!(eat_after_ready(0xBC, Mods { shift: true, ..caps }, &s1, false, false, true));
+        // Shift+Space eaten under scheme 1 layout <= 1, refused under scheme 0 or layout 2/3.
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert!(eat_after_ready(0x20, shift, &s1, false, false, false));
+        assert!(!eat_after_ready(0x20, shift, &s0, false, false, false));
+        assert!(!eat_after_ready(0x20, shift, &ClientConfig { layout: 2, ..s1 }, false, false, false));
+        // Caps off: the plain may_eat answer in both schemes.
+        assert!(eat_after_ready(0x41, Mods::default(), &s1, false, false, false));
+        assert!(eat_after_ready(0x41, Mods::default(), &s0, false, false, false));
+    }
+
+    #[test]
+    fn key_down_connects_first_only_for_a_core_key_without_a_live_scheme_1() {
+        let caps = Mods { caps: true, ..Mods::default() };
+        let s1 = ClientConfig { key_scheme: 1, ..ClientConfig::default() };
+        let s0 = ClientConfig { key_scheme: 0, ..ClientConfig::default() };
+        let f = |vk, m, idle, ascii, live| key_down_needs_ready(vk, m, idle, ascii, live, false);
+        // Cold thread, or a cached scheme from before an idle close: a Zhuyin key connects first.
+        assert!(f(0x41, caps, true, false, None));
+        // Live scheme 0 may be stale relative to a scheme-1 decision: connect (a cheap peek on a live pipe), as OnTestKeyDown does.
+        assert!(f(0x41, caps, true, false, Some(s0)));
+        // Live scheme 1 already routes correctly.
+        assert!(!f(0x41, caps, true, false, Some(s1)));
+        // Keys the core never takes do not wake the host: F1, idle Space, Shift+letter.
+        assert!(!f(0x70, caps, true, false, None));
+        assert!(!f(0x20, caps, true, false, None));
+        assert!(!f(0x41, Mods { shift: true, ..caps }, true, false, None));
+        // Caps off, English mode, or not idle: no connect here.
+        assert!(!f(0x41, Mods::default(), true, false, None));
+        assert!(!f(0x41, caps, true, true, None));
+        assert!(!f(0x41, caps, false, false, None));
+    }
+
+    #[test]
+    fn caps_on_scheme_1_pending_next_key_sends_and_inserts_like_caps_off() {
+        let run = |vk: u32, mods: Mods, handled: bool| {
+            let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
+            port.key_scheme = Some(1);
+            let mut reply = out_with("ㄇ", "", -1, 0, vec![]);
+            if !handled {
+                reply = out_with("", "他", -1, 0, vec![]);
+                reply.handled = false;
+            }
+            port.send_reply = Reply::Out(reply);
+            let _ = process_next_key_during_pending(&mut port, vk, mods, false, 2_000);
+            let sent: Vec<(u32, u32, u32)> = port.sent_keys.iter().map(|(k, ..)| (k.kind, k.ch, k.modifiers)).collect();
+            (sent, port.inserted_ascii.clone())
+        };
+        let plain = Mods::default();
+        // A Zhuyin key: same key to the core as with Caps off (no MOD_CAPS), nothing inserted.
+        let off = run(0x41, plain, true);
+        assert_eq!(run(0x41, Mods { caps: true, ..plain }, true), off);
+        assert_eq!(off.0.len(), 1);
+        assert_eq!(off.0[0].2 & keys::MOD_CAPS, 0);
+        // Shift+A while composing with English off: Caps off sends MOD_SHIFT (inserts `A`);
+        // WIN-S1-FW-CAPSHIFT-1: Caps on preserves MOD_CAPS so core emits lowercase and Rule 21 inserts `a`.
+        let shift = Mods { shift: true, ..plain };
+        let off = run(0x41, shift, false);
+        assert_eq!(off.0, vec![(1, b'a' as u32, keys::MOD_SHIFT)]);
+        assert_eq!(off.1, vec!['A']);
+        let on = run(0x41, Mods { caps: true, ..shift }, false);
+        assert_eq!(on.0, vec![(1, b'a' as u32, keys::MOD_SHIFT | keys::MOD_CAPS)]);
+        assert_eq!(on.1, vec!['a']);
+
+        // If `reap_pending_key` refreshes `key_scheme` from scheme 1 to scheme 0, K+1 routes under live scheme 0 (keeps MOD_CAPS).
+        let mut port = MockTipPort::new(PendingKeyMeta { vk: 0x41, mods: 0, composing_before: true, t_start_us: 1_000 });
+        port.key_scheme = Some(1);
+        port.key_scheme_after_reap = Some(Some(0));
+        port.reap_result = ReapResult::Out(out_with("ㄇ", "", -1, 0, vec![]));
+        let mut reply_k1 = out_with("ㄇ", "", -1, 0, vec![]);
+        reply_k1.handled = false;
+        port.send_reply = Reply::Out(reply_k1);
+        let _ = process_next_key_during_pending(&mut port, 0x41, Mods { caps: true, ..plain }, false, 2_000);
+        assert_eq!(port.sent_keys.len(), 1);
+        assert_ne!(port.sent_keys[0].0.modifiers & keys::MOD_CAPS, 0);
     }
 
     #[test]
@@ -5953,6 +8021,64 @@ mod tests {
         assert!(!should_show_post_key_idle_hint(idle_due_4, Some(welcome_mismatch), false));
     }
 
+    #[test]
+    fn shift_enter_commit_only_tip_preserves_cjk_spacing_and_interrupts_shift_tap() {
+        use crate::cjk_spacing::{self, LastCharKind};
+        use crate::shift_tap::{ShiftEnv, ShiftSide, ShiftTap};
+
+        let shift = Mods { shift: true, ..Mods::default() };
+        let shift_bits = mods_to_bits(shift);
+        let shift_enter_key = keys::map_key(0x0D, shift, false).expect("VK_RETURN maps to Key");
+        assert_eq!(shift_enter_key.kind, 3);
+        assert_eq!(shift_enter_key.modifiers, keys::MOD_SHIFT);
+        let cfg = ClientConfig::default();
+
+        // 1. may_eat claims Shift+Enter while composing and passes it through when idle.
+        assert!(keys::may_eat(&cfg, true, false, false, shift_enter_key));
+        assert!(!keys::may_eat(&cfg, false, false, false, shift_enter_key));
+
+        // 2. When host sets `out.handled == true` with non-empty `out.commit` (`ShiftEnterCommitOnly = 1`),
+        //    `apply_key_out_port` eats the key (`eaten = true`), skips `note_unhandled_passthrough`, and
+        //    `cjk_spacing::apply` preserves `LastCharKind::Han`.
+        let mut out_handled = out_with("", "你", -1, 0, vec![]);
+        out_handled.handled = true;
+        assert_eq!(passthrough_commit_char(true, &out_handled, 0x0D, shift), None);
+        let (_, kind_after_commit) = cjk_spacing::apply(LastCharKind::Unknown, &out_handled.commit);
+        assert_eq!(kind_after_commit, LastCharKind::Han);
+
+        let make_meta = || PendingKeyMeta {
+            vk: 0x0D,
+            mods: shift_bits,
+            composing_before: true,
+            t_start_us: 1_000,
+        };
+        let mut port_on = MockTipPort::new(make_meta());
+        let applied_on = apply_key_out_port(&mut port_on, make_meta(), &out_handled, 2_000, 1).expect("apply ok");
+        assert!(applied_on.eaten, "Shift+Enter commit-only must be eaten (no newline to app)");
+        assert!(port_on.unhandled_passthroughs.is_empty(), "handled=true must not call note_unhandled_passthrough");
+        assert_eq!(port_on.kind_reset_calls, 0);
+
+        // Contrast: `out.handled == false` (`ShiftEnterCommitOnly = 0`) notifies unhandled passthrough
+        // so `LastCharKind` resets to `Unknown` via `passthrough_next_kind(0x0D, shift)`.
+        let mut out_unhandled = out_with("", "你", -1, 0, vec![]);
+        out_unhandled.handled = false;
+        assert_eq!(passthrough_commit_char(true, &out_unhandled, 0x0D, shift), None);
+        let mut port_off = MockTipPort::new(make_meta());
+        let applied_off = apply_key_out_port(&mut port_off, make_meta(), &out_unhandled, 2_000, 1).expect("apply ok");
+        assert!(!applied_off.eaten);
+        assert_eq!(port_off.unhandled_passthroughs, vec![0x0D]);
+        assert_eq!(cjk_spacing::passthrough_next_kind(0x0D, shift), LastCharKind::Unknown);
+
+        // 3. `VK_RETURN` (0x0D) is a non-Shift key -> `observe_shift_or_interrupt_down` calls `shift_tap.interrupt()`,
+        //    so releasing Shift after `Shift+Enter` never triggers a Chinese/English toggle.
+        #[cfg(windows)]
+        assert!(!crate::shift_tap::is_shift_vk(0x0D));
+        let mut tap = ShiftTap::default();
+        tap.on_shift_down(ShiftSide::Left, false, ShiftEnv { left_down: true, ..Default::default() }, 1_000);
+        tap.interrupt();
+        assert_eq!(tap.on_shift_up(ShiftSide::Left, ShiftEnv::default(), 1_050), None);
+    }
+
     #[cfg(windows)]
     fn well_known_sid_bytes(kind: windows::Win32::Security::WELL_KNOWN_SID_TYPE) -> Vec<u8> {
         use windows::Win32::Security::{CreateWellKnownSid, PSID};
@@ -6035,11 +8161,349 @@ mod tests {
         assert!(!should_show_break_hint(&out, true), "non-empty candidates suppress break hint in ASCII mode");
     }
 
+    #[test]
+    fn simplified_hotkey_eligibility_enforces_all_five_security_gates() {
+        use crate::privacy_gate::HwndEditKind;
+        assert!(simplified_hotkey_eligible(true, true, true, false, HwndEditKind::Other));
+        assert!(simplified_hotkey_eligible(true, true, true, false, HwndEditKind::RichEditNonPassword));
+        // Each gate fails closed independently.
+        assert!(!simplified_hotkey_eligible(false, true, true, false, HwndEditKind::Other), "!may_connect refused");
+        assert!(!simplified_hotkey_eligible(true, false, true, false, HwndEditKind::Other), "!may_menu_action refused");
+        assert!(!simplified_hotkey_eligible(true, true, false, false, HwndEditKind::Other), "password manager refused");
+        assert!(!simplified_hotkey_eligible(true, true, true, true, HwndEditKind::Other), "version_mismatch refused");
+        assert!(!simplified_hotkey_eligible(true, true, true, false, HwndEditKind::Password), "ES_PASSWORD refused");
+    }
+
+    #[test]
+    fn simplified_hotkey_preserve_key_gate_and_repeat_latch_rules() {
+        assert!(should_preserve_simplified_hotkey(true, true, true));
+        assert!(!should_preserve_simplified_hotkey(false, true, true), "!may_connect skips PreserveKey");
+        assert!(!should_preserve_simplified_hotkey(true, false, true), "!may_menu_action skips PreserveKey");
+        assert!(!should_preserve_simplified_hotkey(true, true, false), "password manager skips PreserveKey");
+
+        // Only an already-latched press suppresses pre-SYNC_READ within SIMPLIFIED_HOTKEY_REPEAT_WINDOW_MS.
+        assert!(!is_simplified_hotkey_held(None, 1000));
+        assert!(is_simplified_hotkey_held(Some(1000), 1000));
+        assert!(is_simplified_hotkey_held(Some(1000), 1000 + SIMPLIFIED_HOTKEY_REPEAT_WINDOW_MS));
+        // Self-heals after SIMPLIFIED_HOTKEY_REPEAT_WINDOW_MS if a host skipped key-up.
+        assert!(!is_simplified_hotkey_held(Some(1000), 1000 + SIMPLIFIED_HOTKEY_REPEAT_WINDOW_MS + 1));
+
+        // Post-SYNC_READ decision: PASSWORD_OR_PIN / FAIL_CLOSED (allow_toggle == false) NEVER eats or latches,
+        // even when lparam_repeat == true; allowed unlatched autorepeat eats without IPC.
+        assert_eq!(
+            decide_simplified_hotkey_post_privacy(false, false),
+            SimplifiedHotkeyPostPrivacyAction::DenyPass
+        );
+        assert_eq!(
+            decide_simplified_hotkey_post_privacy(false, true),
+            SimplifiedHotkeyPostPrivacyAction::DenyPass
+        );
+        assert_eq!(
+            decide_simplified_hotkey_post_privacy(true, true),
+            SimplifiedHotkeyPostPrivacyAction::RepeatEatNoIpc
+        );
+        assert_eq!(
+            decide_simplified_hotkey_post_privacy(true, false),
+            SimplifiedHotkeyPostPrivacyAction::ToggleAndEat
+        );
+
+        // Key-down clearing: Ctrl+Alt+G keeps latch; fresh Ctrl/Alt down or any other key clears latch.
+        let plain = Mods::default();
+        let ctrl_alt = Mods { ctrl: true, alt: true, ..plain };
+        let ctrl = Mods { ctrl: true, ..plain };
+        assert!(!clears_simplified_hotkey_held_on_down(keys::VK_G, ctrl_alt, false));
+        assert!(!clears_simplified_hotkey_held_on_down(keys::VK_G, ctrl_alt, true));
+        assert!(clears_simplified_hotkey_held_on_down(keys::VK_G, plain, false), "plain G clears stale latch");
+        assert!(clears_simplified_hotkey_held_on_down(0x11, ctrl, false), "fresh Ctrl down clears latch");
+        assert!(!clears_simplified_hotkey_held_on_down(0x11, ctrl, true), "autorepeat Ctrl keeps latch");
+        assert!(clears_simplified_hotkey_held_on_down(0x20, plain, false), "other key clears latch");
+
+        // Key-up clearing: G or any Ctrl/Alt releases latch; unrelated keys do not.
+        for vk in [keys::VK_G, 0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5] {
+            assert!(clears_simplified_hotkey_held_on_up(vk), "vk {vk:#x} up clears latch");
+        }
+        assert!(!clears_simplified_hotkey_held_on_up(0x41));
+        assert!(!clears_simplified_hotkey_held_on_up(0x20));
+    }
+
+    #[test]
+    fn simplified_hotkey_key_down_checks_eligibility_strictly_before_repeat() {
+        // Ineligible autorepeat MUST pass through (never eat VK_PROCESSKEY in disallowed contexts).
+        assert_eq!(decide_simplified_hotkey_key_down(false, true), SimplifiedHotkeyKeyDownAction::IneligiblePass);
+        assert_eq!(decide_simplified_hotkey_key_down(false, false), SimplifiedHotkeyKeyDownAction::IneligiblePass);
+        // Eligible autorepeat eats without re-toggling.
+        assert_eq!(decide_simplified_hotkey_key_down(true, true), SimplifiedHotkeyKeyDownAction::RepeatEat);
+        // Eligible initial press proceeds to fail-closed SYNC_READ privacy gate.
+        assert_eq!(decide_simplified_hotkey_key_down(true, false), SimplifiedHotkeyKeyDownAction::ProceedToPrivacyGate);
+    }
+
+    #[test]
+    fn simplified_hotkey_privacy_gate_is_fail_closed_and_updates_sensitive_and_cjk_spacing() {
+        use crate::privacy_gate::ScopeVerdict;
+
+        // NORMAL: toggle allowed, field not sensitive, CjkSpacing last_char_kind preserved.
+        assert_eq!(
+            eval_simplified_hotkey_privacy(true, Some(ScopeVerdict::NORMAL)),
+            SimplifiedPrivacyOutcome {
+                allow_toggle: true,
+                field_sensitive: Some(false),
+                reset_last_char_kind: false,
+            }
+        );
+
+        // PRIVATE_ONLY: toggle allowed (!blocks_hint()), marks field sensitive, resets CjkSpacing last_char_kind.
+        assert_eq!(
+            eval_simplified_hotkey_privacy(true, Some(ScopeVerdict::PRIVATE_ONLY)),
+            SimplifiedPrivacyOutcome {
+                allow_toggle: true,
+                field_sensitive: Some(true),
+                reset_last_char_kind: true,
+            }
+        );
+
+        // PASSWORD_OR_PIN: toggle blocked, marks field sensitive, resets CjkSpacing.
+        assert_eq!(
+            eval_simplified_hotkey_privacy(true, Some(ScopeVerdict::PASSWORD_OR_PIN)),
+            SimplifiedPrivacyOutcome {
+                allow_toggle: false,
+                field_sensitive: Some(true),
+                reset_last_char_kind: true,
+            }
+        );
+
+        // FAIL_CLOSED: toggle blocked, marks field sensitive, resets CjkSpacing.
+        assert_eq!(
+            eval_simplified_hotkey_privacy(true, Some(ScopeVerdict::FAIL_CLOSED)),
+            SimplifiedPrivacyOutcome {
+                allow_toggle: false,
+                field_sensitive: Some(true),
+                reset_last_char_kind: true,
+            }
+        );
+
+        // SYNC_READ refused or missing verdict: fail-closed, toggle blocked, resets CjkSpacing.
+        assert_eq!(
+            eval_simplified_hotkey_privacy(false, None),
+            SimplifiedPrivacyOutcome {
+                allow_toggle: false,
+                field_sensitive: None,
+                reset_last_char_kind: true,
+            }
+        );
+        assert_eq!(
+            eval_simplified_hotkey_privacy(false, Some(ScopeVerdict::NORMAL)),
+            SimplifiedPrivacyOutcome {
+                allow_toggle: false,
+                field_sensitive: None,
+                reset_last_char_kind: true,
+            }
+        );
+        assert_eq!(
+            eval_simplified_hotkey_privacy(true, None),
+            SimplifiedPrivacyOutcome {
+                allow_toggle: false,
+                field_sensitive: None,
+                reset_last_char_kind: true,
+            }
+        );
+    }
+
+    #[test]
+    fn simplified_popup_shows_on_cold_start_and_toggle_and_suppresses_rate_limited_noop() {
+        assert!(should_show_simplified_popup(None, false), "cold start None -> false shows popup");
+        assert!(should_show_simplified_popup(None, true), "cold start None -> true shows popup");
+        assert!(should_show_simplified_popup(Some(true), false), "cold start 1 -> 0 shows '繁'");
+        assert!(should_show_simplified_popup(Some(false), true), "toggle 0 -> 1 shows '簡'");
+        assert!(!should_show_simplified_popup(Some(true), true), "<150ms rate-limited 1 -> 1 suppresses popup");
+        assert!(!should_show_simplified_popup(Some(false), false), "<150ms rate-limited 0 -> 0 suppresses popup");
+    }
+
+    #[test]
+    fn bare_ctrl_and_alt_preserve_last_char_kind_across_test_key_down_and_key_down() {
+        let plain = Mods::default();
+        let ctrl = Mods { ctrl: true, ..plain };
+        let alt = Mods { alt: true, ..plain };
+        let ctrl_alt = Mods { ctrl: true, alt: true, ..plain };
+        let cfg = Some(ClientConfig::default());
+
+        for vk in [0x11u32, 0xA2, 0xA3, 0x12, 0xA4, 0xA5] {
+            for mods in [plain, ctrl, alt, ctrl_alt, Mods { ctrl: true, caps: true, ..plain }] {
+                assert!(preserves_last_char_kind(vk, mods), "bare Ctrl/Alt vk {vk:#x}");
+                for ascii_mode in [false, true] {
+                    assert!(
+                        decide_test_key_down(vk, mods, false, false, false, false, ascii_mode, true, false, cfg, None)
+                            == TestKeyDecision::PassKeepKind,
+                        "vk {vk:#x} ascii={ascii_mode} must keep LastCharKind::Han"
+                    );
+                }
+            }
+            // Shift or Win held alongside Ctrl/Alt does NOT qualify as bare Ctrl/Alt.
+            assert!(!preserves_last_char_kind(vk, Mods { ctrl: true, shift: true, ..plain }));
+            assert!(!preserves_last_char_kind(vk, Mods { alt: true, win: true, ..plain }));
+        }
+        // Non-Ctrl/Alt keys (e.g. G, Space, Shift) do not use preserves_last_char_kind.
+        assert!(!preserves_last_char_kind(keys::VK_G, ctrl_alt));
+        assert!(!preserves_last_char_kind(0x20, plain));
+        assert!(!preserves_last_char_kind(0x10, Mods { shift: true, ..plain }));
+    }
+
+    #[test]
+    fn deferred_and_mismatch_langbar_sync_flush_outside_edit_session() {
+        // Detached / absent button (None) never reports mismatch or arms pending.
+        let pending = Cell::new(false);
+        assert!(!simplified_state_mismatched(None, true));
+        assert!(!note_deferred_langbar_sync(&pending, None, true));
+        assert!(!pending.get());
+
+        // Matching state (false == false, true == true) is a zero-syscall no-op.
+        assert!(!simplified_state_mismatched(Some(false), false));
+        assert!(!simplified_state_mismatched(Some(true), true));
+        assert!(!note_deferred_langbar_sync(&pending, Some(false), false));
+        assert!(!pending.get());
+
+        // Cold-start / poll_session / pending_key_session mismatch sets pending inside DoEditSession.
+        assert!(simplified_state_mismatched(Some(false), true));
+        assert!(note_deferred_langbar_sync(&pending, Some(false), true));
+        assert!(pending.get());
+
+        // Flushing outside DoEditSession (poll_tick on in_pending_key / normal / idle, or flush_presentation with due == None)
+        // consumes the flag and triggers sync once.
+        assert!(take_deferred_langbar_sync(&pending, Some(false), true));
+        assert!(!pending.get(), "pending cleared after flush");
+        assert!(!take_deferred_langbar_sync(&pending, Some(false), true), "second flush without re-arming is no-op");
+
+        // If another path already synced the button before deferred flush ran, flush clears flag without redundant sync.
+        assert!(note_deferred_langbar_sync(&pending, Some(false), true));
+        assert!(!take_deferred_langbar_sync(&pending, Some(true), true));
+        assert!(!pending.get());
+    }
+
+    /// WIN-S1-FW-CAPSHIFT-1 (P1-1, P1-4, SEC-01, SEC-02, SEC-05):
+    /// - `decide_test_key_down` composing `Caps+Shift+a` uses live `cfg` (scheme 0 -> PassKeepKind,
+    ///   scheme 1 layout 0/1 -> Eat, scheme 1 layout 2/3 -> PassKeepKind);
+    /// - `process_next_key_during_pending` and `passthrough_commit_char` preserve `raw_mods` so
+    ///   `Caps+Shift+a` emits lowercase `'a'` (not `'A'`);
+    /// - `SEC-01` privacy gates block password managers, `ES_PASSWORD`, `PASSWORD_OR_PIN`, `FAIL_CLOSED`,
+    ///   and failed `SYNC_READ`;
+    /// - `SEC-02`/`SEC-05` `FullWidthTracker` clears on `conn_gen` bump (disconnect/reconnect),
+    ///   `live_cfg == None`, `config_gen` change, `key_scheme == 0` or `layout >= 2`, enforces 256 cap,
+    ///   and drains cleanly.
+    #[test]
+    fn win_s1_fw_capshift_decide_pending_privacy_and_tracker_invariants() {
+        use crate::privacy_gate::{HwndEditKind, ScopeVerdict};
+
+        let caps_shift = Mods { shift: true, caps: true, ..Mods::default() };
+
+        // 1. decide_test_key_down composing Caps+Shift+a respects live cfg (never hardcoded ClientConfig::default()).
+        let s0_l0 = Some(ClientConfig { key_scheme: 0, layout: 0, ..ClientConfig::default() });
+        let s1_l0 = Some(ClientConfig { key_scheme: 1, layout: 0, ..ClientConfig::default() });
+        let s1_l1 = Some(ClientConfig { key_scheme: 1, layout: 1, ..ClientConfig::default() });
+        let s1_l2 = Some(ClientConfig { key_scheme: 1, layout: 2, ..ClientConfig::default() });
+        let s1_l3 = Some(ClientConfig { key_scheme: 1, layout: 3, ..ClientConfig::default() });
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, false, false, false, s0_l0, Some(0)) == TestKeyDecision::PassKeepKind);
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, false, false, false, s1_l0, Some(1)) == TestKeyDecision::Eat);
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, false, false, false, s1_l1, Some(1)) == TestKeyDecision::Eat);
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, false, false, false, s1_l2, Some(1)) == TestKeyDecision::PassKeepKind);
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, false, false, false, s1_l3, Some(1)) == TestKeyDecision::PassKeepKind);
+        // ASCII composing mode under scheme 1 Zhuyin must still pass Caps+Shift+letter through (Rule 1).
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, true, false, false, s1_l0, Some(1)) == TestKeyDecision::PassKeepKind);
+        assert!(decide_test_key_down(0x41, caps_shift, true, false, false, false, true, false, false, s1_l1, Some(1)) == TestKeyDecision::PassKeepKind);
+
+        // 2. P1-4: process_next_key_during_pending & passthrough_commit_char emit lowercase 'a' for Caps+Shift+a.
+        let mut p_k1 = MockTipPort::new(PendingKeyMeta { vk: 0x53, mods: 0, composing_before: true, t_start_us: 100 });
+        p_k1.reap_result = ReapResult::Out(out_with("你", "", -1, 0, vec![]));
+        let mut unhandled = out_with("", "", -1, 0, vec![]);
+        unhandled.handled = false;
+        unhandled.took_over = true;
+        p_k1.send_reply = Reply::Out(unhandled.clone());
+        let res = process_next_key_during_pending(&mut p_k1, 0x41, caps_shift, false, 200);
+        assert!(matches!(res, NextKeyOutcome::Applied { emit_ev_key: true, .. }));
+        assert_eq!(p_k1.inserted_ascii, vec!['a'], "P1-4: Caps+Shift+a during pending reap must emit lowercase 'a'");
+        assert_eq!(passthrough_commit_char(true, &unhandled, 0x41, caps_shift), Some('a'));
+
+        // Pending reply also stores raw_mods (with Caps bit set) in PendingKeyMeta.
+        let mut p_pend = MockTipPort::new(PendingKeyMeta { vk: 0x53, mods: 0, composing_before: true, t_start_us: 100 });
+        p_pend.reap_result = ReapResult::Out(out_with("你", "", -1, 0, vec![]));
+        p_pend.send_reply = Reply::Pending;
+        let res_p = process_next_key_during_pending(&mut p_pend, 0x41, caps_shift, false, 200);
+        assert!(matches!(res_p, NextKeyOutcome::EnteredPendingWithUi(_)));
+        assert_eq!(p_pend.meta.as_ref().map(|m| m.mods), Some(mods_to_bits(caps_shift)), "PendingKeyMeta keeps raw_mods Caps bit");
+
+        // 3. SEC-01 privacy pre-gate & SYNC_READ Shift+Space gate.
+        assert!(idle_english_fw_pre_gate_ok(true, HwndEditKind::Other));
+        assert!(!idle_english_fw_pre_gate_ok(false, HwndEditKind::Other), "privacy_blocked process denied");
+        assert!(!idle_english_fw_pre_gate_ok(true, HwndEditKind::Password), "Win32 ES_PASSWORD denied");
+        assert!(idle_english_shift_space_privacy_ok(true, Some(ScopeVerdict::NORMAL)));
+        assert!(!idle_english_shift_space_privacy_ok(false, Some(ScopeVerdict::NORMAL)), "SYNC_READ refusal fail-closed");
+        assert!(!idle_english_shift_space_privacy_ok(true, None), "missing verdict fail-closed");
+        assert!(!idle_english_shift_space_privacy_ok(true, Some(ScopeVerdict::PASSWORD_OR_PIN)), "PASSWORD_OR_PIN denied");
+        assert!(!idle_english_shift_space_privacy_ok(true, Some(ScopeVerdict::FAIL_CLOSED)), "FAIL_CLOSED denied");
+
+        // 4. SEC-02 & SEC-05: FullWidthTracker syncs on conn_gen, live_cfg None, config_gen, scheme/layout, and cap 256.
+        let mut tracker: FullWidthTracker<u64> = FullWidthTracker::new();
+        let cfg_v1 = ClientConfig { config_gen: 10, key_scheme: 1, layout: 0, ..ClientConfig::default() };
+        assert!(tracker.sync_generations(1, Some(cfg_v1)).is_empty());
+        let (changed, evicted) = tracker.set(true, |&id| id == 100, || 100);
+        assert!(changed && evicted.is_empty() && tracker.contains(|&id| id == 100));
+
+        // Link::drop bumps conn_gen (1 -> 2) with live_cfg == None -> immediately clears tracked entries!
+        let cleared_drop = tracker.sync_generations(2, None);
+        assert_eq!(cleared_drop, vec![100]);
+        assert!(!tracker.contains(|&id| id == 100));
+
+        // Reconnect (conn_gen 3) -> re-track -> config_gen change (10 -> 11) clears entries.
+        assert!(tracker.sync_generations(3, Some(cfg_v1)).is_empty());
+        let _ = tracker.set(true, |&id| id == 200, || 200);
+        let cfg_v2 = ClientConfig { config_gen: 11, key_scheme: 1, layout: 0, ..ClientConfig::default() };
+        assert_eq!(tracker.sync_generations(3, Some(cfg_v2)), vec![200]);
+
+        // Switching to scheme 0 or layout 2 clears entries.
+        let _ = tracker.set(true, |&id| id == 201, || 201);
+        let cfg_s0 = ClientConfig { config_gen: 11, key_scheme: 0, layout: 0, ..ClientConfig::default() };
+        assert_eq!(tracker.sync_generations(3, Some(cfg_s0)), vec![201]);
+        let _ = tracker.sync_generations(3, Some(cfg_v2));
+        let _ = tracker.set(true, |&id| id == 202, || 202);
+        let cfg_l2 = ClientConfig { config_gen: 11, key_scheme: 1, layout: 2, ..ClientConfig::default() };
+        assert_eq!(tracker.sync_generations(3, Some(cfg_l2)), vec![202]);
+
+        // FIFO-1 cap enforcement at FULL_WIDTH_CTXS_MAX = 256 (evicts only oldest entry for host cleanup).
+        let _ = tracker.sync_generations(3, Some(cfg_v2));
+        for i in 1u64..=(FULL_WIDTH_CTXS_MAX as u64) {
+            let (ch, ev) = tracker.set(true, |&id| id == i, || i);
+            assert!(ch && ev.is_empty());
+        }
+        assert_eq!(tracker.len(), FULL_WIDTH_CTXS_MAX);
+        let (ch, ev) = tracker.set(true, |&id| id == 999, || 999);
+        assert!(ch && ev == vec![1] && tracker.len() == FULL_WIDTH_CTXS_MAX && !tracker.contains(|&id| id == 1) && tracker.contains(|&id| id == 999));
+
+        // 5. full_width_out_adopted rejects disconnected (None), mismatched config_gen, scheme 0, and layout >= 2.
+        assert_eq!(full_width_out_adopted(Some(cfg_v2), 11, true), Some(true));
+        assert_eq!(full_width_out_adopted(Some(cfg_v2), 10, true), None, "stale Out config_gen must not be adopted");
+        assert_eq!(full_width_out_adopted(None, 11, true), None, "disconnected connection must not be adopted");
+        assert_eq!(full_width_out_adopted(Some(cfg_s0), 11, true), None);
+        assert_eq!(full_width_out_adopted(Some(cfg_l2), 11, true), None);
+
+        // 6. langbar_state_mismatched detects full_width mismatch as well as simplified mismatch.
+        assert!(langbar_state_mismatched(Some(false), false, Some(false), true));
+        assert!(langbar_state_mismatched(Some(false), true, Some(false), false));
+        assert!(!langbar_state_mismatched(Some(false), false, Some(true), true));
+
+        // 7. idle_fw_pre_gate_fail_needs_half_fallback distinguishes claimed vs direct OnKeyDown.
+        assert!(idle_fw_pre_gate_fail_needs_half_fallback(Some((0x41, 0)), 0x41, 0));
+        assert!(!idle_fw_pre_gate_fail_needs_half_fallback(None, 0x41, 0));
+        assert!(!idle_fw_pre_gate_fail_needs_half_fallback(Some((0x42, 0)), 0x41, 0));
+
+        // drain_matching removes only matching entries.
+        let _ = tracker.set(true, |&id| id == 1000, || 1000);
+        assert_eq!(tracker.drain_matching(|&id| id == 999), vec![999]);
+        assert!(!tracker.contains(|&id| id == 999) && tracker.contains(|&id| id == 1000));
+    }
+
     #[cfg(windows)]
     mod win_tests {
         use super::*;
         use std::cell::Cell;
-        use windows::Win32::Foundation::{E_NOTIMPL, RECT, TRUE};
+        use windows::Win32::Foundation::{E_NOTIMPL, FALSE, RECT, TRUE};
         use windows::Win32::UI::TextServices::{
             IEnumTfContextViews, IEnumTfContexts, IEnumTfProperties, ITfCompartmentMgr_Impl, ITfContextView, ITfContext_Impl, ITfDocumentMgr_Impl, ITfEditSession, ITfProperty, ITfRange,
             ITfRangeBackup, ITfReadOnlyProperty, ITfThreadMgr_Impl, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_SELECTION, TS_STATUS,
@@ -6148,6 +8612,7 @@ mod tests {
                 handled: true,
                 pending: false,
                 pred_pending: false,
+                full_width: false,
                 commit: Vec::new(),
                 preedit: "abc".encode_utf16().collect(),
                 cursor_utf16: 3,
@@ -6458,7 +8923,7 @@ mod tests {
             svc.sel_open.set(true);
             svc.last_char_kind.set(LastCharKind::Han);
             svc.commit_tail.borrow_mut().push_commit(&[0x81EA]); // 自
-            assert!(matches!(decide_test_key_down(0x70, Mods::default(), false, true, false, false, false, false, None), TestKeyDecision::PassKeepKind));
+            assert!(matches!(decide_test_key_down(0x70, Mods::default(), false, true, false, false, false, false, false, None, None), TestKeyDecision::PassKeepKind));
             assert_eq!(svc.OnTestKeyDown(Ref::from(&ctx), WPARAM(0x70), LPARAM(0)).unwrap(), FALSE);
             assert_eq!(svc.last_char_kind.get(), LastCharKind::Han);
             assert!(leftctx::choose_left_context(leftctx::LeftRead::ZeroBeforeCaret, &svc.commit_tail.borrow(), true, false).is_empty());
@@ -6484,7 +8949,7 @@ mod tests {
             let svc = ComObject::new(TextService::new());
             svc.active.set(true);
             svc.commit_tail.borrow_mut().push_commit(&[0x516C, 0x9060]); // 公遠
-            assert!(matches!(decide_test_key_down(0x08, Mods::default(), false, false, false, false, false, false, None), TestKeyDecision::PassUpdateKind));
+            assert!(matches!(decide_test_key_down(0x08, Mods::default(), false, false, false, false, false, false, false, None, None), TestKeyDecision::PassUpdateKind));
             assert_eq!(svc.OnTestKeyDown(Ref::from(&ctx), WPARAM(0x08), LPARAM(0)).unwrap(), FALSE);
             assert_eq!(leftctx::choose_left_context(leftctx::LeftRead::ZeroBeforeCaret, &svc.commit_tail.borrow(), true, false), vec![0x516C]);
             assert_eq!(svc.OnTestKeyDown(Ref::from(&ctx), WPARAM(0x08), LPARAM(0)).unwrap(), FALSE);
@@ -6691,7 +9156,7 @@ mod tests {
             let dim: ITfDocumentMgr = ComObject::new(FakeDocMgr).to_interface();
             *svc.last_focus_dim.borrow_mut() = Some(dim.clone());
 
-            let btn = ComObject::new(LangBarButton::new(svc.clone(), false));
+            let btn = ComObject::new(LangBarButton::new(svc.clone(), false, false));
             *svc.langbar.borrow_mut() = Some(btn.clone());
 
             let sink_obj = ComObject::new(CountingLangBarSink { flags: RefCell::new(Vec::new()) });
@@ -6786,6 +9251,310 @@ mod tests {
             fn EnumCompartments(&self) -> Result<windows::Win32::System::Com::IEnumGUID> {
                 Err(Error::from(E_NOTIMPL))
             }
+        }
+
+        #[implement(windows::Win32::UI::TextServices::ITfCompartment)]
+        struct MockModeCompartment {
+            open: Rc<Cell<i32>>,
+            set_fails: Rc<Cell<bool>>,
+        }
+
+        impl windows::Win32::UI::TextServices::ITfCompartment_Impl for MockModeCompartment_Impl {
+            fn SetValue(&self, _tid: u32, pvarvalue: *const VARIANT) -> Result<()> {
+                if self.set_fails.get() {
+                    return Err(Error::from(windows::Win32::Foundation::E_FAIL));
+                }
+                // SAFETY: the text service passes a live VARIANT.
+                let value = unsafe { pvarvalue.as_ref() }.and_then(|v| i32::try_from(v).ok()).ok_or_else(|| Error::from(E_INVALIDARG))?;
+                self.open.set(value);
+                Ok(())
+            }
+            fn GetValue(&self) -> Result<VARIANT> {
+                Ok(VARIANT::from(self.open.get()))
+            }
+        }
+
+        /// A thread manager with the two things the mode logic reads: a real `OPENCLOSE` value and the TSF focus.
+        #[implement(ITfThreadMgr, ITfCompartmentMgr)]
+        struct MockModeThreadMgr {
+            open: Rc<Cell<i32>>,
+            set_fails: Rc<Cell<bool>>,
+            focus: RefCell<Option<ITfDocumentMgr>>,
+        }
+
+        impl ITfThreadMgr_Impl for MockModeThreadMgr_Impl {
+            fn Activate(&self) -> Result<u32> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn Deactivate(&self) -> Result<()> {
+                Ok(())
+            }
+            fn CreateDocumentMgr(&self) -> Result<ITfDocumentMgr> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn EnumDocumentMgrs(&self) -> Result<windows::Win32::UI::TextServices::IEnumTfDocumentMgrs> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn GetFocus(&self) -> Result<ITfDocumentMgr> {
+                self.focus.borrow().clone().ok_or_else(|| Error::from(E_NOTIMPL))
+            }
+            fn SetFocus(&self, _pdimfocus: Ref<'_, ITfDocumentMgr>) -> Result<()> {
+                Ok(())
+            }
+            fn AssociateFocus(&self, _hwnd: HWND, _pdimnew: Ref<'_, ITfDocumentMgr>) -> Result<ITfDocumentMgr> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn IsThreadFocus(&self) -> Result<BOOL> {
+                Ok(TRUE)
+            }
+            fn GetFunctionProvider(&self, _clsid: *const GUID) -> Result<ITfFunctionProvider> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn EnumFunctionProviders(&self) -> Result<windows::Win32::UI::TextServices::IEnumTfFunctionProviders> {
+                Err(Error::from(E_NOTIMPL))
+            }
+            fn GetGlobalCompartment(&self) -> Result<ITfCompartmentMgr> {
+                Err(Error::from(E_NOTIMPL))
+            }
+        }
+
+        impl ITfCompartmentMgr_Impl for MockModeThreadMgr_Impl {
+            fn GetCompartment(&self, rguid: *const GUID) -> Result<windows::Win32::UI::TextServices::ITfCompartment> {
+                // SAFETY: caller passes valid GUID pointer in test.
+                if !rguid.is_null() && unsafe { *rguid } == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+                    Ok(ComObject::new(MockModeCompartment { open: self.open.clone(), set_fails: self.set_fails.clone() }).to_interface())
+                } else {
+                    Err(Error::from(E_NOTIMPL))
+                }
+            }
+            fn ClearCompartment(&self, _tid: u32, _rguid: *const GUID) -> Result<()> {
+                Ok(())
+            }
+            fn EnumCompartments(&self) -> Result<windows::Win32::System::Com::IEnumGUID> {
+                Err(Error::from(E_NOTIMPL))
+            }
+        }
+
+        /// An active text service on `MockModeThreadMgr`, driven through its real sinks in the order Windows calls them.
+        struct ModeRig {
+            svc: ComObject<TextService>,
+            mgr: ComObject<MockModeThreadMgr>,
+            open: Rc<Cell<i32>>,
+            /// While set, every `SetValue` on `OPENCLOSE` fails and leaves the value as it was.
+            set_fails: Rc<Cell<bool>>,
+        }
+
+        impl ModeRig {
+            fn new() -> Self {
+                TEST_KEYBOARD_ELSEWHERE.with(|k| k.set(false));
+                let open = Rc::new(Cell::new(1));
+                let set_fails = Rc::new(Cell::new(false));
+                let mgr = ComObject::new(MockModeThreadMgr { open: open.clone(), set_fails: set_fails.clone(), focus: RefCell::new(None) });
+                let svc = ComObject::new(TextService::new());
+                svc.active.set(true);
+                svc.last_openclose.set(true);
+                *svc.thread_mgr.borrow_mut() = Some(mgr.to_interface());
+                Self { svc, mgr, open, set_fails }
+            }
+            /// A document that has had the focus once, in Chinese mode, and has it now.
+            fn focused_doc(&self) -> ITfDocumentMgr {
+                let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+                self.set_focus(Some(&dim), None);
+                assert!(self.svc.keyboard_open() && !self.svc.is_ascii_dim(&dim));
+                dim
+            }
+            fn set_focus(&self, to: Option<&ITfDocumentMgr>, prev: Option<&ITfDocumentMgr>) {
+                let (to, prev) = (to.cloned(), prev.cloned());
+                *self.mgr.focus.borrow_mut() = to.clone();
+                <TextService_Impl as ITfThreadMgrEventSink_Impl>::OnSetFocus(&self.svc, Ref::from(&to), Ref::from(&prev)).unwrap();
+            }
+            /// `OPENCLOSE` written by somebody else (Windows, the host, or the user's `Ctrl+Space`).
+            fn external_write(&self, open: bool) {
+                self.open.set(i32::from(open));
+                self.svc.OnChange(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE).unwrap();
+            }
+            fn is_chinese(&self, dim: &ITfDocumentMgr) -> bool {
+                self.svc.keyboard_open() && !self.svc.is_ascii_dim(dim)
+            }
+        }
+
+        #[test]
+        fn close_written_right_after_the_window_was_left_does_not_stick_as_english() {
+            // Order measured on Windows 11 (build 26300) with a TSF host that loses the foreground to another process:
+            // OnSetFocus(NULL) at once, WM_KILLFOCUS 1 ms later, OnKillThreadFocus only about 110 ms after that.
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+
+            rig.set_focus(None, Some(&a));
+            rig.external_write(false);
+            assert!(!rig.svc.is_ascii_dim(&a), "a close with no document focused is not the last document's English choice");
+            rig.svc.OnKillThreadFocus().unwrap();
+
+            // Back: OnSetFocus(same document) first, OnSetThreadFocus about 100 ms later.
+            rig.set_focus(Some(&a), None);
+            assert!(rig.is_chinese(&a), "the document's own mode is back as soon as it has the focus");
+            rig.svc.OnSetThreadFocus().unwrap();
+            assert!(rig.is_chinese(&a));
+            assert!(!rig.svc.unattributed_close.get());
+        }
+
+        #[test]
+        fn close_written_with_no_document_focused_is_undone_when_the_same_document_returns() {
+            // Same thread throughout (no OnKillThreadFocus): the focus goes to nothing and comes back to the same document.
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+
+            rig.set_focus(None, Some(&a));
+            rig.external_write(false);
+            assert!(rig.svc.unattributed_close.get());
+            assert!(!rig.svc.is_ascii_dim(&a));
+
+            rig.set_focus(Some(&a), None);
+            assert!(rig.is_chinese(&a), "same document, no thread loss: the unattributed close alone asks for the restore");
+            assert!(!rig.svc.unattributed_close.get());
+        }
+
+        #[test]
+        fn close_written_while_the_keyboard_is_on_another_thread_is_not_recorded() {
+            // The document still holds the TSF focus and OnKillThreadFocus has not arrived yet: only the foreground queue tells.
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+
+            TEST_KEYBOARD_ELSEWHERE.with(|k| k.set(true));
+            rig.external_write(false);
+            assert!(!rig.svc.is_ascii_dim(&a));
+            assert!(rig.svc.unattributed_close.get());
+            rig.svc.OnKillThreadFocus().unwrap();
+
+            TEST_KEYBOARD_ELSEWHERE.with(|k| k.set(false));
+            rig.svc.OnSetThreadFocus().unwrap();
+            assert!(rig.is_chinese(&a));
+            assert!(!rig.svc.unattributed_close.get());
+        }
+
+        #[test]
+        fn first_key_after_the_return_restores_the_mode_before_any_focus_sink() {
+            // OnSetThreadFocus comes about 100 ms after the window has the focus again: a key can be here first.
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+            let ctx: ITfContext = ComObject::new(MockContext::new(a.clone())).to_interface();
+
+            rig.svc.OnKillThreadFocus().unwrap();
+            rig.external_write(false);
+            assert!(!rig.svc.keyboard_open() && !rig.svc.is_ascii_dim(&a));
+
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(rig.is_chinese(&a), "the key must not meet a close that nobody chose");
+            assert!(!rig.svc.thread_unfocused.get() && !rig.svc.unattributed_close.get());
+            assert!(rig.svc.sync_observed_openclose(), "nothing is left for the read-back to record");
+            assert!(!rig.svc.is_ascii_dim(&a));
+        }
+
+        #[test]
+        fn key_whose_restore_write_fails_leaves_the_restore_to_the_next_key() {
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+            let ctx: ITfContext = ComObject::new(MockContext::new(a.clone())).to_interface();
+
+            rig.svc.OnKillThreadFocus().unwrap();
+            rig.external_write(false);
+            assert!(rig.svc.unattributed_close.get());
+
+            rig.set_fails.set(true);
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(!rig.svc.keyboard_open(), "the write failed: OPENCLOSE is still the close nobody chose");
+            assert!(rig.svc.unattributed_close.get(), "so the close is still unattributed");
+            assert!(!rig.svc.is_ascii_dim(&a));
+
+            // No focus sink in between: the next key alone has to try again.
+            rig.set_fails.set(false);
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(rig.is_chinese(&a));
+            assert!(!rig.svc.unattributed_close.get());
+        }
+
+        #[test]
+        fn first_key_takes_an_open_that_no_onchange_reported_before_it_restores() {
+            // The OPENCLOSE sink is advised fail-soft, so a write can reach no `OnChange`.
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+            let ctx: ITfContext = ComObject::new(MockContext::new(a.clone())).to_interface();
+            rig.external_write(false);
+            assert!(rig.svc.is_ascii_dim(&a) && !rig.svc.last_openclose.get());
+
+            rig.svc.OnKillThreadFocus().unwrap();
+            rig.open.set(1);
+
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(rig.is_chinese(&a), "the restore must not write the open back to closed");
+            assert!(rig.svc.last_openclose.get() && !rig.svc.unattributed_close.get());
+            assert!(rig.svc.sync_observed_openclose());
+            assert!(!rig.svc.is_ascii_dim(&a));
+        }
+
+        #[test]
+        fn first_key_keeps_english_over_an_open_that_onchange_reported_while_away() {
+            // Same return, but the open went through `OnChange` while the thread was unfocused: the document's own mode wins,
+            // as it does when a focus sink is first (`ctrl_space_on_the_focused_document_still_sets_and_keeps_english`).
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+            let ctx: ITfContext = ComObject::new(MockContext::new(a.clone())).to_interface();
+            rig.external_write(false);
+
+            rig.svc.OnKillThreadFocus().unwrap();
+            rig.external_write(true);
+            assert!(rig.svc.is_ascii_dim(&a) && rig.svc.last_openclose.get());
+
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(!rig.svc.keyboard_open() && rig.svc.is_ascii_dim(&a));
+        }
+
+        #[test]
+        fn ctrl_space_on_the_focused_document_still_sets_and_keeps_english() {
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+
+            rig.external_write(false);
+            assert!(rig.svc.is_ascii_dim(&a), "focused, seen, keyboard here: this is the user's Ctrl+Space");
+            assert!(!rig.svc.unattributed_close.get());
+
+            // English survives leaving and coming back, even if something opened the keyboard meanwhile.
+            rig.set_focus(None, Some(&a));
+            rig.svc.OnKillThreadFocus().unwrap();
+            rig.external_write(true);
+            assert!(rig.svc.is_ascii_dim(&a));
+            rig.set_focus(Some(&a), None);
+            rig.svc.OnSetThreadFocus().unwrap();
+            assert!(!rig.svc.keyboard_open() && rig.svc.is_ascii_dim(&a));
+
+            // A key in this state restores nothing: English stays English.
+            let ctx: ITfContext = ComObject::new(MockContext::new(a.clone())).to_interface();
+            rig.svc.on_key_focus_reconcile(&ctx);
+            assert!(!rig.svc.keyboard_open() && rig.svc.is_ascii_dim(&a));
+
+            // Ctrl+Space again: back to Chinese.
+            rig.external_write(true);
+            assert!(rig.is_chinese(&a));
+        }
+
+        #[test]
+        fn read_back_of_a_close_follows_the_same_guard() {
+            // `sync_observed_openclose` is the path for a change that reached no `OnChange`.
+            let rig = ModeRig::new();
+            let a = rig.focused_doc();
+
+            *rig.mgr.focus.borrow_mut() = None;
+            rig.open.set(0);
+            assert!(!rig.svc.sync_observed_openclose());
+            assert!(!rig.svc.is_ascii_dim(&a), "no document focused: the last one does not take the close");
+            assert!(rig.svc.unattributed_close.get());
+
+            rig.set_focus(Some(&a), None);
+            assert!(rig.is_chinese(&a));
+
+            rig.open.set(0);
+            assert!(!rig.svc.sync_observed_openclose());
+            assert!(rig.svc.is_ascii_dim(&a), "focused and seen: recorded as before");
         }
 
         struct LastConfigGuard(Option<ClientConfig>);
@@ -7498,6 +10267,81 @@ mod tests {
 
             svc.deactivate().unwrap();
             cand::destroy();
+        }
+
+        #[test]
+        fn on_preserved_key_handles_null_unknown_up_and_inactive() {
+            let svc = ComObject::new(TextService::new());
+            svc.simplified_hotkey_held.set(Some(1234));
+            assert_eq!(svc.OnPreservedKey(Ref::default(), std::ptr::null()).unwrap(), FALSE);
+            assert_eq!(svc.simplified_hotkey_held.get(), Some(1234), "null GUID leaves held state untouched");
+
+            let other = GUID::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+            assert_eq!(svc.OnPreservedKey(Ref::default(), &other).unwrap(), FALSE);
+            assert_eq!(svc.simplified_hotkey_held.get(), Some(1234), "unknown GUID leaves held state untouched");
+
+            assert_eq!(svc.OnPreservedKey(Ref::default(), &GUID_PRESERVEDKEY_SIMPLIFIED_UP).unwrap(), FALSE);
+            assert_eq!(svc.simplified_hotkey_held.get(), None, "UP preserved key clears held latch without eating");
+
+            svc.simplified_hotkey_held.set(Some(5678));
+            assert_eq!(svc.OnPreservedKey(Ref::default(), &GUID_PRESERVEDKEY_SIMPLIFIED).unwrap(), FALSE);
+            assert_eq!(svc.simplified_hotkey_held.get(), None, "inactive service clears held latch and does not eat");
+        }
+
+        /// WIN-S1-FW-CAPSHIFT-1 (SEC-01, SEC-02): verifies COM-identity `full_width_ctxs` isolation
+        /// across two contexts under the same `ITfDocumentMgr`, cleanup on `OnPopContext`,
+        /// `OnUninitDocumentMgr`, and `deactivate()`, plus `doc::idle_english_fw_unit` half-width downgrade.
+        #[test]
+        fn sec01_sec02_full_width_com_identity_lifecycle_and_password_downgrade() {
+            // SEC-01: SYNC_WRITE password/fail-closed downgrade returns half-width ASCII instead of full-width.
+            assert_eq!(doc::idle_english_fw_unit('ａ', 'a', false), 'ａ' as u16);
+            assert_eq!(doc::idle_english_fw_unit('ａ', 'a', true), 'a' as u16);
+            assert_eq!(doc::idle_english_fw_unit('\u{3000}', ' ', false), '\u{3000}' as u16);
+            assert_eq!(doc::idle_english_fw_unit('\u{3000}', ' ', true), ' ' as u16);
+
+            // SEC-02: COM-identity tracking distinguishes two contexts on the same DocumentMgr,
+            // and cleans up on OnPopContext, OnUninitDocumentMgr, and deactivate().
+            let svc = ComObject::new(TextService::new());
+            let dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+            let other_dim: ITfDocumentMgr = ComObject::new(MockDocMgr).to_interface();
+            let ctx_a: ITfContext = ComObject::new(MockContext::new(dim.clone())).to_interface();
+            let ctx_b: ITfContext = ComObject::new(MockContext::new(dim.clone())).to_interface();
+            let ctx_other: ITfContext = ComObject::new(MockContext::new(other_dim.clone())).to_interface();
+
+            // Populate tracker directly under current conn_gen (no pipe needed for lifecycle unit test).
+            let _ = svc.full_width_ctxs.borrow_mut().set(
+                true,
+                |e| same_com_identity(&e.ctx, &ctx_a),
+                || FwCtxEntry { ctx: ctx_a.clone(), dim: Some(dim.clone()), ctx_id: ctx_id(&ctx_a) },
+            );
+            let _ = svc.full_width_ctxs.borrow_mut().set(
+                true,
+                |e| same_com_identity(&e.ctx, &ctx_other),
+                || FwCtxEntry { ctx: ctx_other.clone(), dim: Some(other_dim.clone()), ctx_id: ctx_id(&ctx_other) },
+            );
+            // Same DocumentMgr, different top ITfContext: ctx_a is tracked, ctx_b is NOT!
+            assert!(svc.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, &ctx_a)));
+            assert!(!svc.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, &ctx_b)));
+            assert!(svc.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, &ctx_other)));
+
+            // OnPopContext(ctx_a) removes ctx_a only, leaving ctx_other intact.
+            svc.OnPopContext(Ref::from(&ctx_a)).unwrap();
+            assert!(!svc.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, &ctx_a)));
+            assert!(svc.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, &ctx_other)));
+
+            // Re-insert ctx_b under `dim`, then OnUninitDocumentMgr(dim) clears ctx_b while leaving ctx_other intact.
+            let _ = svc.full_width_ctxs.borrow_mut().set(
+                true,
+                |e| same_com_identity(&e.ctx, &ctx_b),
+                || FwCtxEntry { ctx: ctx_b.clone(), dim: Some(dim.clone()), ctx_id: ctx_id(&ctx_b) },
+            );
+            svc.OnUninitDocumentMgr(Ref::from(&dim)).unwrap();
+            assert!(!svc.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, &ctx_b)));
+            assert!(svc.full_width_ctxs.borrow().contains(|e| same_com_identity(&e.ctx, &ctx_other)));
+
+            // deactivate() clears remaining entries.
+            svc.deactivate().unwrap();
+            assert_eq!(svc.full_width_ctxs.borrow().len(), 0);
         }
     }
 }

@@ -57,6 +57,7 @@ fn out_with(preedit: &str) -> Out {
         handled: true,
         pending: false,
         pred_pending: false,
+        full_width: false,
         commit: vec![],
         cursor_utf16: preedit.len() as u32,
         preedit,
@@ -603,5 +604,724 @@ fn a_pick_and_a_toggle_carry_the_gate_sampled_with_them() {
         "key true", "ascii false", "key true", "ascii false",
     ];
     assert_eq!(seen, expect);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn cjk_spacing_disabled_leaves_commits_and_english_keys_verbatim() {
+    const SHIFT_R: (u32, u32) = (0xffe2, 54 + 8);
+    let d = tmp("cjkoff");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, _) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        let cfg = ClientConfig { cjk_spacing: false, shift_toggle: true, shift_side: 0, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if matches!(m, ClientMsg::Key { .. }) {
+                send(&mut s, seq, &ServerMsg::Out(Out { commit: w("我用GPT寫"), ..out_with("") }));
+            }
+        }
+    });
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+    c.focus_in(&mut x, b"kate");
+    let (_, o) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o.unwrap().commit).unwrap(), "我用GPT寫");
+    // Right-Shift to English -> 'a' passes through without synthetic space.
+    let _ = c.key(&mut x, SHIFT_R.0, SHIFT_R.1, 0, false, 0, b"kate");
+    let (fm, _) = c.key(&mut x, SHIFT_R.0, SHIFT_R.1, 0, true, 0, b"kate");
+    assert!(fm & addon::MODE != 0 && x.ascii());
+    let (fa, oa) = c.key(&mut x, b'a' as u32, 30 + 8, 0, false, 0, b"kate");
+    assert_eq!(fa, addon::PASS);
+    assert!(oa.is_none());
+    drop(c);
+    server.join().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn cjk_spacing_enabled_covers_kate_english_exclusions_privacy_and_resets() {
+    const SHIFT_R: (u32, u32) = (0xffe2, 54 + 8);
+    const A_KEY: (u32, u32) = (b'a' as u32, 30 + 8);
+    const B_KEY: (u32, u32) = (b'b' as u32, 48 + 8);
+    const SPACE_KEY: (u32, u32) = (0x0020, 57 + 8);
+    const LEFT_KEY: (u32, u32) = (0xff51, 105 + 8);
+
+    let d = tmp("cjkon");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, _) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        let cfg = ClientConfig { cjk_spacing: true, shift_toggle: true, shift_side: 0, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut step = 0u32;
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if matches!(m, ClientMsg::Key { .. }) {
+                step += 1;
+                let out = match step {
+                    // 1: mixed commit
+                    1 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 2: cross-commit after Han -> " GPT"
+                    2 => Out { commit: w("GPT"), ..out_with("") },
+                    // 3: cross-commit after Ascii -> " 中文"
+                    3 => Out { commit: w("中文"), ..out_with("") },
+                    // 4: commit after Shift-tap + 'a'(" a") + 'b'(pass) + Shift-tap -> " 測試"
+                    4 => Out { commit: w("測試"), ..out_with("") },
+                    // 5: commit after English Space -> "測試" (no double space)
+                    5 => Out { commit: w("測試"), ..out_with("") },
+                    // 6: commit after English Left arrow -> "測試" (invalidated)
+                    6 => Out { commit: w("測試"), ..out_with("") },
+                    // 7: fresh window took_over composing key (empty commit)
+                    7 => Out { took_over: true, ..out_with("ㄘ") },
+                    // 8: fresh window Enter commits "測試" -> " 測試"
+                    8 => Out { commit: w("測試"), ..out_with("") },
+                    // 9..=11: excluded apps (konsole, code, app.devsuite.ptyxis)
+                    9..=11 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 12: empty program commit -> spaced "我用 GPT 寫"
+                    12 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 13: empty program commit after English 'a' (which reset to Unknown) -> "測試" (no leading space)
+                    13 => Out { commit: w("測試"), ..out_with("") },
+                    // 14: CAP_SENSITIVE commit -> verbatim "我用GPT寫"
+                    14 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 15: Normal commit after PrivateOnly English 'a' -> "測試" (no cross-privacy leak)
+                    15 => Out { commit: w("測試"), ..out_with("") },
+                    // 16: sticky private: start composing under CAP_SENSITIVE
+                    16 => out_with("測"),
+                    // 17: sticky private: return to Normal, commit "我用GPT寫" -> verbatim
+                    17 => Out { commit: w("我用GPT寫"), ..out_with("") },
+                    // 18: commit "測試" before focus_in reset
+                    18 => Out { commit: w("測試"), ..out_with("") },
+                    // 19: commit "GPT" after focus_in reset -> "GPT" (no leading space)
+                    19 => Out { commit: w("GPT"), ..out_with("") },
+                    // 20: commit "測試" before release reset
+                    20 => Out { commit: w("測試"), ..out_with("") },
+                    // 21: commit "GPT" after release reset -> "GPT" (no leading space)
+                    _ => Out { commit: w("GPT"), ..out_with("") },
+                };
+                send(&mut s, seq, &ServerMsg::Out(out));
+            }
+        }
+    });
+
+    let shift_tap = |c: &mut Client, x: &mut addon::Ctx, caps: u64, prog: &[u8]| {
+        let _ = c.key(x, SHIFT_R.0, SHIFT_R.1, 0, false, caps, prog);
+        let (f, _) = c.key(x, SHIFT_R.0, SHIFT_R.1, 0, true, caps, prog);
+        assert!(f & addon::MODE != 0);
+    };
+
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+    c.focus_in(&mut x, b"kate");
+
+    // 1-3: Mixed-English & bidirectional cross-commit spacing in kate.
+    let (_, o1) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o1.unwrap().commit).unwrap(), "我用 GPT 寫");
+    let (_, o2) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o2.unwrap().commit).unwrap(), " GPT");
+    let (_, o3) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o3.unwrap().commit).unwrap(), " 中文");
+
+    // 4: Shift-tap -> 'a' commits " a" (EAT|APPLY) -> 'b' passes -> Shift-tap -> Chinese commits " 測試".
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    assert!(x.ascii());
+    let (fa, oa) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa.unwrap().commit).unwrap(), " a");
+    let (fb, ob) = c.key(&mut x, B_KEY.0, B_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fb, addon::PASS);
+    assert!(ob.is_none());
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    assert!(!x.ascii());
+    let (_, o4) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o4.unwrap().commit).unwrap(), " 測試");
+
+    // 5: Space in English mode prevents double space.
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    let (fa2, oa2) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa2 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa2.unwrap().commit).unwrap(), " a");
+    let (fsp, osp) = c.key(&mut x, SPACE_KEY.0, SPACE_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fsp, addon::PASS);
+    assert!(osp.is_none());
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    let (_, o5) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o5.unwrap().commit).unwrap(), "測試");
+
+    // 6: Arrow key invalidation in English mode.
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    let _ = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    let (fleft, oleft) = c.key(&mut x, LEFT_KEY.0, LEFT_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fleft, addon::PASS);
+    assert!(oleft.is_none());
+    shift_tap(&mut c, &mut x, 0, b"kate");
+    let (_, o6) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o6.unwrap().commit).unwrap(), "測試");
+
+    // 7-8: Fresh window English -> Chinese took_over preserves Ascii and spaces commit.
+    let mut fresh = c.new_ctx();
+    c.focus_in(&mut fresh, b"kate");
+    shift_tap(&mut c, &mut fresh, 0, b"kate");
+    let (ffa, ofa) = c.key(&mut fresh, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(ffa, addon::PASS);
+    assert!(ofa.is_none());
+    shift_tap(&mut c, &mut fresh, 0, b"kate");
+    let (_, o7) = c.key(&mut fresh, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(o7.unwrap().took_over);
+    let (_, o8) = c.key(&mut fresh, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o8.unwrap().commit).unwrap(), " 測試");
+
+    // 9-11: Excluded apps (konsole, code, Flatpak app.devsuite.ptyxis) suppress commit & ascii spacing.
+    for app in [&b"konsole"[..], &b"code"[..], &b"app.devsuite.ptyxis"[..]] {
+        let mut ex = c.new_ctx();
+        c.focus_in(&mut ex, app);
+        let (_, oe) = c.key(&mut ex, H_SYM, H_CODE, 0, false, 0, app);
+        assert_eq!(String::from_utf16(&oe.unwrap().commit).unwrap(), "我用GPT寫");
+        shift_tap(&mut c, &mut ex, 0, app);
+        let (fe, oea) = c.key(&mut ex, A_KEY.0, A_KEY.1, 0, false, 0, app);
+        assert_eq!(fe, addon::PASS);
+        assert!(oea.is_none());
+    }
+
+    // 12-13: Empty program allows commit spacing, but English passthrough resets to Unknown and does not inject.
+    let mut emp = c.new_ctx();
+    c.focus_in(&mut emp, b"");
+    let (_, o12) = c.key(&mut emp, H_SYM, H_CODE, 0, false, 0, b"");
+    assert_eq!(String::from_utf16(&o12.unwrap().commit).unwrap(), "我用 GPT 寫");
+    shift_tap(&mut c, &mut emp, 0, b"");
+    let (femp, oemp) = c.key(&mut emp, A_KEY.0, A_KEY.1, 0, false, 0, b"");
+    assert_eq!(femp, addon::PASS);
+    assert!(oemp.is_none());
+    shift_tap(&mut c, &mut emp, 0, b"");
+    let (_, o13) = c.key(&mut emp, H_SYM, H_CODE, 0, false, 0, b"");
+    assert_eq!(String::from_utf16(&o13.unwrap().commit).unwrap(), "測試");
+
+    // 14-17: CAP_SENSITIVE suppression, PrivateOnly -> Normal no-leak, and sticky private blocked.
+    let mut priv_ctx = c.new_ctx();
+    c.focus_in(&mut priv_ctx, b"kate");
+    let (_, o14) = c.key(&mut priv_ctx, H_SYM, H_CODE, 0, false, addon::CAP_SENSITIVE, b"kate");
+    assert_eq!(String::from_utf16(&o14.unwrap().commit).unwrap(), "我用GPT寫");
+    shift_tap(&mut c, &mut priv_ctx, addon::CAP_SENSITIVE, b"kate");
+    let (fp, op) = c.key(&mut priv_ctx, A_KEY.0, A_KEY.1, 0, false, addon::CAP_SENSITIVE, b"kate");
+    assert_eq!(fp, addon::PASS);
+    assert!(op.is_none());
+    // Return to Normal & Chinese: no leading space from private 'a'.
+    shift_tap(&mut c, &mut priv_ctx, 0, b"kate");
+    let (_, o15) = c.key(&mut priv_ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o15.unwrap().commit).unwrap(), "測試");
+    // Sticky private: compose under CAP_SENSITIVE, return to Normal, commit must stay verbatim.
+    let (_, _) = c.key(&mut priv_ctx, H_SYM, H_CODE, 0, false, addon::CAP_SENSITIVE, b"kate");
+    let (_, o17) = c.key(&mut priv_ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o17.unwrap().commit).unwrap(), "我用GPT寫");
+
+    // 18-21: focus_in and release reset last_char_kind.
+    let (_, o18) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o18.unwrap().commit).unwrap(), "測試");
+    c.focus_in(&mut x, b"kate");
+    let (_, o19) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o19.unwrap().commit).unwrap(), "GPT");
+    let (_, o20) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o20.unwrap().commit).unwrap(), " 測試");
+    c.release(&mut x);
+    let (_, o21) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o21.unwrap().commit).unwrap(), "GPT");
+
+    drop(c);
+    server.join().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn ctrl_punct_and_space_behavior_forwarding() {
+    const SHIFT: u32 = 1 << 0;
+    const CAPS: u32 = 1 << 1;
+    const CTRL: u32 = 1 << 2;
+    const COMMA: (u32, u32) = (b',' as u32, 51 + 8);
+    const SEMI: (u32, u32) = (b';' as u32, 39 + 8);
+    const COLON: (u32, u32) = (b':' as u32, 39 + 8);
+    const RETURN: (u32, u32) = (0xff0d, 28 + 8);
+    const SPACE: (u32, u32) = (0x0020, 57 + 8);
+
+    let d = tmp("ctrlpunct");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig { ctrl_punct: true, space_behavior: 1, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if let ClientMsg::Key { key, .. } = m {
+                seen.push((key.kind, key.ch, key.modifiers));
+                let out = match seen.len() {
+                    // 1: idle Ctrl+, -> preedit "，"
+                    1 => out_with("，"),
+                    // 2: Return -> commit "，"
+                    2 => Out { commit: w("，"), ..out_with("") },
+                    // 3: idle Ctrl+Shift+; -> preedit "："
+                    3 => out_with("："),
+                    // 4: Return -> commit "："
+                    4 => Out { commit: w("："), ..out_with("") },
+                    // 5: 'h' -> composing "測"
+                    5 => out_with("測"),
+                    // 6: mid-composition Ctrl+; -> preedit "測；"
+                    6 => out_with("測；"),
+                    // 7: plain Space under SpaceBehavior=1 -> commit "測； "
+                    _ => Out { commit: w("測； "), ..out_with("") },
+                };
+                send(&mut s, seq, &ServerMsg::Out(out));
+            }
+        }
+        seen
+    });
+
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+
+    // Idle plain Ctrl+; and CapsLock + Ctrl+; pass through locally without connecting.
+    for st in [CTRL, CTRL | CAPS] {
+        let (f, o) = c.key(&mut x, SEMI.0, SEMI.1, st, false, 0, b"kate");
+        assert_eq!(f, addon::PASS);
+        assert!(o.is_none());
+        assert!(!c.connected());
+    }
+
+    // Idle Ctrl+, connects and reaches the engine; Return commits "，".
+    let (f1, o1) = c.key(&mut x, COMMA.0, COMMA.1, CTRL, false, 0, b"kate");
+    assert_eq!(f1 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&o1.unwrap().preedit).unwrap(), "，");
+    assert!(x.composing());
+    let (_, o2) = c.key(&mut x, RETURN.0, RETURN.1, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o2.unwrap().commit).unwrap(), "，");
+    assert!(!x.composing());
+
+    // Connected and idle: plain Ctrl+; and CapsLock + Ctrl+; still pass through locally.
+    for st in [CTRL, CTRL | CAPS] {
+        let (f, o) = c.key(&mut x, SEMI.0, SEMI.1, st, false, 0, b"kate");
+        assert_eq!(f, addon::PASS);
+        assert!(o.is_none());
+    }
+
+    // Idle Ctrl+Shift+; forwards to the engine; Return commits "：".
+    let (f3, o3) = c.key(&mut x, COLON.0, COLON.1, CTRL | SHIFT, false, 0, b"kate");
+    assert_eq!(f3 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&o3.unwrap().preedit).unwrap(), "：");
+    let (_, o4) = c.key(&mut x, RETURN.0, RETURN.1, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o4.unwrap().commit).unwrap(), "：");
+    assert!(!x.composing());
+
+    // Mid-composition Ctrl+; and plain Space both forward cleanly to the engine.
+    let (f5, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert_eq!(f5 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert!(x.composing());
+    let (f6, o6) = c.key(&mut x, SEMI.0, SEMI.1, CTRL, false, 0, b"kate");
+    assert_eq!(f6 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&o6.unwrap().preedit).unwrap(), "測；");
+    let (f7, o7) = c.key(&mut x, SPACE.0, SPACE.1, 0, false, 0, b"kate");
+    assert_eq!(f7 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&o7.unwrap().commit).unwrap(), "測； ");
+    assert!(!x.composing());
+
+    drop(c);
+    let seen = server.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            (1, u32::from(','), 2),
+            (3, 0, 0),
+            (1, u32::from(';'), 2 | 1),
+            (3, 0, 0),
+            (1, u32::from('h'), 0),
+            (1, u32::from(';'), 2),
+            (2, 0, 0),
+        ]
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn simplified_output_config_sync_toggle_persistence_and_password_gate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tmp("simplified");
+    let xdg = d.join("xdg");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig { config_gen: 1, simplified_output: true, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if matches!(m, ClientMsg::Key { .. }) {
+                send(&mut s, seq, &ServerMsg::Out(Out { config_gen: 1, commit: w("测试"), ..out_with("") }));
+            }
+        }
+    });
+
+    let mut c = Client::new_with_xdg(Some(sock.clone()), PathBuf::from("/nonexistent/bopomola-engine"), false, xdg.clone());
+    assert!(!c.simplified_output(), "starts false with empty isolated XDG");
+    let mut x = c.new_ctx();
+
+    // Connecting and receiving Welcome { simplified_output: true } syncs simplified_output and emits SIMPLIFIED.
+    let (f1, o1) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(f1 & addon::SIMPLIFIED != 0, "Welcome sync must emit BOPOMOLA_SIMPLIFIED");
+    assert!(c.simplified_output());
+    assert_eq!(String::from_utf16(&o1.unwrap().commit).unwrap(), "测试");
+
+    // CAP_PASSWORD and password manager reject toggle without mutating state or creating settings.conf.
+    let conf_path = xdg.join("bopomola/settings.conf");
+    assert_eq!(c.toggle_simplified_output(&mut x, addon::CAP_PASSWORD, b"kate"), addon::PASS);
+    assert_eq!(c.toggle_simplified_output(&mut x, 0, b"KeePassXC"), addon::PASS);
+    assert!(c.simplified_output());
+    assert!(!conf_path.exists(), "password rejection must never create settings.conf");
+
+    // Toggle off -> emits SIMPLIFIED and persists SimplifiedOutput=0 to isolated settings.conf.
+    let f_off = c.toggle_simplified_output(&mut x, 0, b"kate");
+    assert!(f_off & addon::SIMPLIFIED != 0 && !c.simplified_output());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(t) = std::fs::read_to_string(&conf_path) {
+            if t.contains("SimplifiedOutput=0") {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(std::fs::read_to_string(&conf_path).unwrap().contains("SimplifiedOutput=0"));
+
+    // Toggle on -> emits SIMPLIFIED and persists SimplifiedOutput=1 to isolated settings.conf.
+    let f_on = c.toggle_simplified_output(&mut x, 0, b"kate");
+    assert!(f_on & addon::SIMPLIFIED != 0 && c.simplified_output());
+    drop(c);
+    server.join().unwrap();
+    assert!(std::fs::read_to_string(&conf_path).unwrap().contains("SimplifiedOutput=1"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn shift_enter_commit_only_eats_and_preserves_cjk_spacing_context() {
+    const SHIFT: u32 = 1 << 0;
+    const SHIFT_R: (u32, u32) = (0xffe2, 54 + 8);
+    const A_KEY: (u32, u32) = (b'a' as u32, 30 + 8);
+    const RETURN: (u32, u32) = (0xff0d, 28 + 8);
+    const KP_ENTER: (u32, u32) = (0xff8d, 96 + 8);
+
+    let d = tmp("shiftenter");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig { cjk_spacing: true, shift_toggle: true, shift_side: 0, ..ClientConfig::default() };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            match m {
+                ClientMsg::Key { key, .. } => {
+                    seen.push((key.kind, key.ch, key.modifiers));
+                    let out = match seen.len() {
+                        // 1, 3, 5: 'h' starts composition
+                        1 | 3 | 5 => out_with("測"),
+                        // 2 (Shift+Return), 4 (Shift+KP_Enter): commit-only on -> handled = true
+                        2 | 4 => Out { handled: true, commit: w("測試"), ..out_with("") },
+                        // 6 (Shift+Return): commit-only off -> handled = false
+                        _ => Out { handled: false, commit: w("測試"), ..out_with("") },
+                    };
+                    send(&mut s, seq, &ServerMsg::Out(out));
+                }
+                ClientMsg::SetAscii { .. } => {
+                    send(&mut s, seq, &ServerMsg::Out(out_with("")));
+                }
+                _ => {}
+            }
+        }
+        seen
+    });
+
+    let shift_tap = |c: &mut Client, x: &mut addon::Ctx| {
+        let _ = c.key(x, SHIFT_R.0, SHIFT_R.1, 0, false, 0, b"kate");
+        let (f, _) = c.key(x, SHIFT_R.0, SHIFT_R.1, 0, true, 0, b"kate");
+        assert!(f & addon::MODE != 0);
+    };
+
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+    c.focus_in(&mut x, b"kate");
+
+    // 1. Shift+Return with commit-only on: EAT | APPLY, commits "測試", preserves CjkSpacing Han context for 'a' -> " a".
+    let (fh, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(fh & addon::EAT != 0 && x.composing());
+    let (fr, or) = c.key(&mut x, RETURN.0, RETURN.1, SHIFT, false, 0, b"kate");
+    assert_eq!(fr & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&or.unwrap().commit).unwrap(), "測試");
+    assert!(!x.composing());
+    shift_tap(&mut c, &mut x);
+    assert!(x.ascii());
+    let (fa, oa) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa.unwrap().commit).unwrap(), " a");
+    shift_tap(&mut c, &mut x);
+    assert!(!x.ascii());
+
+    // 2. Shift+KP_Enter with commit-only on: identical EAT | APPLY and CjkSpacing preservation.
+    c.focus_in(&mut x, b"kate");
+    let (fh2, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(fh2 & addon::EAT != 0 && x.composing());
+    let (fk, ok) = c.key(&mut x, KP_ENTER.0, KP_ENTER.1, SHIFT, false, 0, b"kate");
+    assert_eq!(fk & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&ok.unwrap().commit).unwrap(), "測試");
+    assert!(!x.composing());
+    shift_tap(&mut c, &mut x);
+    assert!(x.ascii());
+    let (fa2, oa2) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa2 & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa2.unwrap().commit).unwrap(), " a");
+    shift_tap(&mut c, &mut x);
+    assert!(!x.ascii());
+
+    // 3. Contrast: Shift+Return with commit-only off (handled == false): no EAT, commits "測試", resets last_char_kind so 'a' passes through.
+    c.focus_in(&mut x, b"kate");
+    let (fh3, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(fh3 & addon::EAT != 0 && x.composing());
+    let (fu, ou) = c.key(&mut x, RETURN.0, RETURN.1, SHIFT, false, 0, b"kate");
+    assert_eq!(fu & addon::EAT, 0);
+    assert!(fu & addon::APPLY != 0);
+    assert_eq!(String::from_utf16(&ou.unwrap().commit).unwrap(), "測試");
+    assert!(!x.composing());
+    shift_tap(&mut c, &mut x);
+    assert!(x.ascii());
+    let (fa3, oa3) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa3, addon::PASS);
+    assert!(oa3.is_none());
+
+    drop(c);
+    let seen = server.join().unwrap();
+    assert_eq!(
+        seen,
+        vec![
+            (1, u32::from('h'), 0),
+            (3, 0, 1),
+            (1, u32::from('h'), 0),
+            (3, 0, 1),
+            (1, u32::from('h'), 0),
+            (3, 0, 1),
+        ]
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn ctrl_alt_g_hotkey_preserves_composition_and_cjk_spacing_over_socket() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CTRL: u32 = 1 << 2;
+    const ALT: u32 = 1 << 3;
+    const REPEAT: u32 = 1 << 31;
+    const CTRL_L: (u32, u32) = (0xffe3, 29 + 8);
+    const ALT_L: (u32, u32) = (0xffe9, 56 + 8);
+    const G_KEY: (u32, u32) = (0x0067, 34 + 8);
+    const SHIFT_R: (u32, u32) = (0xffe2, 54 + 8);
+    const A_KEY: (u32, u32) = (b'a' as u32, 30 + 8);
+    const RETURN: (u32, u32) = (0xff0d, 28 + 8);
+
+    let d = tmp("hotkey-simp");
+    let xdg = d.join("xdg");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig {
+            config_gen: 1,
+            cjk_spacing: true,
+            shift_toggle: true,
+            shift_side: 0,
+            simplified_output: false,
+            ..ClientConfig::default()
+        };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut keys_seen = 0u32;
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            match m {
+                ClientMsg::Key { .. } => {
+                    keys_seen += 1;
+                    let out = match keys_seen {
+                        1 => Out { config_gen: 1, ..out_with("測") },
+                        _ => Out { config_gen: 1, commit: w("測試"), ..out_with("") },
+                    };
+                    send(&mut s, seq, &ServerMsg::Out(out));
+                }
+                ClientMsg::SetAscii { .. } => send(&mut s, seq, &ServerMsg::Out(Out { config_gen: 1, ..out_with("") })),
+                _ => {}
+            }
+        }
+        keys_seen
+    });
+
+    let mut c = Client::new_with_xdg(Some(sock.clone()), PathBuf::from("/nonexistent/bopomola-engine"), false, xdg.clone());
+    let mut x = c.new_ctx();
+    c.focus_in(&mut x, b"kate");
+
+    // Start composition ("測"), press Control_L -> Alt_L -> g: composition stays intact and SimplifiedOutput flips on.
+    let (fh, _) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    assert!(fh & addon::EAT != 0 && x.composing());
+    let (fc, _) = c.key(&mut x, CTRL_L.0, CTRL_L.1, 0, false, 0, b"kate");
+    assert_eq!(fc, addon::PASS);
+    let (fa_mod, _) = c.key(&mut x, ALT_L.0, ALT_L.1, CTRL, false, 0, b"kate");
+    assert_eq!(fa_mod, addon::PASS);
+    let (fg, og) = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, false, 0, b"kate");
+    assert_eq!(fg & (addon::EAT | addon::SIMPLIFIED), addon::EAT | addon::SIMPLIFIED);
+    assert!(og.is_none());
+    assert!(x.composing(), "Ctrl+Alt+G must preserve active composition");
+    assert!(c.simplified_output());
+    // Repeat ignored.
+    let (fg_rep, _) = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT | REPEAT, false, 0, b"kate");
+    assert_eq!(fg_rep, addon::EAT);
+    assert!(c.simplified_output());
+    let _ = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, true, 0, b"kate");
+
+    // Return commits "測試", setting CjkSpacing last_char_kind = Han.
+    let (_, o_ret) = c.key(&mut x, RETURN.0, RETURN.1, 0, false, 0, b"kate");
+    assert_eq!(String::from_utf16(&o_ret.unwrap().commit).unwrap(), "測試");
+    assert!(!x.composing());
+
+    // Physical Control_L -> Alt_L -> g after commit toggles back off AND preserves CjkSpacing Han context into English 'a'.
+    let _ = c.key(&mut x, CTRL_L.0, CTRL_L.1, 0, false, 0, b"kate");
+    let _ = c.key(&mut x, ALT_L.0, ALT_L.1, CTRL, false, 0, b"kate");
+    let (fg2, _) = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, false, 0, b"kate");
+    assert_eq!(fg2 & (addon::EAT | addon::SIMPLIFIED), addon::EAT | addon::SIMPLIFIED);
+    assert!(!c.simplified_output());
+    let _ = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, true, 0, b"kate");
+    let _ = c.key(&mut x, ALT_L.0, ALT_L.1, CTRL, true, 0, b"kate");
+    let _ = c.key(&mut x, CTRL_L.0, CTRL_L.1, 0, true, 0, b"kate");
+
+    // Switch to English via Shift_R tap, press 'a': must emit " a" proving Han context survived Ctrl+Alt+G.
+    let _ = c.key(&mut x, SHIFT_R.0, SHIFT_R.1, 0, false, 0, b"kate");
+    let (fm, _) = c.key(&mut x, SHIFT_R.0, SHIFT_R.1, 0, true, 0, b"kate");
+    assert!(fm & addon::MODE != 0 && x.ascii());
+    let (fa, oa) = c.key(&mut x, A_KEY.0, A_KEY.1, 0, false, 0, b"kate");
+    assert_eq!(fa & (addon::EAT | addon::APPLY), addon::EAT | addon::APPLY);
+    assert_eq!(String::from_utf16(&oa.unwrap().commit).unwrap(), " a");
+
+    // CAP_PASSWORD passes Ctrl+Alt+G through untouched.
+    let (fpw, _) = c.key(&mut x, G_KEY.0, G_KEY.1, CTRL | ALT, false, addon::CAP_PASSWORD, b"kate");
+    assert_eq!(fpw, addon::PASS);
+    assert!(!c.simplified_output());
+
+    drop(c);
+    let keys_seen = server.join().unwrap();
+    assert_eq!(keys_seen, 2, "Ctrl+Alt+G and bare modifiers must never reach the engine socket");
+    let conf = std::fs::read_to_string(xdg.join("bopomola/settings.conf")).unwrap();
+    assert!(conf.contains("SimplifiedOutput=0"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn browser_first_syllable_filters_passive_row_across_browsers_and_preserves_other_cases() {
+    let d = tmp("browser-first-syl");
+    let sock = d.join("engine.sock");
+    let l = UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let (seq, m) = proto::decode_client(&read_frame(&mut s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        let cfg = ClientConfig {
+            config_gen: 1,
+            layout: 0,
+            prediction: true,
+            browser_first_syllable: true,
+            abbreviation: false,
+            ..ClientConfig::default()
+        };
+        send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: cfg });
+        let mut step = 0u32;
+        while let Some(f) = read_frame(&mut s) {
+            let (seq, m) = proto::decode_client(&f).unwrap();
+            if matches!(m, ClientMsg::Key { .. }) {
+                step += 1;
+                let out = match step {
+                    // 1-syllable passive prediction row (google-chrome, firefox.desktop, org.mozilla.firefox, kate).
+                    1 | 2 | 3 | 6 => Out {
+                        config_gen: 1,
+                        preedit: w("測"),
+                        candidate_selected: -1,
+                        candidate_total: 2,
+                        candidates: vec![w("測試"), w("測驗")],
+                        ..out_with("測")
+                    },
+                    // 4: 2-syllable passive prediction row in browser -> must NOT hide.
+                    4 => Out {
+                        config_gen: 1,
+                        preedit: w("測試"),
+                        candidate_selected: -1,
+                        candidate_total: 2,
+                        candidates: vec![w("測試一下"), w("測試版")],
+                        ..out_with("測試")
+                    },
+                    // 5: 1-syllable OPEN candidate window (candidate_selected == 0) in browser -> must NOT hide.
+                    _ => Out {
+                        config_gen: 1,
+                        preedit: w("測"),
+                        candidate_selected: 0,
+                        candidate_total: 2,
+                        candidates: vec![w("測"), w("策")],
+                        ..out_with("測")
+                    },
+                };
+                send(&mut s, seq, &ServerMsg::Out(out));
+            }
+        }
+    });
+
+    let mut c = client(&sock);
+    let mut x = c.new_ctx();
+
+    // 1..=3: 1-syllable passive prediction row hidden in google-chrome, firefox.desktop, org.mozilla.firefox.
+    for browser in [b"google-chrome".as_slice(), b"firefox.desktop", b"org.mozilla.firefox"] {
+        c.focus_in(&mut x, browser);
+        let (_, o) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, browser);
+        let o = o.unwrap();
+        assert!(o.candidates.is_empty() && o.candidate_total == 0, "must hide 1-syllable passive row on {:?}", String::from_utf8_lossy(browser));
+    }
+
+    // 4: 2-syllable passive row in browser -> kept.
+    let (_, o4) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"google-chrome");
+    let o4 = o4.unwrap();
+    assert_eq!(o4.candidates.len(), 2);
+    assert_eq!(o4.candidate_total, 2);
+
+    // 5: 1-syllable open candidate window (candidate_selected == 0) in browser -> kept.
+    let (_, o5) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"google-chrome");
+    let o5 = o5.unwrap();
+    assert_eq!(o5.candidates.len(), 2);
+    assert_eq!(o5.candidate_selected, 0);
+
+    // 6: 1-syllable passive row in non-browser `kate` -> kept.
+    c.focus_in(&mut x, b"kate");
+    let (_, o6) = c.key(&mut x, H_SYM, H_CODE, 0, false, 0, b"kate");
+    let o6 = o6.unwrap();
+    assert_eq!(o6.candidates.len(), 2);
+    assert_eq!(o6.candidate_total, 2);
+
+    drop(c);
+    server.join().unwrap();
     std::fs::remove_dir_all(&d).unwrap();
 }

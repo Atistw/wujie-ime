@@ -49,6 +49,7 @@ test-python:
 	sh tools/check_judge_v2_py.sh
 	python3 -m unittest tools/test_build_acg_pack.py
 	python3 -m unittest tools/test_build_quote_pack.py
+	python3 -W ignore -m unittest tools/test_build_acgmeme_pack.py
 	python3 -B -m unittest tools/test_pack_oov.py
 	python3 -m unittest tools/test_build_names.py
 	python3 -m unittest tools/test_slowkey3_judge0.py
@@ -74,6 +75,9 @@ test-python:
 	python3 -W ignore -m unittest tools/test_kpi.py
 	python3 -m unittest tools/test_build_english_words.py
 	python3 -m unittest tools/test_build_overlay.py
+	# docs/spec/lexicon-and-packs.md §2.15: the reading-refill table's tool on synthetic inputs, and the shipped table's fields, evidence and clean column.
+	python3 tools/reading_refill_audit.py --self-test
+	python3 tools/reading_refill_audit.py check --table data/lexicon/reading-refill.tsv
 	python3 -W ignore -m unittest tools/test_readings.py
 	# docs/spec/evaluation.md: the syllable-normalisation probe is what the tool generates from the shipping lexicon, model and pin file.
 	python3 tools/reading_norm_probe.py --check
@@ -97,6 +101,10 @@ test-python:
 	python3 -B eval/ablation/v0.7.0/gate_offline.py --self-test
 	# scripts/build-paper-html.sh: the numbering and the checks of the paper's reading page, on a synthetic paper.
 	python3 -B scripts/paper_html.py --self-test > /dev/null
+	# WIN-CODESIGN-1: offline security regression checks for the Windows code-signing release pipeline.
+	python3 -m unittest tools/test_sign_windows_workflow.py
+	# LINUX-C9b: offline security regression checks for the Linux GPG-signed APT/DNF repo & GitHub Release pipeline.
+	python3 -m unittest tools/test_linux_release_workflow.py
 	# The tw-conv guard (docs/spec/models.md §9.10, §9.8), last so the other suites report first.
 	python3 -W ignore -m unittest tools/test_tw_conv_guard.py
 

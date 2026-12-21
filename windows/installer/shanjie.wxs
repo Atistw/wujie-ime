@@ -49,6 +49,7 @@
             <Directory Id="LexiconDir" Name="lexicon" />
             <Directory Id="PacksDir" Name="packs" />
             <Directory Id="LmDir" Name="lm" />
+            <Directory Id="OpenccDir" Name="opencc" />
           </Directory>
           <Directory Id="LicensesDir" Name="LICENSES" />
         </Directory>
@@ -82,6 +83,8 @@
       <Component Id="CLexWordBoost" Directory="LexiconDir" Guid="*"><File Id="FLexWordBoost" Source="$(var.Repo)\data\lexicon\word-boost.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexDigits" Directory="LexiconDir" Guid="*"><File Id="FLexDigits" Source="$(var.Repo)\data\lexicon\digits.tsv" KeyPath="yes" /></Component>
       <Component Id="CLexEnglish" Directory="LexiconDir" Guid="*"><File Id="FLexEnglish" Source="$(var.Repo)\data\lexicon\english.tsv" KeyPath="yes" /></Component>
+      <!-- docs/spec/english-mixed.md §1.2: sorted binary image of english.tsv (build-msi.ps1 builds it into the binaries folder; english.tsv stays installed). -->
+      <Component Id="CLexEngAuto" Directory="LexiconDir" Guid="*"><File Id="FLexEngAuto" Source="$(var.Bin)\english-auto.sjea" KeyPath="yes" /></Component>
       <Component Id="CLexMixed" Directory="LexiconDir" Guid="*"><File Id="FLexMixed" Source="$(var.Repo)\data\lexicon\mixed-words.tsv" KeyPath="yes" /></Component>
 
       <Component Id="CPackAcgAdd" Directory="PacksDir" Guid="*"><File Id="FPackAcgAdd" Source="$(var.Repo)\data\packs\acg-add.tsv" KeyPath="yes" /></Component>
@@ -113,6 +116,8 @@
       <Component Id="CPackAstroProtect" Directory="PacksDir" Guid="*"><File Id="FPackAstroProtect" Source="$(var.Repo)\data\packs\astro-protect.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAstroSources" Directory="PacksDir" Guid="*"><File Id="FPackAstroSources" Source="$(var.Repo)\data\packs\astro-sources.tsv" KeyPath="yes" /></Component>
       <Component Id="CPackAstroJson" Directory="PacksDir" Guid="*"><File Id="FPackAstroJson" Source="$(var.Repo)\data\packs\astro.json" KeyPath="yes" /></Component>
+      <Component Id="CPackAcgmemeAdd" Directory="PacksDir" Guid="*"><File Id="FPackAcgmemeAdd" Source="$(var.Repo)\data\packs\acgmeme-add.tsv" KeyPath="yes" /></Component>
+      <Component Id="CPackAcgmemeJson" Directory="PacksDir" Guid="*"><File Id="FPackAcgmemeJson" Source="$(var.Repo)\data\packs\acgmeme.json" KeyPath="yes" /></Component>
 
       <Component Id="CLmBigram" Directory="LmDir" Guid="*"><File Id="FLmBigram" Source="$(var.Repo)\data\lm\bigram.sjlm" KeyPath="yes" /></Component>
       <!-- docs/spec/models.md §2.4: the word offsets and back-off weights of bigram.sjlm, beside it (scripts/windows/build-msi.ps1 builds the file into the binaries folder). -->
@@ -123,6 +128,9 @@
       <Component Id="CLmTrigramChat" Directory="LmDir" Guid="*"><File Id="FLmTrigramChat" Source="$(var.Repo)\data\lm\trigram-chat.sjt3" KeyPath="yes" /></Component>
       <Component Id="CLmTinylm" Directory="LmDir" Guid="*"><File Id="FLmTinylm" Source="$(var.Repo)\data\lm\tinylm.sjtl" KeyPath="yes" /></Component>
       <Component Id="CLmColloquial" Directory="LmDir" Guid="*"><File Id="FLmColloquial" Source="$(var.Repo)\data\lm\colloquial.sjlm" KeyPath="yes" /></Component>
+
+      <Component Id="COpenccChars" Directory="OpenccDir" Guid="*" Win64="yes"><File Id="FOpenccChars" Source="$(var.Repo)\data\opencc\TSCharacters.txt" KeyPath="yes" /></Component>
+      <Component Id="COpenccPhrases" Directory="OpenccDir" Guid="*" Win64="yes"><File Id="FOpenccPhrases" Source="$(var.Repo)\data\opencc\TSPhrases.txt" KeyPath="yes" /></Component>
 
       <Component Id="CLicMcbpmf" Directory="LicensesDir" Guid="*"><File Id="FLicMcbpmf" Source="$(var.Repo)\LICENSES\McBopomofo-MIT.txt" KeyPath="yes" /></Component>
       <Component Id="CLicData" Directory="LicensesDir" Guid="*"><File Id="FLicData" Source="$(var.Repo)\LICENSES\data.md" KeyPath="yes" /></Component>
@@ -135,6 +143,8 @@
       <Component Id="CLicMoeConcised" Directory="LicensesDir" Guid="*"><File Id="FLicMoeConcised" Source="$(var.Repo)\LICENSES\MOE-dict-concised-terms.txt" KeyPath="yes" /></Component>
       <Component Id="CLicColloquial" Directory="LicensesDir" Guid="*"><File Id="FLicColloquial" Source="$(var.Repo)\data\lm\colloquial-attribution.tsv" KeyPath="yes" /></Component>
       <Component Id="CLicCcBySa" Directory="LicensesDir" Guid="*"><File Id="FLicCcBySa" Source="$(var.Gen)\CC-BY-SA-4.0-attribution.txt" KeyPath="yes" /></Component>
+      <Component Id="CLicOpencc" Directory="LicensesDir" Guid="*" Win64="yes"><File Id="FLicOpencc" Source="$(var.Repo)\LICENSES\OpenCC-Apache-2.0.txt" KeyPath="yes" /></Component>
+      <Component Id="CLicOfl" Directory="LicensesDir" Guid="*" Win64="yes"><File Id="FLicOfl" Source="$(var.Repo)\LICENSES\NotoSerifTC-OFL-1.1.txt" KeyPath="yes" /></Component>
 
       <!-- Modular self-contained Windows App SDK (WinUI 3) payload for shanjie-settings.exe (generated into winui-payload.wxs by build-msi.ps1). -->
       <ComponentGroupRef Id="WinUIPayload" />
@@ -255,8 +265,8 @@
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="RepairRemoveDlg" Order="2">Installed AND WixUI_InstallMode&lt;&gt;"Remove"</Publish>
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="KeepDlg" Order="3">Installed AND WixUI_InstallMode="Remove"</Publish>
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="RepairRemoveDlg">1</Publish>
-      <!-- The one action a dialog starts. -->
-      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="StartHost" Order="1">NOT Installed</Publish>
+      <!-- The one action a dialog starts: after a fresh install, an upgrade and a repair (KillHost ends the host on a repair too); not after a remove. -->
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="StartHost" Order="1">NOT Installed OR WixUI_InstallMode="Repair"</Publish>
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999">1</Publish>
 
       <!-- Custom FilesInUse dialog (Issue #414): Ignore is the default button and the text states that in-place MSI upgrades prompt twice. -->

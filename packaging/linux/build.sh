@@ -2,7 +2,9 @@
 # The Linux package builds of .github/workflows/linux-packages.yml (LINUX-C9a / LINUX-C9a2; docs/spec/linux.md §9). Build only: nothing is
 # published. Each subcommand runs either on the runner ("host") or inside the distribution's container, mounted at /w:
 #
-#   host-env                       (host) prints VERSION, SOURCE_DATE_EPOCH, RUST_VERSION, RUSTUP_VERSION, RUSTUP_SHA256 lines for $GITHUB_ENV
+#   host-env                       (host) prints VERSION, DATA_VERSION, SOURCE_DATE_EPOCH, RUST_VERSION, RUSTUP_VERSION, RUSTUP_SHA256 lines for $GITHUB_ENV
+#   data-floor                     (host/container) prints the engine bound bopomola-data carries for $VERSION (data_floor)
+#   check-os-release <distro> [f]  (container/host) asserts /etc/os-release VERSION_CODENAME/VERSION_ID matches distros.json suite/releasever
 #   host-source <w>                (host) git archive HEAD (without eval/, macos/, site/) to <w>/bopomola-src.tar.gz, extracted to <w>/src
 #   host-lock <w>                  (host) after vendoring: both Cargo.lock files unchanged, crates.io with checksum, local crates repo-internal only
 #   phase1 deb|rpm|data-rpm        (container, network) build dependencies, rustup-init (hash from rustup-init.sha256), the toolchain,
@@ -31,6 +33,14 @@ rust_env() { export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH="/opt/car
 # The data ABI (§2.2 item 6): N, and for N >= 2 the engine version below which an engine is refused ("X~").
 abi() { awk '!/^#/ && NF {print $1; exit}' "$HERE/data-abi"; }
 abi_floor() { awk '!/^#/ && NF {print $2; exit}' "$HERE/data-abi"; }
+# The engine bound bopomola-data carries (Breaks/Conflicts and its expected fields). The release dry run builds the literal 0.0.0,
+# which sorts below every release (so a leaked dry-run repo is never an upgrade); its data package therefore uses 0.0.0~, which the
+# 0.0.0 engine clears. Every other build, tags included, uses data-abi's bound. host_env refuses a 0.0.0 tag (LINUX-DRYRUN-ABI2).
+# Callers capture it first (`f="$(data_floor)" || exit 1`): a failure inside $(...) in a command's argument would be ignored.
+data_floor() {
+  [ -n "${VERSION:-}" ] || fail "VERSION must be set for the bopomola-data engine bound (pass -e VERSION to the container)"
+  if [ "$VERSION" = 0.0.0 ]; then echo '0.0.0~'; else abi_floor; fi
+}
 check_abi() {
   local n floor; n="$(abi)"; floor="$(abi_floor)"
   [[ "$n" =~ ^[1-9][0-9]*$ ]] || fail "packaging/linux/data-abi: the first field is not a positive integer"
@@ -51,27 +61,73 @@ probe() {
   fi
 }
 
+utc_ymd() {
+  date -u -d "@$1" +%Y%m%d 2>/dev/null || date -u -r "$1" +%Y%m%d
+}
+
+check_os_release() {
+  local distro="${1:-}" osr="${2:-/etc/os-release}"
+  [ -n "$distro" ] || fail "check-os-release: distro name is required"
+  [ -f "$osr" ] || fail "check-os-release: $osr is missing"
+  local line fmt want_key want_val actual
+  line="$(grep -F "\"distro\": \"$distro\"" "$HERE/distros.json" || true)"
+  [ "$(printf '%s\n' "$line" | grep -c .)" -eq 1 ] || fail "check-os-release: distro '$distro' not found uniquely in $HERE/distros.json"
+  fmt="$(printf '%s\n' "$line" | sed -nE 's/.*"fmt":[[:space:]]*"([^"]+)".*/\1/p')"
+  case "$fmt" in
+    deb)
+      want_key="VERSION_CODENAME"
+      want_val="$(printf '%s\n' "$line" | sed -nE 's/.*"suite":[[:space:]]*"([^"]+)".*/\1/p')" ;;
+    rpm)
+      want_key="VERSION_ID"
+      want_val="$(printf '%s\n' "$line" | sed -nE 's/.*"releasever":[[:space:]]*"([^"]+)".*/\1/p')" ;;
+    *) fail "check-os-release: unsupported fmt '$fmt' for distro '$distro'" ;;
+  esac
+  [ -n "$want_val" ] || fail "check-os-release: missing suite/releasever for '$distro' in $HERE/distros.json"
+  actual="$(awk -F= -v k="$want_key" '$1 == k { v = substr($0, index($0, "=") + 1); gsub(/^["'"'"']|["'"'"']$/, "", v); print v; exit }' "$osr")"
+  [ "$actual" = "$want_val" ] || fail "check-os-release ($distro): $osr $want_key='$actual', expected '$want_val'"
+  echo "os-release ok: $distro ($want_key=$actual)"
+}
+
 host_env() {
   cd "$REPO"
   check_abi
-  local sde sha v rv triple line
+  local sde sha v dv rv arch triple line dry_run
   sde="$(git log -1 --format=%ct HEAD)"
   sha="$(git rev-parse --short=7 HEAD)"
-  if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+  dv="$(data_version)"
+  dry_run="${BOPOMOLA_RELEASE_DRY_RUN:-0}"
+  case "$dry_run" in
+    0 | 1) ;;
+    *) fail "BOPOMOLA_RELEASE_DRY_RUN must be 0 or 1, got '$dry_run'" ;;
+  esac
+  if [ "$dry_run" = "1" ]; then
+    if [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ] || [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+      fail "BOPOMOLA_RELEASE_DRY_RUN=1 is strictly restricted to workflow_dispatch on refs/heads/main (got ${GITHUB_EVENT_NAME:-<unset>}:${GITHUB_REF:-<unset>})"
+    fi
+    v="0.0.0"
+  elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
     v="${GITHUB_REF#refs/tags/v}"
     [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "tag v$v is not vMAJOR.MINOR.PATCH"
+    # 0.0.0 is the dry run's sentinel (data_floor relaxes the data package's bound for it), and dpkg/rpm compare 0.0.00 or 00.0.0
+    # equal to it while every guard compares the string: a tag may not be all zeros or carry a leading zero.
+    if [[ "$v" =~ ^0+\.0+\.0+$ || ".$v" =~ \.0[0-9] ]]; then fail "tag v$v: all-zero or leading-zero versions are refused"; fi
   elif [ "$(abi)" -ge 2 ]; then
-    v="$(abi_floor)git$(date -u -d "@$sde" +%Y%m%d).$sha"
+    v="$(abi_floor)git$(utc_ymd "$sde").$sha"
   else
-    v="0~git$(date -u -d "@$sde" +%Y%m%d).$sha"
+    v="0~git$(utc_ymd "$sde").$sha"
   fi
   # One Rust version: the `toolchain:` constant ci.yml already pins in every job (§2.2 item 3); more than one value fails.
   rv="$(grep -oE 'toolchain: [0-9]+\.[0-9]+\.[0-9]+' .github/workflows/ci.yml | awk '{print $2}' | sort -u)"
   [ -n "$rv" ] && [ "$(printf '%s\n' "$rv" | wc -l)" -eq 1 ] || fail "ci.yml pins no single Rust toolchain: $(echo $rv)"
-  triple="$(uname -m)-unknown-linux-gnu"
+  arch="$(uname -m)"
+  case "$arch" in
+    arm64) arch=aarch64 ;;
+  esac
+  triple="$arch-unknown-linux-gnu"
   line="$(awk -v t="$triple" '!/^#/ && $2 == t' "$HERE/rustup-init.sha256")"
   [ "$(printf '%s\n' "$line" | grep -c .)" -eq 1 ] || fail "rustup-init.sha256 has no single line for $triple"
   echo "VERSION=$v"
+  echo "DATA_VERSION=$dv"
   echo "SOURCE_DATE_EPOCH=$sde"
   echo "RUST_VERSION=$rv"
   echo "RUSTUP_VERSION=$(echo "$line" | awk '{print $1}')"
@@ -123,6 +179,7 @@ EOF
 
 phase1() {
   probe ok
+  [ -z "${DISTRO:-}" ] || check_os_release "$DISTRO"
   case "$1" in
     deb)
       export DEBIAN_FRONTEND=noninteractive
@@ -130,9 +187,14 @@ phase1() {
       apt-get install -yq --no-install-recommends build-essential debhelper dpkg-dev lintian ca-certificates curl binutils xz-utils \
         pkg-config libgtk-4-dev libadwaita-1-dev cmake g++ libfcitx5core-dev libfcitx5config-dev libfcitx5utils-dev devscripts ;;
     rpm)
+      . "$(dirname "${BASH_SOURCE[0]}")/fedora-mirrors.sh"
+      fedora_mirrors
       dnf install -y rpm-build rpmlint gcc curl binutils cpio tar gzip findutils diffutils gawk \
         pkgconf-pkg-config gtk4-devel libadwaita-devel cmake gcc-c++ fcitx5-devel make ;;
-    data-rpm) dnf install -y rpm-build rpmlint binutils cpio tar gzip findutils diffutils gawk; return 0 ;;
+    data-rpm)
+      . "$(dirname "${BASH_SOURCE[0]}")/fedora-mirrors.sh"
+      fedora_mirrors
+      dnf install -y rpm-build rpmlint binutils cpio tar gzip findutils diffutils gawk; return 0 ;;
     *) fail "phase1: deb, rpm or data-rpm" ;;
   esac
   # rustup-init at a versioned URL, checked against the hash kept in the repository (§2.2 item 3); the toolchain's own integrity rests on
@@ -174,6 +236,7 @@ rpm_changelog() {  # rpm_changelog <version>
 engine() {
   local fmt="$1" root="$2" out="$3"
   probe none
+  [ -z "${DISTRO:-}" ] || check_os_release "$DISTRO"
   rust_env
   check_abi
   [ -n "${VERSION:-}" ] && [ -n "${SOURCE_DATE_EPOCH:-}" ] || fail "VERSION and SOURCE_DATE_EPOCH must be set"
@@ -216,8 +279,8 @@ engine() {
 }
 
 spec_fill() {  # spec_fill <spec> <version>
-  local conflicts=""
-  if [ "$(abi)" -ge 2 ]; then conflicts="Conflicts:      bopomola-engine < $(abi_floor)"; fi
+  local conflicts="" floor
+  if [ "$(abi)" -ge 2 ]; then floor="$(data_floor)" || exit 1; conflicts="Conflicts:      bopomola-engine < $floor"; fi
   # Values through the environment: awk -v would interpret backslashes and some awks refuse a newline in it.
   V="$2" A="$(abi)" C="$conflicts" CL="$(rpm_changelog "$2")" awk '
     { gsub(/@VERSION@/, ENVIRON["V"]); gsub(/@DATA_ABI@/, ENVIRON["A"]) }
@@ -237,7 +300,7 @@ data_tree() {
   cargo build --release --locked --offline -p cli --bin shanjie-eval "${cargo_config[@]}"
   local s=/w/stage
   rm -rf "$s"
-  mkdir -p "$s/data/lexicon" "$s/data/packs" "$s/data/lm" "$s/LICENSES"
+  mkdir -p "$s/data/lexicon" "$s/data/packs" "$s/data/lm" "$s/data/opencc" "$s/LICENSES"
   local kind f n=0
   while IFS=$'\t' read -r kind f; do
     case "$kind" in '' | '#'*) continue ;; esac
@@ -253,6 +316,7 @@ data_tree() {
   [ "$n" -gt 0 ] || fail "scripts/bundled-data.txt lists no file"
   # As scripts/build-app.sh builds them for the app (docs/spec/lexicon-binary.md §7, docs/spec/prediction-index-binary.md §5).
   target/release/shanjie-eval lexbin build --lexicon "$s/data/lexicon" --out "$s/data/lexicon/lexicon-core.sjlx"
+  target/release/shanjie-eval engauto build --lexicon "$s/data/lexicon" --out "$s/data/lexicon/english-auto.sjea"
   target/release/shanjie-eval predidx build --lexicon "$s/data/lexicon" --lm data/lm/bigram.sjlm --out "$s/data/lexicon/predidx-core.sjpi"
   # data/models.tsv is the one list of models; each is checked against its data/<name>.sha256 (the hashes recorded in git).
   local mf
@@ -263,6 +327,19 @@ data_tree() {
   # Built after the models.tsv loop so data/lm/bigram.sjlm is verified against data/bigram.sjlm.sha256 first.
   target/release/shanjie-eval lmidx build --lm "$s/data/lm/bigram.sjlm" --out "$s/data/lm/bigram.sjli"
   sha256sum -c data/colloquial-attribution.tsv.sha256 >/dev/null || fail "data/lm/colloquial-attribution.tsv does not match its hash"
+  # OpenCC Traditional->Simplified tables (verified offline against data/opencc/SHA256SUMS; SEC-06).
+  local opencc_f opencc_expected opencc_list
+  for opencc_f in TSCharacters.txt TSPhrases.txt; do
+    [ -f "data/opencc/$opencc_f" ] && [ ! -L "data/opencc/$opencc_f" ] || fail "data/opencc/$opencc_f must be a regular non-symlink file"
+  done
+  [ -f data/opencc/SHA256SUMS ] && [ ! -L data/opencc/SHA256SUMS ] || fail "data/opencc/SHA256SUMS must be a regular non-symlink file"
+  opencc_expected="$(printf '%s\n' TSCharacters.txt TSPhrases.txt)"
+  opencc_list="$(awk '{print $2}' data/opencc/SHA256SUMS | LC_ALL=C sort)"
+  [ "$opencc_list" = "$opencc_expected" ] || fail "data/opencc/SHA256SUMS file list differs from expected {TSCharacters.txt, TSPhrases.txt}"
+  (cd data/opencc && sha256sum -c --strict SHA256SUMS >/dev/null) || fail "data/opencc/SHA256SUMS verification failed"
+  [ -f LICENSES/OpenCC-Apache-2.0.txt ] && [ ! -L LICENSES/OpenCC-Apache-2.0.txt ] || fail "LICENSES/OpenCC-Apache-2.0.txt must be a regular non-symlink file"
+  cp data/opencc/TSCharacters.txt data/opencc/TSPhrases.txt "$s/data/opencc/"
+  cp LICENSES/OpenCC-Apache-2.0.txt "$s/LICENSES/"
   scripts/attribution.sh > "$s/LICENSES/CC-BY-SA-4.0-attribution.txt"
   find "$s" -type d -exec chmod 0755 {} +
   find "$s" -type f -exec chmod 0644 {} +
@@ -281,7 +358,10 @@ data_deb() {
   cp -R "$REPO/packaging/linux/debian-data" "$b/debian"
   deb_changelog bopomola-data "$v" > "$b/debian/changelog"
   sed -i "s/@DATA_ABI@/$(abi)/" "$b/debian/control"
-  if [ "$(abi)" -ge 2 ]; then sed -i "/^Provides:/a Breaks: bopomola-engine (<< $(abi_floor))" "$b/debian/control"; fi
+  if [ "$(abi)" -ge 2 ]; then
+    local floor; floor="$(data_floor)" || exit 1
+    sed -i "/^Provides:/a Breaks: bopomola-engine (<< $floor)" "$b/debian/control"
+  fi
   ! grep -q '@[A-Z_]*@' "$b/debian/control" || fail "a placeholder is left in debian/control"
   (cd "$b" && dpkg-buildpackage -A -uc -us)
   cp /build/bopomola-data_*.deb "$out/"
@@ -338,8 +418,12 @@ expected() {
         esac
       done < "$REPO/scripts/bundled-data.txt"
       echo "$d/lexicon/lexicon-core.sjlx"
+      echo "$d/lexicon/english-auto.sjea"
       echo "$d/lexicon/predidx-core.sjpi"
       echo "$d/lm/bigram.sjli"
+      echo "$d/opencc/TSCharacters.txt"
+      echo "$d/opencc/TSPhrases.txt"
+      echo "$l/OpenCC-Apache-2.0.txt"
       while IFS=$'\t' read -r mf _; do echo "$d/lm/$mf"; done < "$REPO/data/models.tsv"
     fi
   } | LC_ALL=C sort)"
@@ -410,6 +494,7 @@ elf_checks() {  # elf_checks <fmt> <kind:elf|elf-so> <file>
 
 check() {
   local fmt="$1" pkg="$2" exp="$3" tmp
+  [ -z "${DISTRO:-}" ] || check_os_release "$DISTRO"
   tmp="$(mktemp -d)"
   local name
   if [ "$fmt" = deb ]; then name="$(dpkg-deb -f "$pkg" Package)"; else name="$(rpm -qp --qf '%{NAME}' "$pkg")"; fi
@@ -480,10 +565,11 @@ expected_fields() {
   local fmt="$1" name="$2"
   check_abi
   if [ "$name" = bopomola-data ] && [ "$(abi)" -ge 2 ]; then
+    local floor; floor="$(data_floor)" || exit 1
     if [ "$fmt" = deb ]; then
-      echo "Breaks: bopomola-engine (<< $(abi_floor))"
+      echo "Breaks: bopomola-engine (<< $floor)"
     else
-      echo "conflicts: bopomola-engine < $(abi_floor)"
+      echo "conflicts: bopomola-engine < $floor"
     fi
   fi
   sed "s/@DATA_ABI@/$(abi)/; s/@ABI_FLOOR@/$(abi_floor)/" "$HERE/expected/$fmt/$name.fields"
@@ -545,6 +631,8 @@ lint() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   host-env) host_env ;;
+  data-floor) check_abi; data_floor ;;
+  check-os-release) check_os_release "$@" ;;
   host-source) host_source "$@" ;;
   host-lock) host_lock "$@" ;;
   phase1) phase1 "$@" ;;

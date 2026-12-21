@@ -177,8 +177,9 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
     o = 0;
     CHECK(b + 2, row_shows(e, FORMAL) && enter_commits(e, FORMAL));
   }
-  /* V3 (docs/spec/prediction.md §1.1): the first key shows the prediction row in the candidate
-   * fields, not entered (selected -1, one row); pick selects from it; with no row pick is 2. */
+  /* V3 + PRED-CHAIN-2 (docs/spec/prediction.md §1.1, §3.6): the first key shows the prediction row in the
+   * candidate fields, not entered (selected -1, one row); pick selects from it and opens the continuous
+   * next-word prediction row (still passive, selected -1); after reset (no row) pick is 2 with *out NULL. */
   o = type_last(e, "s"); /* ㄋ */
   CHECK(801, o != 0 && o->candidate_count >= 1 && o->candidate_count <= 9 && o->candidates != 0);
   CHECK(802, o->candidate_selected == -1 && o->candidate_columns == 0 && o->candidate_first == 0);
@@ -186,13 +187,16 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   shanjie_output_free(o);
   o = 0;
   CHECK(804, shanjie_engine_pick(e, 0u, &o) == 0 && o != 0 && o->handled == 1);
-  CHECK(805, o->candidate_count == 0 && str_eq(o->commit, "") && !str_eq(o->preedit, ""));
+  CHECK(805, o->candidate_count >= 1 && o->candidate_count <= 9 && o->candidates != 0
+             && o->candidate_selected == -1 && o->candidate_columns == 0 && o->candidate_first == 0
+             && o->candidate_total == o->candidate_count
+             && str_eq(o->commit, "") && !str_eq(o->preedit, ""));
+  shanjie_output_free(o);
+  o = 0;
+  CHECK(806, shanjie_engine_reset(e, 1, &o) == 0 && o != 0);
   shanjie_output_free(o);
   o = &dummy;
-  CHECK(806, shanjie_engine_pick(e, 0u, &o) == 2 && o == 0);
-  o = 0;
-  CHECK(807, shanjie_engine_reset(e, 1, &o) == 0 && o != 0);
-  shanjie_output_free(o);
+  CHECK(807, shanjie_engine_pick(e, 0u, &o) == 2 && o == 0);
   o = 0;
   /* set_prediction (docs/spec/prediction.md §7): NULL -> 1, other values -> 2 with *out NULL, 0 clears the row in the
    * snapshot, 1 brings it back for the same composition. */
@@ -310,7 +314,7 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   CHECK(860, shanjie_engine_set_punct_layout(0, 1, &o) == 1 && o == 0);
   CHECK(861, shanjie_engine_set_punct_layout(e, 1, 0) == 1);
   o = &dummy;
-  CHECK(862, shanjie_engine_set_punct_layout(e, 3, &o) == 2 && o == 0);
+  CHECK(862, shanjie_engine_set_punct_layout(e, 4, &o) == 2 && o == 0);
   CHECK(863, shanjie_engine_set_punct_layout(e, 1, &o) == 0 && o != 0 && o->handled == 1 && str_eq(o->preedit, ""));
   shanjie_output_free(o);
   o = type_last(e, "'s"); /* the mark, then an unfinished syllable */
@@ -322,6 +326,9 @@ static int run_lm(const char *dir, const char *lm, const char *missing) {
   shanjie_output_free(o);
   o = &dummy;
   CHECK(866, shanjie_engine_reset(e, 3, &o) == 2 && o == 0);
+  CHECK(890, shanjie_engine_set_punct_layout(e, 3, &o) == 0 && o != 0 && o->handled == 1 && str_eq(o->preedit, ""));
+  shanjie_output_free(o);
+  o = 0;
   CHECK(867, shanjie_engine_set_punct_layout(e, 0, &o) == 0 && o != 0);
   shanjie_output_free(o);
   /* set_abbreviation / set_candidate_length_cap (docs/spec/prediction.md §3.3, §6, §7): codes like set_prediction; with abbreviation on, s then t are two units (preedit ㄋㄔ) and turning it off drops them; toggling candidate_length_cap recomputes the row. */
@@ -641,7 +648,7 @@ static int run_packs(const char *dir) {
   ShanjieEngine *e = 0;
   CHECK(701, shanjie_engine_new_packs(0, 0, 0, 0u, &e) == 1 && e == 0);
   CHECK(702, shanjie_engine_new_packs(dir, 0, 0, 1u, &e) == 1 && e == 0); /* a pack without a directory */
-  CHECK(703, shanjie_engine_new_packs(dir, 0, dir, (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO) << 1, &e) == 2 && e == 0); /* a bit outside the mask (256) */
+  CHECK(703, shanjie_engine_new_packs(dir, 0, dir, (SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO | SHANJIE_PACK_ACGMEME) << 1, &e) == 2 && e == 0); /* a bit outside the mask (512) */
   CHECK(704, shanjie_engine_new_packs(dir, 4u, 0, 0u, &e) == 2 && e == 0);   /* layout out of range */
   CHECK(7041, shanjie_engine_new_packs(dir, 2u, 0, 0u, &e) == 0 && e != 0);  /* Flypy layout */
   {
@@ -668,7 +675,7 @@ static int run_packs(const char *dir) {
   CHECK(706, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", 1u, &e) == 0 && e != 0); /* a missing pack file adds nothing */
   shanjie_engine_free(e);
   e = 0;
-  CHECK(707, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO, &e) == 0 && e != 0); /* all eight bits, no files */
+  CHECK(707, shanjie_engine_new_packs(dir, 0, "/nonexistent/shanjie-packs", SHANJIE_PACK_ACG | SHANJIE_PACK_QUOTES | SHANJIE_PACK_IT | SHANJIE_PACK_MEME | SHANJIE_PACK_BEAUTY | SHANJIE_PACK_MEDICAL | SHANJIE_PACK_LEGAL | SHANJIE_PACK_ASTRO | SHANJIE_PACK_ACGMEME, &e) == 0 && e != 0); /* all nine bits, no files */
   shanjie_engine_free(e);
   return 0;
 }
@@ -725,6 +732,7 @@ static int run_rerank(const char *dir, const char *lm, const char *missing) {
     CHECK(925, shanjie_engine_pred_apply(e, (ShanjiePredJob *)&dummy, 0) == 1);
     CHECK(926, shanjie_engine_set_pred_async(0, 1) == 1 && shanjie_engine_set_pred_async(e, 2) == 2 && shanjie_engine_set_pred_async(e, 0) == 0);
     CHECK(927, shanjie_engine_pred_pending(e, &pending) == 0 && pending == 0 && shanjie_engine_pred_pending(0, &pending) == 1 && shanjie_engine_pred_pending(e, 0) == 1);
+    CHECK(929, shanjie_engine_set_pred_model(0, 1) == 1 && shanjie_engine_set_pred_model(e, 2) == 2 && shanjie_engine_set_pred_model(e, 1) == 0 && shanjie_engine_set_pred_model(e, 0) == 0);
     CHECK(928, shanjie_engine_pred_catch_ups(e, &catch_ups) == 0 && catch_ups == 0 && shanjie_engine_pred_catch_ups(0, &catch_ups) == 1 && shanjie_engine_pred_catch_ups(e, 0) == 1);
     shanjie_pred_free(0);
   }
@@ -820,7 +828,7 @@ static int run_share(const char *dir, const char *lm) {
   shanjie_engine_free(ne);
   ne = 0;
   ne = (ShanjieEngine *)&dummy;
-  CHECK(1211, shanjie_engine_new_shared(sh, 0, "/nonexistent/shanjie-packs", 256u, &ne) == 2 && ne == 0); /* an unknown pack bit (32, 64 and 128 are the medical, legal and astro packs) */
+  CHECK(1211, shanjie_engine_new_shared(sh, 0, "/nonexistent/shanjie-packs", 512u, &ne) == 2 && ne == 0); /* an unknown pack bit (32, 64, 128 and 256 are the medical, legal, astro and acgmeme packs) */
   ne = (ShanjieEngine *)&dummy;
   CHECK(1212, shanjie_engine_new_shared(sh, 0, 0, 0, &ne) == 0 && ne != 0);
   shanjie_engine_free(src);                                              /* the handle outlives the source */
@@ -1096,6 +1104,29 @@ static int run_keypad(const char *dir) {
   return 0;
 }
 
+static int run_trim_memory(const char *dir, const char *lm) {
+  ShanjieEngine *e = 0;
+  ShanjieOutput *o = 0;
+  /* NULL -> 1 */
+  CHECK(1601, shanjie_engine_trim_memory(0) == 1);
+  CHECK(1602, shanjie_engine_new(dir, 0, &e) == 0 && e != 0);
+  CHECK(1603, shanjie_engine_load_lm(e, lm) == 0);
+  /* Idle trim -> 0 */
+  CHECK(1604, shanjie_engine_trim_memory(e) == 0);
+  /* Mid-composition trim -> 0 and composition stays intact and commits cleanly. */
+  CHECK(1605, type(e, "su3cl3"));
+  CHECK(1606, shanjie_engine_trim_memory(e) == 0);
+  CHECK(1607, enter_commits(e, "\xe4\xbd\xa0\xe5\xa5\xbd"));
+  /* Idle trim after commit -> 0 and subsequent decode still works. */
+  CHECK(1608, shanjie_engine_trim_memory(e) == 0);
+  o = type_last(e, "su3cl3");
+  CHECK(1609, o != 0 && str_eq(o->preedit, "\xe4\xbd\xa0\xe5\xa5\xbd"));
+  shanjie_output_free(o);
+  CHECK(1610, enter_commits(e, "\xe4\xbd\xa0\xe5\xa5\xbd"));
+  shanjie_engine_free(e);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   int rc;
   if (argc != 3 && argc != 4) return 2;
@@ -1117,6 +1148,7 @@ int main(int argc, char **argv) {
   if (rc == 0) rc = run_w8_core(argv[1]);
   if (rc == 0) rc = run_shuangpin_scheme(argv[1]);
   if (rc == 0) rc = run_keypad(argv[1]);
+  if (rc == 0) rc = run_trim_memory(argv[1], argv[2]);
   shanjie_engine_free(0);
   shanjie_output_free(0);
   if (rc != 0) {

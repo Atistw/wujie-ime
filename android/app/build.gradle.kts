@@ -47,7 +47,7 @@ android {
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/shanjieAssets"))
 
     androidResources {
-        noCompress += listOf("sjlx", "sjpi", "sjlm", "sjtlm", "bin", "tsv", "txt")
+        noCompress += listOf("sjlx", "sjea", "sjpi", "sjlm", "sjtlm", "bin", "tsv", "txt")
     }
 
     packaging {

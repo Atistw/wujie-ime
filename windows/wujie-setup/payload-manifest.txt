@@ -144,5 +144,6 @@ uninstall.ps1
 payload/shanjie-host.exe
 payload/shanjie_tip.dll
 payload/data/lexicon/lexicon-core.sjlx
+payload/data/lexicon/english-auto.sjea
 payload/data/lexicon/predidx-core.sjpi
 payload/data/lm/bigram.sjli

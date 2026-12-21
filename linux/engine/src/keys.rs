@@ -6,6 +6,7 @@
 pub use shanjie_win_proto::Key;
 
 pub const KIND_CHAR: u32 = 1;
+pub const KIND_ENTER: u32 = 3;
 pub const KIND_LEFT: u32 = 7;
 pub const KIND_RIGHT: u32 = 8;
 pub const KIND_UP: u32 = 9;
@@ -132,9 +133,124 @@ pub fn map_key_english(keyval: u32, keycode: u32, state: u32, window_open: bool)
     map_key(keyval, keycode, state, window_open)
 }
 
+/// Prepares a key for the core under `ShiftEnterCommitOnly` (docs/spec/keys-and-composition.md §7.1).
+/// Returns `(core_key, commit_only)`:
+/// - `commit_only` is true iff `enabled && composing_before && key.kind == KIND_ENTER && key.modifiers == MOD_SHIFT`.
+/// - Only in Hanyu Pinyin (`layout == 3`) is `MOD_SHIFT` cleared to `0` so the core commits picked text + raw letters
+///   instead of eating `Shift+Enter` without committing. Zhuyin (`0`/`1`) and Shuangpin (`2`) keep `MOD_SHIFT` intact
+///   so candidate-window (`KeyScheme=1` K23) and symbol-menu (`KeyScheme=2`) rules are never altered.
+pub fn shift_enter_prepare(key: Key, composing_before: bool, layout: u8, enabled: bool) -> (Key, bool) {
+    let commit_only = enabled && composing_before && key.kind == KIND_ENTER && key.modifiers == MOD_SHIFT;
+    let mut core_key = key;
+    if commit_only && layout == 3 {
+        core_key.modifiers = 0;
+    }
+    (core_key, commit_only)
+}
+
+/// Suppresses unhandled passthrough when `commit_only` produced a non-empty commit without a core error.
+pub fn shift_enter_apply(o: &mut shanjie_win_proto::Out, commit_only: bool) {
+    if commit_only && !o.commit.is_empty() && !o.core_error {
+        o.handled = true;
+    }
+}
+
+/// `Ctrl+Alt+G` Simplified Chinese toggle hotkey (docs/spec/linux.md §3, §4.1):
+/// exact Control + Alt (`Mod1`) on `'g'`/`'G'` (`0x0067`/`0x0047`), ignoring CapsLock (`IBUS_LOCK_MASK`),
+/// rejecting releases and Shift/AltGr/Super/Mod4/Hyper/Meta.
+pub fn is_simplified_hotkey(keyval: u32, state: u32) -> bool {
+    if state & IBUS_RELEASE_MASK != 0 {
+        return false;
+    }
+    let relevant = IBUS_SHIFT_MASK
+        | IBUS_CONTROL_MASK
+        | IBUS_MOD1_MASK
+        | IBUS_MOD4_MASK
+        | IBUS_MOD5_MASK
+        | IBUS_SUPER_MASK
+        | IBUS_HYPER_MASK
+        | IBUS_META_MASK;
+    (state & relevant) == (IBUS_CONTROL_MASK | IBUS_MOD1_MASK)
+        && matches!(keyval, 0x0067 | 0x0047)
+}
+
+/// Keysyms whose release clears the `Ctrl+Alt+G` key-repeat suppression latch
+/// (`g`, `G`, `Control_L/R`, `Alt_L/R`, `Meta_L/R`; `SEC-05`).
+pub fn is_simplified_hotkey_release_key(keyval: u32) -> bool {
+    matches!(
+        keyval,
+        0x0067 | 0x0047 | 0xffe3 | 0xffe4 | 0xffe7 | 0xffe8 | 0xffe9 | 0xffea
+    )
+}
+
+/// Pure `Control_L/R` or `Alt_L/R` modifier-key keysyms whose standalone key-down does not
+/// move the caret or insert text, so `CjkSpacing` `last_char_kind` survives the physical
+/// `Control_L -> Alt_L -> g` sequence (`SEC-05`; any subsequent non-hotkey `Ctrl+key`/`Alt+key`
+/// still resets `last_char_kind = Unknown`).
+pub fn is_ctrl_or_alt_keysym(keyval: u32) -> bool {
+    matches!(keyval, 0xffe3 | 0xffe4 | 0xffe9 | 0xffea)
+}
+
+/// Updates `--socket` per-connection active composing context (`SEC-01`, `SEC-02`):
+/// - `clear_other = true` (`ClientMsg::Key`): `ctx` is always the engine's sole owner on return, so empty preedit clears any owner.
+/// - `clear_other = false` (`Pick`/`Page`/`SetAscii`/`Poll`): non-owner calls (`*composing_ctx != Some(ctx)`) return
+///   `core_error: true, took_over: true, preedit: []` without touching the active owner and must never clear another `ctx`.
+/// - `keep_on_core_error = true` (`Pick`/`Page`): state-preserving `rc == 2` errors return `core_error: true, took_over: false,
+///   preedit: []` without resetting the active owner's composition, so `Some(ctx)` stays preserved.
+pub fn update_composing_ctx(
+    composing_ctx: &mut Option<u64>,
+    ctx: u64,
+    o: &shanjie_win_proto::Out,
+    clear_other: bool,
+    keep_on_core_error: bool,
+) {
+    if !o.preedit.is_empty() {
+        *composing_ctx = Some(ctx);
+    } else if clear_other {
+        *composing_ctx = None;
+    } else if *composing_ctx == Some(ctx) && (o.took_over || !keep_on_core_error || !o.core_error) {
+        *composing_ctx = None;
+    }
+}
+
+/// Calls `send` again while `busy` says its answer is the engine's `Busy` (the key was refused before it reached the core, so a
+/// retry applies it once), sleeping `backoff` between tries, for at most `budget`; then returns the last answer (IBus `send_key`).
+pub fn retry_busy<A, T>(
+    budget: std::time::Duration,
+    backoff: std::time::Duration,
+    busy: impl Fn(&A) -> bool,
+    mut send: impl FnMut() -> (A, T),
+) -> (A, T) {
+    let started = std::time::Instant::now();
+    loop {
+        let r = send();
+        if !busy(&r.0) || started.elapsed() + backoff > budget {
+            return r;
+        }
+        std::thread::sleep(backoff);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_busy_retries_until_a_real_answer_and_gives_up_at_the_budget() {
+        use std::time::{Duration, Instant};
+        let mut calls = 0;
+        let (a, n) = retry_busy(Duration::from_millis(200), Duration::from_millis(1), |a: &&str| *a == "busy", || {
+            calls += 1;
+            (if calls < 3 { "busy" } else { "out" }, calls)
+        });
+        assert!(a == "out" && n == 3, "two Busy answers are retried, the third answer is returned");
+
+        let started = Instant::now();
+        let (a, _) = retry_busy(Duration::from_millis(30), Duration::from_millis(2), |a: &&str| *a == "busy", || ("busy", ()));
+        let took = started.elapsed();
+        assert_eq!(a, "busy", "a lasting Busy is returned as Busy");
+        assert!(took >= Duration::from_millis(20) && took < Duration::from_millis(500), "gives up near the budget, took {took:?}");
+    }
 
     #[test]
     fn english_mid_composition_sends_the_layouts_character_without_shift() {
@@ -247,5 +363,254 @@ mod tests {
         }
         // KP_Enter stays KIND_ENTER (3), not KIND_KEYPAD.
         assert_eq!(map_key(0xff8d, 96, 0, false).map(|k| k.kind), Some(3));
+    }
+
+    #[test]
+    fn ctrl_punct_eleven_keys_and_plain_space_map_cleanly() {
+        // 6 Ctrl+<symbol> rule-1m keys: , . ; ' [ ] -> ， 。 ； 、 【 】
+        let ctrl_six = [
+            (u32::from(','), 51, ','),
+            (u32::from('.'), 52, '.'),
+            (u32::from(';'), 39, ';'),
+            (u32::from('\''), 40, '\''),
+            (u32::from('['), 26, '['),
+            (u32::from(']'), 27, ']'),
+        ];
+        for (sym, code, cap) in ctrl_six {
+            assert_eq!(ch(sym, code, IBUS_CONTROL_MASK), Some((KIND_CHAR, cap, MOD_CONTROL)), "Ctrl+{cap}");
+        }
+        // 5 Ctrl+Shift+<symbol> rule-1m keys: 1 / ; [ ] -> ！ ？ ： ｛ ｝
+        let ctrl_shift_five = [
+            (u32::from('!'), 2, '1'),
+            (u32::from('?'), 53, '/'),
+            (u32::from(':'), 39, ';'),
+            (u32::from('{'), 26, '['),
+            (u32::from('}'), 27, ']'),
+        ];
+        for (sym, code, cap) in ctrl_shift_five {
+            assert_eq!(
+                ch(sym, code, IBUS_CONTROL_MASK | IBUS_SHIFT_MASK),
+                Some((KIND_CHAR, cap, MOD_CONTROL | MOD_SHIFT)),
+                "Ctrl+Shift+{cap}"
+            );
+        }
+        // Ctrl+\ stays its own rule-2 keycap with MOD_CONTROL.
+        assert_eq!(ch(u32::from('\\'), 43, IBUS_CONTROL_MASK), Some((KIND_CHAR, '\\', MOD_CONTROL)));
+        // Plain Space maps to KIND_SPACE (2) with ch == 0 and modifiers == 0.
+        let sp = map_key(0x0020, 57, 0, false).expect("plain Space");
+        assert_eq!((sp.kind, sp.ch, sp.modifiers), (2, 0, 0));
+    }
+
+    fn blank_out() -> shanjie_win_proto::Out {
+        shanjie_win_proto::Out {
+            config_gen: 0,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: false,
+            pending: false,
+            pred_pending: false,
+            full_width: false,
+            commit: vec![],
+            preedit: vec![],
+            cursor_utf16: 0,
+            candidate_selected: -1,
+            candidate_first: 0,
+            candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            unfinished_span_utf16_start: 0,
+            unfinished_span_utf16_len: 0,
+            candidates: vec![],
+        }
+    }
+
+    #[test]
+    fn shift_return_and_kp_enter_map_to_enter_with_shift() {
+        for (sym, code) in [(0xff0d, 28), (0xff8d, 96)] {
+            let zh = map_key(sym, code, IBUS_SHIFT_MASK, false).expect("zh Shift+Enter");
+            assert_eq!((zh.kind, zh.ch, zh.modifiers), (KIND_ENTER, 0, MOD_SHIFT));
+            let en = map_key_english(sym, code, IBUS_SHIFT_MASK, false).expect("en Shift+Enter");
+            assert_eq!((en.kind, en.ch, en.modifiers), (KIND_ENTER, 0, MOD_SHIFT));
+        }
+    }
+
+    #[test]
+    fn shift_enter_prepare_matrix() {
+        const KIND_SPACE: u32 = 2;
+        for layout in 0u8..=3 {
+            for enabled in [false, true] {
+                for composing_before in [false, true] {
+                    for mods in [0, MOD_SHIFT, MOD_SHIFT | MOD_CAPS, MOD_SHIFT | MOD_CONTROL] {
+                        for (kind, ch) in [(KIND_ENTER, 0), (KIND_SPACE, 0), (KIND_CHAR, u32::from('a'))] {
+                            let input = Key { kind, ch, modifiers: mods };
+                            let (core_key, commit_only) = shift_enter_prepare(input, composing_before, layout, enabled);
+                            let expected_commit_only =
+                                enabled && composing_before && kind == KIND_ENTER && mods == MOD_SHIFT;
+                            assert_eq!(commit_only, expected_commit_only);
+                            assert_eq!(core_key.kind, input.kind);
+                            assert_eq!(core_key.ch, input.ch);
+                            let expected_mods = if expected_commit_only && layout == 3 { 0 } else { mods };
+                            assert_eq!(core_key.modifiers, expected_mods);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_enter_apply_rules() {
+        // Flips handled false -> true iff commit_only && !commit.is_empty() && !core_error.
+        let mut o = blank_out();
+        o.commit = "測試".encode_utf16().collect();
+        shift_enter_apply(&mut o, true);
+        assert!(o.handled);
+
+        // Empty commit stays unhandled.
+        let mut o = blank_out();
+        shift_enter_apply(&mut o, true);
+        assert!(!o.handled);
+
+        // Core error stays unhandled even with non-empty commit.
+        let mut o = blank_out();
+        o.commit = "測試".encode_utf16().collect();
+        o.core_error = true;
+        shift_enter_apply(&mut o, true);
+        assert!(!o.handled);
+
+        // commit_only == false leaves handled unchanged.
+        let mut o = blank_out();
+        o.commit = "測試".encode_utf16().collect();
+        shift_enter_apply(&mut o, false);
+        assert!(!o.handled);
+
+        // Already handled stays handled.
+        let mut o = blank_out();
+        o.handled = true;
+        shift_enter_apply(&mut o, true);
+        assert!(o.handled);
+    }
+
+    #[test]
+    fn update_composing_ctx_state_table() {
+        let non_empty = || {
+            let mut o = blank_out();
+            o.preedit = "測".encode_utf16().collect();
+            o
+        };
+        let empty = blank_out;
+
+        // clear_other = true (Key): non-empty sets Some(ctx); empty clears Some(ctx) and Some(other).
+        let mut active = None;
+        update_composing_ctx(&mut active, 1, &non_empty(), true, false);
+        assert_eq!(active, Some(1));
+        update_composing_ctx(&mut active, 1, &empty(), true, false);
+        assert_eq!(active, None);
+
+        let mut active = Some(1);
+        update_composing_ctx(&mut active, 2, &non_empty(), true, false);
+        assert_eq!(active, Some(2));
+        update_composing_ctx(&mut active, 1, &empty(), true, false);
+        assert_eq!(active, None);
+
+        // clear_other = false (Pick/Page/SetAscii/Poll): non-owner ctx=2 with core_error=true, took_over=true preserves Some(1) (SEC-01).
+        for keep_on_core_error in [false, true] {
+            let mut active = Some(1);
+            let mut o = empty();
+            o.core_error = true;
+            o.took_over = true;
+            update_composing_ctx(&mut active, 2, &o, false, keep_on_core_error);
+            assert_eq!(active, Some(1));
+        }
+
+        // clear_other = false, keep_on_core_error = true (Pick/Page):
+        // owner ctx=1 with core_error=true, took_over=false (rc == 2) preserves Some(1) (SEC-02).
+        let mut active = Some(1);
+        let mut o = empty();
+        o.core_error = true;
+        o.took_over = false;
+        update_composing_ctx(&mut active, 1, &o, false, true);
+        assert_eq!(active, Some(1));
+
+        // owner ctx=1 with core_error=true, took_over=true clears Some(1).
+        let mut active = Some(1);
+        let mut o = empty();
+        o.core_error = true;
+        o.took_over = true;
+        update_composing_ctx(&mut active, 1, &o, false, true);
+        assert_eq!(active, None);
+
+        // owner ctx=1 with core_error=false, preedit=[] (committed) clears Some(1).
+        let mut active = Some(1);
+        update_composing_ctx(&mut active, 1, &empty(), false, true);
+        assert_eq!(active, None);
+
+        // clear_other = false, keep_on_core_error = false (SetAscii/Poll):
+        // owner ctx=1 with core_error=true, took_over=false clears Some(1).
+        let mut active = Some(1);
+        let mut o = empty();
+        o.core_error = true;
+        o.took_over = false;
+        update_composing_ctx(&mut active, 1, &o, false, false);
+        assert_eq!(active, None);
+    }
+
+    #[test]
+    fn simplified_hotkey_matching_release_and_modifier_helpers() {
+        let ca = IBUS_CONTROL_MASK | IBUS_MOD1_MASK;
+        // Exact Ctrl+Alt+g / Ctrl+Alt+G (including with CapsLock or NumLock/Mod2).
+        assert!(is_simplified_hotkey(0x0067, ca));
+        assert!(is_simplified_hotkey(0x0047, ca));
+        assert!(is_simplified_hotkey(0x0067, ca | IBUS_LOCK_MASK));
+        assert!(is_simplified_hotkey(0x0047, ca | IBUS_LOCK_MASK));
+        assert!(is_simplified_hotkey(0x0067, ca | (1 << 4))); // Mod2/NumLock ignored
+
+        // Releases rejected.
+        assert!(!is_simplified_hotkey(0x0067, ca | IBUS_RELEASE_MASK));
+        assert!(!is_simplified_hotkey(0x0047, ca | IBUS_RELEASE_MASK));
+
+        // Missing Ctrl or Alt rejected.
+        assert!(!is_simplified_hotkey(0x0067, 0));
+        assert!(!is_simplified_hotkey(0x0067, IBUS_CONTROL_MASK));
+        assert!(!is_simplified_hotkey(0x0067, IBUS_MOD1_MASK));
+
+        // Extra forbidden modifiers rejected.
+        for extra in [
+            IBUS_SHIFT_MASK,
+            IBUS_MOD4_MASK,
+            IBUS_MOD5_MASK,
+            IBUS_SUPER_MASK,
+            IBUS_HYPER_MASK,
+            IBUS_META_MASK,
+        ] {
+            assert!(!is_simplified_hotkey(0x0067, ca | extra), "extra={extra:#x}");
+            assert!(!is_simplified_hotkey(0x0047, ca | extra), "extra={extra:#x}");
+        }
+
+        // Other keysyms rejected.
+        for sym in [u32::from('f'), u32::from('h'), u32::from('s'), 0x0020, 0xff0d, 0xffe3, 0xffe9] {
+            assert!(!is_simplified_hotkey(sym, ca), "sym={sym:#x}");
+        }
+
+        // Release keys covering g, G, Control_L/R, Alt_L/R, Meta_L/R.
+        for sym in [0x0067, 0x0047, 0xffe3, 0xffe4, 0xffe7, 0xffe8, 0xffe9, 0xffea] {
+            assert!(is_simplified_hotkey_release_key(sym), "release sym={sym:#x}");
+        }
+        for sym in [u32::from('a'), 0xffe1, 0xffe2, 0xffeb, 0xff0d] {
+            assert!(!is_simplified_hotkey_release_key(sym), "non-release sym={sym:#x}");
+        }
+
+        // Bare Control_L/R and Alt_L/R keysyms only.
+        for sym in [0xffe3, 0xffe4, 0xffe9, 0xffea] {
+            assert!(is_ctrl_or_alt_keysym(sym), "ctrl/alt sym={sym:#x}");
+        }
+        for sym in [0xffe1, 0xffe2, 0xffe7, 0xffe8, 0xffeb, 0x0067] {
+            assert!(!is_ctrl_or_alt_keysym(sym), "non ctrl/alt sym={sym:#x}");
+        }
     }
 }

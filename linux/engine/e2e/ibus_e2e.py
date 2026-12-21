@@ -45,6 +45,8 @@ gi.require_version("IBus", "1.0")
 from gi.repository import Gio, GLib, IBus  # noqa: E402
 
 SHIFT = IBus.ModifierType.SHIFT_MASK
+CTRL = IBus.ModifierType.CONTROL_MASK
+ALT = IBus.ModifierType.MOD1_MASK
 RELEASE = IBus.ModifierType.RELEASE_MASK
 
 # US keycap -> (evdev code, unshifted keysym, shifted keysym)
@@ -60,8 +62,8 @@ for plain, first, shifted in ROWS:
         KEYS[c] = (first + i, ord(c), ord(shifted[i]))
 KEYS["\\"] = (43, ord("\\"), ord("|"))
 SPECIAL = {
-    "Return": (28, 0xFF0D), "Down": (108, 0xFF54), "Escape": (1, 0xFF1B), "space": (57, 0x20),
-    "Tab": (15, 0xFF09), "Page_Down": (109, 0xFF56),
+    "Return": (28, 0xFF0D), "KP_Enter": (96, 0xFF8D), "Down": (108, 0xFF54), "Escape": (1, 0xFF1B),
+    "space": (57, 0x20), "Tab": (15, 0xFF09), "Page_Down": (109, 0xFF56),
 }
 SHIFT_KEYS = {"L": (42, 0xFFE1), "R": (54, 0xFFE2)}
 TAB_GLYPH = "\u21e5"
@@ -80,6 +82,7 @@ SETTINGS = os.path.join(os.environ.get("XDG_CONFIG_HOME", ""), "bopomola", "sett
 HK4G4 = "hk4g4"  # 測試
 NIHAO = "su3cl3"  # 你好
 DIANNAO = "2u04sl3"  # 電腦
+FANFU = "z03zj4"  # 反覆 (TSPhrases.txt: 反覆 -> 反复; TSCharacters.txt alone maps 覆 -> 覆)
 
 
 def pump(seconds=0.05):
@@ -92,7 +95,7 @@ def pump(seconds=0.05):
 
 
 class Client:
-    def __init__(self, name):
+    def __init__(self, name, settle_s=0.5):
         self.commits = []
         self.table = []
         self.orientation = None
@@ -122,12 +125,12 @@ class Client:
             conn.signal_subscribe(None, "org.freedesktop.IBus.Engine", member, None, None, Gio.DBusSignalFlags.NONE, self._on_prop)
         self.ic.focus_in()
         self.ic.set_engine("bopomola")
-        pump(0.5)
+        pump(settle_s)
         # IBus >= 1.5.31 enables use-global-engine by default even under --config=disable, so set_engine on the input context alone
         # leaves GlobalEngine unset and does not spawn the engine until the global engine is set.
         if self.bus.get_global_engine() is None:
             self.bus.set_global_engine("bopomola")
-            pump(0.5)
+            pump(settle_s)
 
     def _on_prop(self, _conn, _sender, _path, _iface, name, params, *_):
         (self.mode_registers if name == "RegisterProperties" else self.mode_updates).append(params.print_(False))
@@ -156,15 +159,20 @@ class Client:
             self.attr_types.add(int(attrs.get(i).get_attr_type()))
             i += 1
 
-    def press(self, key, shift=False):
+    def press(self, key, shift=False, ctrl=False, alt=False):
         if key in SPECIAL:
             code, sym = SPECIAL[key]
         else:
             code, plain, shifted = KEYS[key]
             sym = shifted if shift else plain
-        state = SHIFT if shift else 0
+        state = (SHIFT if shift else 0) | (CTRL if ctrl else 0) | (ALT if alt else 0)
         handled = self.ic.process_key_event(sym, code, state)
         self.ic.process_key_event(sym, code, state | RELEASE)
+        pump()
+        return handled
+
+    def raw_key(self, sym, code, state):
+        handled = self.ic.process_key_event(sym, code, state)
         pump()
         return handled
 
@@ -200,15 +208,20 @@ class Client:
         pump(0.3)
 
     def wait_ready(self, limit=60):
-        """Until the models load the engine passes keys through."""
+        """Wait until models finish loading (probe key produces non-empty preedit, not just NotReady buffering)."""
         deadline = time.time() + limit
-        while not self.press("h"):
+        while True:
+            self.preedit = ""
+            handled = self.press("h")
+            if handled and self.preedit != "":
+                self.press("Escape")
+                self.commits.clear()
+                return True
+            self.press("Escape")
+            self.commits.clear()
             if time.time() > deadline:
                 return False
             time.sleep(0.2)
-        self.press("Escape")
-        self.commits.clear()
-        return True
 
     def pick_other(self, keys):
         """Types `keys`, opens candidates, picks the first one that differs from the composition, Enter.
@@ -573,6 +586,649 @@ def c2_steps(c, version):
         check("attributes: the underline only on IBus %d.%d.%d" % version, c.attr_types == {1}, repr(c.attr_types))
 
 
+def cjk_spacing_steps(c):
+    """LINUX-PARITY-2: verify CjkSpacing=1 hot-reload, mixed-English & English-mode spacing,
+    SEC-3 (Return release, >20 ms tick wait, ShiftToggle=0 bare Shift_L+'A'), Space no double-space,
+    PURPOSE_TERMINAL and HINT_PRIVATE suppression, PrivateOnly -> Normal no-leak, and CjkSpacing=0 restore."""
+
+    def mixed_commit():
+        c.commits.clear()
+        c.type(HK4G4)
+        c.press("g", shift=True)
+        c.press("p", shift=True)
+        c.press("t", shift=True)
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    def toggle_mode_prop(want_symbol):
+        n_upd = len(c.mode_updates)
+        c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+        return wait_for(lambda: len(c.mode_updates) > n_upd and f"'{want_symbol}'" in c.last_mode(), 3)
+
+    check("IBus InputPurpose.TERMINAL matches cjk_spacing.rs", int(IBus.InputPurpose.TERMINAL) == 10,
+          repr(int(IBus.InputPurpose.TERMINAL)))
+
+    # Hot-reload CjkSpacing=1 (in-place, <= 4 s; allow 6 s slack).
+    write_settings("CjkSpacing=1\nShiftToggle=1\nShiftSide=1\n")
+    t0 = time.time()
+    got_mixed = mixed_commit()
+    while time.time() - t0 < 6 and got_mixed != "測試 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit()
+    check("CjkSpacing=1 hot-reload spaces mixed-English commit (測試 GPT)", got_mixed == "測試 GPT", repr(got_mixed))
+
+    # SEC-3: Return press+release + >20 ms tick wait + right-Shift tap + 'a' -> " a", 'b' passes, right-Shift + 測試 -> " 測試".
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")  # sends Return press AND Return release
+    first_commit = list(c.commits)
+    pump(0.05)  # > 20 ms tick wait (15 ms timer snapshots must preserve Han)
+    c.shift_tap("R")
+    wait_for(lambda: "'英'" in c.last_mode(), 3)
+    c.commits.clear()
+    handled_a = c.press("a")
+    commit_a = list(c.commits)
+    c.commits.clear()
+    handled_b = c.press("b")
+    commit_b = list(c.commits)
+    c.shift_tap("R")
+    wait_for(lambda: "'中'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    commit_zh = list(c.commits)
+    check("CjkSpacing: Return release + >20 ms tick + Shift-tap + a commits ' a', b passes, next Chinese commits ' 測試'",
+          first_commit == ["測試"] and handled_a is True and commit_a == [" a"]
+          and handled_b is False and commit_b == [] and commit_zh == [" 測試"],
+          repr((first_commit, handled_a, commit_a, handled_b, commit_b, commit_zh)))
+
+    # Space in English mode sets Other -> next Chinese commit has NO double space.
+    c.shift_tap("R")
+    wait_for(lambda: "'英'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.press("a")
+    c.commits.clear()
+    handled_sp = c.press("space")
+    c.shift_tap("R")
+    wait_for(lambda: "'中'" in c.last_mode(), 3)
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    check("CjkSpacing: Space in English mode prevents double space before Chinese",
+          handled_sp is False and c.commits == ["測試"], repr((handled_sp, c.commits)))
+
+    # SEC-3: ShiftToggle=0 -> bare Shift_L press before 'A' must NOT wipe Han.
+    write_settings("CjkSpacing=1\nShiftToggle=0\n")
+    t0 = time.time()
+    shift_off = False
+    while time.time() - t0 < 6:
+        n_upd = len(c.mode_updates)
+        c.shift_tap("R")
+        if not wait_for(lambda: any("'InputMode'" in u for u in c.mode_updates[n_upd:]), 0.3):
+            shift_off = True
+            break
+        if "'英'" in c.last_mode():
+            toggle_mode_prop("中")
+    check("CjkSpacing: ShiftToggle=0 hot-reloaded", shift_off)
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    pump(0.05)
+    ok_en = toggle_mode_prop("英")
+    c.commits.clear()
+    c.shift_event("L", False)
+    handled_cap_a = c.press("a", shift=True)
+    commit_cap_a = list(c.commits)
+    c.shift_event("L", True)
+    ok_zh = toggle_mode_prop("中")
+    check("CjkSpacing (ShiftToggle=0): bare Shift_L + 'A' after Chinese commits ' A'",
+          ok_en and ok_zh and handled_cap_a is True and commit_cap_a == [" A"],
+          repr((ok_en, ok_zh, handled_cap_a, commit_cap_a)))
+
+    # PURPOSE_TERMINAL (10) suppresses both commit spacing and English-mode spacing.
+    c.content(int(IBus.InputPurpose.TERMINAL), 0)
+    term_mixed = mixed_commit()
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    toggle_mode_prop("英")
+    c.commits.clear()
+    handled_term_a = c.press("a")
+    commit_term_a = list(c.commits)
+    toggle_mode_prop("中")
+    c.content(0, 0)
+    check("CjkSpacing: PURPOSE_TERMINAL suppresses commit and English spacing",
+          term_mixed == "測試GPT" and handled_term_a is False and commit_term_a == [],
+          repr((term_mixed, handled_term_a, commit_term_a)))
+
+    # HINT_PRIVATE suppresses spacing AND PrivateOnly -> Normal leaks nothing (SEC-2).
+    c.content(0, int(IBus.InputHints.PRIVATE))
+    priv_mixed = mixed_commit()
+    toggle_mode_prop("英")
+    c.commits.clear()
+    handled_priv_a = c.press("a")
+    commit_priv_a = list(c.commits)
+    c.content(0, 0)
+    toggle_mode_prop("中")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    after_priv = list(c.commits)
+    check("CjkSpacing: HINT_PRIVATE suppresses spacing and PrivateOnly -> Normal has no leak",
+          priv_mixed == "測試GPT" and handled_priv_a is False and commit_priv_a == [] and after_priv == ["測試"],
+          repr((priv_mixed, handled_priv_a, commit_priv_a, after_priv)))
+
+    # Restore CjkSpacing=0.
+    write_settings("CjkSpacing=0\n")
+    t0 = time.time()
+    restored = mixed_commit()
+    while time.time() - t0 < 6 and restored != "測試GPT":
+        pump(0.25)
+        restored = mixed_commit()
+    check("CjkSpacing=0 restored via hot-reload (no space)", restored == "測試GPT", repr(restored))
+    c.press("Escape")
+    c.commits.clear()
+
+
+def space_and_ctrl_punct_steps(c):
+    """LINUX-PARITY-3: verify CtrlPunct=1/0 (rule-1m inserts into preedit under Zhuyin Layout=0 and commits on Return)
+    and SpaceBehavior=1/2/0 hot-reload under Linux default KeyScheme=2 + Layout=0."""
+
+    def ctrl_punct_probe(key, shift=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        handled = c.press(key, shift=shift, ctrl=True)
+        if not handled:
+            c.commits.clear()
+            return False, "", ""
+        pre_before = c.preedit
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return True, pre_before, got
+
+    def hk4g4_space_probe(with_return=False):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        n_ev = len(c.events)
+        c.type(HK4G4)
+        c.press("space")
+        committed_sp = "".join(c.commits)
+        pre_sp = c.preedit
+        cand_open = any(e[0] == "table" and e[1] and e[4] for e in c.events[n_ev:])
+        committed_ret = ""
+        if with_return:
+            c.press("Return")
+            committed_ret = "".join(c.commits)
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return committed_sp, pre_sp, cand_open, committed_ret
+
+    # CtrlPunct=1 hot-reload (in-place, <= 4 s; allow 6 s slack).
+    write_settings("CtrlPunct=1\nSpaceBehavior=0\n")
+    t0 = time.time()
+    res_comma = ctrl_punct_probe(",")
+    while time.time() - t0 < 6 and res_comma != (True, "，", "，"):
+        pump(0.25)
+        res_comma = ctrl_punct_probe(",")
+    check("CtrlPunct=1 hot-reload: Ctrl+, inserts ， into preedit and Return commits ，",
+          res_comma == (True, "，", "，"), repr(res_comma))
+    res_semi = ctrl_punct_probe(";")
+    check("CtrlPunct=1: Ctrl+; + Return commits ；", res_semi == (True, "；", "；"), repr(res_semi))
+    res_colon = ctrl_punct_probe(";", shift=True)
+    check("CtrlPunct=1: Ctrl+Shift+; + Return commits ：", res_colon == (True, "：", "："), repr(res_colon))
+    res_excl = ctrl_punct_probe("1", shift=True)
+    check("CtrlPunct=1: Ctrl+Shift+1 + Return commits ！", res_excl == (True, "！", "！"), repr(res_excl))
+
+    # CtrlPunct=0 + SpaceBehavior=1 hot-reload: Ctrl+, passes through; hk4g4 + Space commits "測試 " with no candidate window.
+    write_settings("CtrlPunct=0\nSpaceBehavior=1\n")
+    t0 = time.time()
+    sb1 = hk4g4_space_probe()
+    while time.time() - t0 < 6 and not (sb1[0] == "測試 " and sb1[1] == "" and not sb1[2]):
+        pump(0.25)
+        sb1 = hk4g4_space_probe()
+    check("SpaceBehavior=1 hot-reload: hk4g4 + Space commits '測試 ' with no candidate window",
+          sb1[0] == "測試 " and sb1[1] == "" and not sb1[2], repr(sb1))
+    res_off = ctrl_punct_probe(",")
+    check("CtrlPunct=0 restored via hot-reload: Ctrl+, passes through",
+          res_off == (False, "", ""), repr(res_off))
+
+    # SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit "測試 " (no candidate window), Return commits "測試 ".
+    write_settings("CtrlPunct=0\nSpaceBehavior=2\n")
+    t0 = time.time()
+    sb2 = hk4g4_space_probe(with_return=True)
+    while time.time() - t0 < 6 and not (sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 "):
+        pump(0.25)
+        sb2 = hk4g4_space_probe(with_return=True)
+    check("SpaceBehavior=2 hot-reload: hk4g4 + Space keeps preedit '測試 ' then Return commits '測試 '",
+          sb2[0] == "" and sb2[1] == "測試 " and not sb2[2] and sb2[3] == "測試 ", repr(sb2))
+
+    # Restore SpaceBehavior=0 (clean Linux defaults): hk4g4 + Space opens candidate window.
+    write_settings("CtrlPunct=0\nSpaceBehavior=0\n")
+    t0 = time.time()
+    sb0 = hk4g4_space_probe()
+    while time.time() - t0 < 6 and not (sb0[0] == "" and sb0[2]):
+        pump(0.25)
+        sb0 = hk4g4_space_probe()
+    check("SpaceBehavior=0 restored via hot-reload: hk4g4 + Space opens candidate window",
+          sb0[0] == "" and sb0[2], repr(sb0))
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+
+
+def simplified_output_steps(c):
+    """LINUX-PARITY-4: verify SimplifiedOutput property registration, hot-reload commit-only OpenCC conversion
+    (character + TSPhrases phrase + Traditional preedit/candidates/learning), CjkSpacing + SimplifiedOutput,
+    non-blocking PropertyActivate persistence, PASSWORD rejection, and restore."""
+
+    def mixed_commit():
+        c.commits.clear()
+        c.type(HK4G4)
+        c.press("g", shift=True)
+        c.press("p", shift=True)
+        c.press("t", shift=True)
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    def read_settings_text():
+        try:
+            with open(SETTINGS, encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    # 1. SimplifiedOutput property registered in RegisterProperties (default 繁).
+    check("SimplifiedOutput (繁) registered in RegisterProperties",
+          any("'SimplifiedOutput'" in r and "'繁'" in r for r in c.mode_registers),
+          repr(c.mode_registers[-2:]))
+
+    # 2. SimplifiedOutput=1 hot-reload converts hk4g4 + Return commit to 测试 while preedit & candidates stay Traditional.
+    write_settings("SimplifiedOutput=1\n")
+    t0 = time.time()
+    got_hk = hk4g4_commit(c)
+    while time.time() - t0 < 6 and got_hk != "测试":
+        pump(0.25)
+        got_hk = hk4g4_commit(c)
+    check("SimplifiedOutput=1 hot-reload converts hk4g4 + Return commit to 测试", got_hk == "测试", repr(got_hk))
+
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    pre_hk = c.preedit
+    c.press("Down")
+    cands_hk = list(c.table)
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+    check("SimplifiedOutput=1 keeps hk4g4 preedit and candidates Traditional",
+          pre_hk == "測試" and bool(cands_hk)
+          and any("測" in w or "試" in w for w in cands_hk)
+          and all("测" not in w and "试" not in w for w in cands_hk),
+          repr((pre_hk, cands_hk[:5])))
+
+    # 3. OpenCC TSPhrases phrase conversion: 反覆 (z03zj4) -> 反复 while preedit & candidates stay Traditional.
+    c.press("Escape")
+    c.commits.clear()
+    c.type(FANFU)
+    pre_ff = c.preedit
+    c.press("Down")
+    cands_ff = list(c.table)
+    c.press("Escape")
+    c.press("Return")
+    commit_ff = "".join(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    check("SimplifiedOutput=1 OpenCC TSPhrases converts 反覆 -> 反复 while preedit/candidates stay Traditional",
+          pre_ff == "反覆" and bool(cands_ff)
+          and any("覆" in w or "復" in w for w in cands_ff)
+          and all("复" not in w for w in cands_ff)
+          and commit_ff == "反复",
+          repr((pre_ff, cands_ff[:5], commit_ff)))
+
+    # 4. Learning memory stays Traditional when picking 反復 under SimplifiedOutput=1 (commits 反复, learns 反復).
+    # Under Prediction=1, Page 1 may hold prediction items before lexicon candidates, so page forward if needed.
+    c.commits.clear()
+    c.type(FANFU)
+    c.press("Down")
+    shown_ff = list(c.table)
+    for _ in range(4):
+        if "反復" in shown_ff[:9]:
+            break
+        c.press("Page_Down")
+        shown_ff = list(c.table)
+    idx_ff = shown_ff[:9].index("反復") if "反復" in shown_ff[:9] else None
+    if idx_ff is not None:
+        c.press(str(idx_ff + 1))
+    c.press("Return")
+    got_pick_ff = "".join(c.commits)
+    c.press("Escape")
+    c.commits.clear()
+    learn_bytes = open(LEARN_FILE, "rb").read() if os.path.exists(LEARN_FILE) else b""
+    check("SimplifiedOutput=1 keeps learning.tsv Traditional on candidate pick",
+          idx_ff is not None and got_pick_ff == "反复"
+          and "反復".encode("utf-8") in learn_bytes
+          and "反复".encode("utf-8") not in learn_bytes,
+          repr((shown_ff[:5], idx_ff, got_pick_ff)))
+
+    # 5. CjkSpacing=1 + SimplifiedOutput=1 commits spaced simplified text (测试 GPT).
+    write_settings("CjkSpacing=1\nSimplifiedOutput=1\n")
+    t0 = time.time()
+    got_mixed = mixed_commit()
+    while time.time() - t0 < 6 and got_mixed != "测试 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit()
+    check("CjkSpacing=1 + SimplifiedOutput=1 commits spaced simplified text (测试 GPT)",
+          got_mixed == "测试 GPT", repr(got_mixed))
+
+    # 6. PropertyActivate("SimplifiedOutput", UNCHECKED) toggles off asynchronously, emits UpdateProperty (繁), persists, takes effect.
+    n_upd = len(c.mode_updates)
+    t_act = time.time()
+    c.ic.property_activate("SimplifiedOutput", int(IBus.PropState.UNCHECKED))
+    act_off_took = time.time() - t_act
+    upd_off = wait_for(lambda: any("'SimplifiedOutput'" in u and "'繁'" in u for u in c.mode_updates[n_upd:]), 3)
+    conf_off = read_settings_text()
+    hk_off = hk4g4_commit(c)
+    check("PropertyActivate(SimplifiedOutput, 0) non-blocking, updates to 繁, persists SimplifiedOutput=0, commits 測試",
+          act_off_took < 0.5 and upd_off and "SimplifiedOutput=0" in conf_off and hk_off == "測試",
+          repr((round(act_off_took, 3), upd_off, conf_off, hk_off)))
+
+    # 7. PropertyActivate("SimplifiedOutput", CHECKED) toggles on asynchronously, emits UpdateProperty (簡), persists, takes effect.
+    n_upd = len(c.mode_updates)
+    t_act = time.time()
+    c.ic.property_activate("SimplifiedOutput", int(IBus.PropState.CHECKED))
+    act_on_took = time.time() - t_act
+    upd_on = wait_for(lambda: any("'SimplifiedOutput'" in u and "'簡'" in u for u in c.mode_updates[n_upd:]), 3)
+    conf_on = read_settings_text()
+    hk_on = hk4g4_commit(c)
+    check("PropertyActivate(SimplifiedOutput, 1) non-blocking, updates to 簡, persists SimplifiedOutput=1, commits 测试",
+          act_on_took < 0.5 and upd_on and "SimplifiedOutput=1" in conf_on and hk_on == "测试",
+          repr((round(act_on_took, 3), upd_on, conf_on, hk_on)))
+
+    # 8. PASSWORD rejects PropertyActivate("SimplifiedOutput") without mutating settings.conf or emitting UpdateProperty.
+    c.content(int(IBus.InputPurpose.PASSWORD), 0)
+    before_conf = snapshot(SETTINGS)
+    n_upd = len(c.mode_updates)
+    c.ic.property_activate("SimplifiedOutput", int(IBus.PropState.UNCHECKED))
+    pump(0.5)
+    check("PASSWORD rejects PropertyActivate(SimplifiedOutput) without mutating settings.conf",
+          snapshot(SETTINGS) == before_conf and not any("'SimplifiedOutput'" in u for u in c.mode_updates[n_upd:]),
+          repr((snapshot(SETTINGS) == before_conf, c.mode_updates[n_upd:])))
+    c.content(0, 0)
+
+    # 9. Ctrl+Alt+G hotkey (LINUX-PARITY-6): toggle 0 -> 1, repeat suppression, composition & CjkSpacing preservation,
+    # English mode, PASSWORD passthrough + held-latch reset, and restore to 0 / 繁 / 測試.
+    write_settings("CjkSpacing=0\nSimplifiedOutput=0\n")
+    t0 = time.time()
+    restored = hk4g4_commit(c)
+    while time.time() - t0 < 6 and restored != "測試":
+        pump(0.25)
+        restored = hk4g4_commit(c)
+    check("SimplifiedOutput=0 restored via hot-reload (hk4g4 commits 測試)", restored == "測試", repr(restored))
+
+    # 9a. Ctrl+Alt+G toggles 0 -> 1 (UpdateProperty 簡, persists SimplifiedOutput=1, commits 测试), repeat does not double-toggle.
+    CTRL_L_CODE, CTRL_L_SYM = 29, 0xFFE3
+    ALT_L_CODE, ALT_L_SYM = 56, 0xFFE9
+    G_CODE, G_SYM = KEYS["g"][0], ord("g")
+    n_upd = len(c.mode_updates)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, 0)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL)
+    h_g1 = c.raw_key(G_SYM, G_CODE, CTRL | ALT)
+    h_g_rep = c.raw_key(G_SYM, G_CODE, CTRL | ALT)
+    c.raw_key(G_SYM, G_CODE, CTRL | ALT | RELEASE)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL | RELEASE)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, RELEASE)
+    upd_hk_on = wait_for(lambda: any("'SimplifiedOutput'" in u and "'簡'" in u for u in c.mode_updates[n_upd:]), 3)
+    conf_hk_on = read_settings_text()
+    hk_hk_on = hk4g4_commit(c)
+    check("Ctrl+Alt+G toggles SimplifiedOutput 0->1, suppresses repeat, emits 簡, persists, and commits 测试",
+          h_g1 is True and h_g_rep is True and upd_hk_on and "SimplifiedOutput=1" in conf_hk_on and hk_hk_on == "测试",
+          repr((h_g1, h_g_rep, upd_hk_on, conf_hk_on, hk_hk_on)))
+
+    # 9b. Preserves active composition across Ctrl+Alt+G toggle (1 -> 0).
+    # Use 2-syllable HK4G4 (測試) so async 1-syllable rerank (冊 -> 測) cannot flip preedit mid-check.
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    pre_before = c.preedit
+    n_upd = len(c.mode_updates)
+    h_mid = c.press("g", ctrl=True, alt=True)
+    upd_mid = wait_for(lambda: any("'SimplifiedOutput'" in u and "'繁'" in u for u in c.mode_updates[n_upd:]), 3)
+    pre_after = c.preedit
+    c.press("Escape")
+    c.commits.clear()
+    check("Ctrl+Alt+G preserves active composition while toggling back to 繁",
+          h_mid is True and upd_mid and pre_before == "測試" and pre_after == "測試",
+          repr((h_mid, upd_mid, pre_before, pre_after)))
+
+    # 9c. Preserves CjkSpacing last_char_kind across physical Control_L -> Alt_L -> g, and works in English mode.
+    write_settings("CjkSpacing=1\nSimplifiedOutput=0\n")
+    t0 = time.time()
+    got_cjk = mixed_commit()
+    while time.time() - t0 < 6 and got_cjk != "測試 GPT":
+        pump(0.25)
+        got_cjk = mixed_commit()
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    c.press("Return")
+    n_upd = len(c.mode_updates)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, 0)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL)
+    h_cjk_g = c.raw_key(G_SYM, G_CODE, CTRL | ALT)
+    c.raw_key(G_SYM, G_CODE, CTRL | ALT | RELEASE)
+    c.raw_key(ALT_L_SYM, ALT_L_CODE, CTRL | RELEASE)
+    c.raw_key(CTRL_L_SYM, CTRL_L_CODE, RELEASE)
+    upd_cjk_on = wait_for(lambda: any("'SimplifiedOutput'" in u and "'簡'" in u for u in c.mode_updates[n_upd:]), 3)
+    n_mode = len(c.mode_updates)
+    c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+    en_ok = wait_for(lambda: len(c.mode_updates) > n_mode and "'英'" in c.last_mode(), 3)
+    c.commits.clear()
+    h_en_a = c.press("a")
+    en_a_commits = list(c.commits)
+    # In English mode, Ctrl+Alt+G toggles back to 繁 (1 -> 0).
+    n_upd = len(c.mode_updates)
+    h_en_g = c.press("g", ctrl=True, alt=True)
+    upd_en_off = wait_for(lambda: any("'SimplifiedOutput'" in u and "'繁'" in u for u in c.mode_updates[n_upd:]), 3)
+    n_mode = len(c.mode_updates)
+    c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+    zh_ok = wait_for(lambda: len(c.mode_updates) > n_mode and "'中'" in c.last_mode(), 3)
+    check("Ctrl+Alt+G preserves CjkSpacing Han context across Control_L->Alt_L->g and works in English mode",
+          h_cjk_g is True and upd_cjk_on and en_ok and zh_ok
+          and h_en_a is True and en_a_commits == [" a"] and h_en_g is True and upd_en_off,
+          repr((h_cjk_g, upd_cjk_on, en_ok, zh_ok, h_en_a, en_a_commits, h_en_g, upd_en_off)))
+
+    # 9d. PASSWORD ignores Ctrl+Alt+G without persisting and clears any held latch.
+    n_upd_pre = len(c.mode_updates)
+    c.raw_key(G_SYM, G_CODE, CTRL | ALT)  # toggles 0 -> 1 and leaves held latch active (no release yet)
+    pre_pw_settled = wait_for(
+        lambda: any("'SimplifiedOutput'" in u and "'簡'" in u for u in c.mode_updates[n_upd_pre:])
+        and "SimplifiedOutput=1" in read_settings_text(),
+        3,
+    )
+    c.content(int(IBus.InputPurpose.PASSWORD), 0)
+    before_pw_conf = snapshot(SETTINGS)
+    n_upd = len(c.mode_updates)
+    h_pw_g = c.raw_key(G_SYM, G_CODE, CTRL | ALT)
+    pump(0.4)
+    pw_unchanged = snapshot(SETTINGS) == before_pw_conf and not any("'SimplifiedOutput'" in u for u in c.mode_updates[n_upd:])
+    c.content(0, 0)
+    # Because PASSWORD cleared held latch, pressing Ctrl+Alt+G again (without prior release) toggles back 1 -> 0.
+    n_upd = len(c.mode_updates)
+    h_after_pw = c.press("g", ctrl=True, alt=True)
+    upd_restored = wait_for(lambda: any("'SimplifiedOutput'" in u and "'繁'" in u for u in c.mode_updates[n_upd:]), 3)
+    conf_restored = read_settings_text()
+    hk_restored = hk4g4_commit(c)
+    check("Ctrl+Alt+G: PASSWORD passes through, clears held latch, and next Ctrl+Alt+G restores 繁/0/測試",
+          pre_pw_settled and h_pw_g is False and pw_unchanged and h_after_pw is True and upd_restored
+          and "SimplifiedOutput=0" in conf_restored and hk_restored == "測試",
+          repr((pre_pw_settled, h_pw_g, pw_unchanged, h_after_pw, upd_restored, conf_restored, hk_restored)))
+
+    # Restore clean defaults (CjkSpacing=0, SimplifiedOutput=0).
+    write_settings("CjkSpacing=0\nSimplifiedOutput=0\n")
+    t0 = time.time()
+    restored2 = mixed_commit()
+    while time.time() - t0 < 6 and restored2 != "測試GPT":
+        pump(0.25)
+        restored2 = mixed_commit()
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+
+
+def shift_enter_commit_only_steps(c):
+    """LINUX-PARITY-5: verify ShiftEnterCommitOnly=0/1 hot-reload (Shift+Return, Shift+KP_Enter, empty passthrough),
+    CjkSpacing=1 context preservation, Layout=3 (Hanyu Pinyin) 0 vs 1, PASSWORD passthrough, and clean restore."""
+
+    def hk4g4_shift_enter(key="Return"):
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type(HK4G4)
+        handled = c.press(key, shift=True)
+        got = "".join(c.commits)
+        pre = c.preedit
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return handled, got, pre
+
+    def mixed_commit():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type(HK4G4)
+        c.press("g", shift=True)
+        c.press("p", shift=True)
+        c.press("t", shift=True)
+        c.press("Return")
+        got = "".join(c.commits)
+        c.press("Escape")
+        c.commits.clear()
+        return got
+
+    def pinyin_ni_shift_enter():
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        c.type("ni")
+        pre_before = c.preedit
+        handled = c.press("Return", shift=True)
+        got = "".join(c.commits)
+        pre_after = c.preedit
+        c.press("Escape")
+        c.press("Escape")
+        c.commits.clear()
+        return pre_before, handled, got, pre_after
+
+    def toggle_mode_prop(want_symbol):
+        n_upd = len(c.mode_updates)
+        c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+        return wait_for(lambda: len(c.mode_updates) > n_upd and f"'{want_symbol}'" in c.last_mode(), 3)
+
+    # 1. Default (ShiftEnterCommitOnly=0): hk4g4 + Shift+Return commits 測試 with handled=False.
+    res0 = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=0 default: hk4g4 + Shift+Return commits 測試 with handled=False",
+          res0 == (False, "測試", ""), repr(res0))
+
+    # 2. Hot-reload ONLY ShiftEnterCommitOnly=1: Shift+Return & Shift+KP_Enter consume (handled=True); empty passes through.
+    write_settings("ShiftEnterCommitOnly=1\n")
+    t0 = time.time()
+    res1 = hk4g4_shift_enter("Return")
+    while time.time() - t0 < 6 and res1 != (True, "測試", ""):
+        pump(0.25)
+        res1 = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=1 hot-reload: hk4g4 + Shift+Return commits 測試 with handled=True",
+          res1 == (True, "測試", ""), repr(res1))
+
+    res_kp = hk4g4_shift_enter("KP_Enter")
+    check("ShiftEnterCommitOnly=1: hk4g4 + Shift+KP_Enter commits 測試 with handled=True",
+          res_kp == (True, "測試", ""), repr(res_kp))
+
+    c.press("Escape")
+    c.commits.clear()
+    h_empty = c.press("Return", shift=True)
+    check("ShiftEnterCommitOnly=1: empty composition Shift+Return passes through",
+          h_empty is False and c.commits == [] and c.preedit == "",
+          repr((h_empty, c.commits, c.preedit)))
+
+    # 3. CjkSpacing=1 + ShiftEnterCommitOnly=1 preserves Han context into English 'a' -> " a".
+    write_settings("CjkSpacing=1\nShiftEnterCommitOnly=1\n")
+    t0 = time.time()
+    got_mixed = mixed_commit()
+    while time.time() - t0 < 6 and got_mixed != "測試 GPT":
+        pump(0.25)
+        got_mixed = mixed_commit()
+    check("ShiftEnterCommitOnly=1 + CjkSpacing=1 hot-reloaded", got_mixed == "測試 GPT", repr(got_mixed))
+    c.press("Escape")
+    c.commits.clear()
+    c.type(HK4G4)
+    h_se_cjk = c.press("Return", shift=True)
+    commit_se = list(c.commits)
+    pump(0.05)
+    ok_en = toggle_mode_prop("英")
+    c.commits.clear()
+    h_a = c.press("a")
+    commit_a = list(c.commits)
+    ok_zh = toggle_mode_prop("中")
+    check("ShiftEnterCommitOnly=1 + CjkSpacing=1: hk4g4 + Shift+Return preserves Han spacing into English 'a' -> ' a'",
+          h_se_cjk is True and commit_se == ["測試"] and ok_en and ok_zh and h_a is True and commit_a == [" a"],
+          repr((h_se_cjk, commit_se, ok_en, ok_zh, h_a, commit_a)))
+
+    # 4. Layout=3 (Hanyu Pinyin): ShiftEnterCommitOnly=0 keeps preedit; ShiftEnterCommitOnly=1 commits "ni".
+    write_settings("Layout=3\nCjkSpacing=0\nShiftEnterCommitOnly=0\n")
+    t0 = time.time()
+    py0 = pinyin_ni_shift_enter()
+    while time.time() - t0 < 15 and py0 != ("ni", True, "", "ni"):
+        pump(0.35)
+        py0 = pinyin_ni_shift_enter()
+    check("Layout=3 ShiftEnterCommitOnly=0: ni + Shift+Return preserves preedit 'ni' (handled=True, no commit)",
+          py0 == ("ni", True, "", "ni"), repr(py0))
+
+    write_settings("Layout=3\nCjkSpacing=0\nShiftEnterCommitOnly=1\n")
+    t0 = time.time()
+    py1 = pinyin_ni_shift_enter()
+    while time.time() - t0 < 6 and py1 != ("ni", True, "ni", ""):
+        pump(0.25)
+        py1 = pinyin_ni_shift_enter()
+    check("Layout=3 ShiftEnterCommitOnly=1: ni + Shift+Return commits 'ni' with handled=True",
+          py1 == ("ni", True, "ni", ""), repr(py1))
+
+    # 5. PASSWORD purpose: Shift+Return passes through untouched.
+    c.content(int(IBus.InputPurpose.PASSWORD), 0)
+    c.commits.clear()
+    h_pw = c.press("Return", shift=True)
+    pw_commits = list(c.commits)
+    c.content(0, 0)
+    check("ShiftEnterCommitOnly=1: PASSWORD purpose passes Shift+Return through untouched",
+          h_pw is False and pw_commits == [], repr((h_pw, pw_commits)))
+
+    # 6. Restore clean defaults (Layout=0, KeyScheme=2, CjkSpacing=0, ShiftEnterCommitOnly=0).
+    write_settings("Layout=0\nKeyScheme=2\nCjkSpacing=0\nShiftEnterCommitOnly=0\n")
+    t0 = time.time()
+    rest = hk4g4_shift_enter("Return")
+    while time.time() - t0 < 15 and rest != (False, "測試", ""):
+        pump(0.35)
+        rest = hk4g4_shift_enter("Return")
+    check("ShiftEnterCommitOnly=0 restored via hot-reload (Layout=0, hk4g4 + Shift+Return handled=False)",
+          rest == (False, "測試", ""), repr(rest))
+    c.press("Escape")
+    c.press("Escape")
+    c.commits.clear()
+
+
 def busy_check():
     """Subprocess check: a worker whose ibus.sock.lock is busy still serves IBus normally."""
     c = Client("bopomola-e2e-busy")
@@ -591,8 +1247,8 @@ def ibus_ctrl_socket_steps(c):
     with open(os.path.join(root, "windows", "proto", "src", "lib.rs"), encoding="utf-8") as f:
         proto = int(re.search(r"pub const PROTO: u16 = (\d+);", f.read()).group(1))
 
-    T_HELLO, T_KEY, T_GET_CONFIG, T_CLEAR_LEARNING = 1, 2, 6, 10
-    T_WELCOME, T_NOT_READY, T_CLEARED = 0x81, 0x83, 0x8A
+    T_HELLO, T_KEY, T_GET_CONFIG, T_GET_DIAG, T_CLEAR_LEARNING = 1, 2, 6, 9, 10
+    T_WELCOME, T_NOT_READY, T_DIAG, T_CLEARED = 0x81, 0x83, 0x89, 0x8A
 
     def frame(ty, seq, body=b""):
         return struct.pack("<IHHQ", 16 + len(body), proto, ty, seq) + body
@@ -658,6 +1314,49 @@ def ibus_ctrl_socket_steps(c):
         took = time.time() - t0
         check("ibus.sock closes idle connection after ~2 s", ty == T_WELCOME and seq == 1 and closed and 1.5 <= took <= 3.5,
               f"{hex(ty)} closed={closed} took={took:.2f}s")
+    finally:
+        s.close()
+
+    # ibus.sock GetDiag (LINUX-PARITY-6, SEC-04, PV-01): idle PropertyActivate("InputMode") records event=ascii.
+    n_mode = len(c.mode_updates)
+    c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+    en_diag = wait_for(lambda: len(c.mode_updates) > n_mode and "'英'" in c.last_mode(), 3)
+    n_mode = len(c.mode_updates)
+    c.ic.property_activate("InputMode", IBus.PropState.UNCHECKED)
+    zh_diag = wait_for(lambda: len(c.mode_updates) > n_mode and "'中'" in c.last_mode(), 3)
+    s = connect_ctrl(ctrl_sock)
+    try:
+        s.sendall(hello())
+        ty_w, seq_w, _ = read_msg(s)
+        s.sendall(frame(T_GET_DIAG, 2))
+        ty_d, seq_d, body_d = read_msg(s)
+        closed_d = closed_without_answer(s, 1.0)
+        diag_ok = False
+        diag_text = ""
+        if ty_d == T_DIAG and seq_d == 2 and len(body_d) >= 13:
+            _cgen, empty_b = struct.unpack_from("<QB", body_d, 0)
+            (n_u16,) = struct.unpack_from("<I", body_d, 9)
+            diag_text = body_d[13:13 + 2 * n_u16].decode("utf-16-le")
+            diag_line_re = re.compile(
+                r"^(?:t=\d+ event=ascii tag=(?:ascii_on|ascii_off)"
+                r"|t=\d+ event=settings_reload gen=\d+ scheme=[012] rerank=[01] packs=\d+ rebuild_ok=[01]"
+                r"|t=\d+ event=opencc_load ok=0)$"
+            )
+            printable = bool(diag_text) and diag_text.endswith("\n") and all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in diag_text)
+            diag_lines = diag_text.splitlines()
+            grammar_ok = len(diag_lines) >= 2 and diag_lines[0] == "shanjie-host diag" and all(diag_line_re.match(ln) for ln in diag_lines[1:])
+            diag_ok = (
+                empty_b == 0
+                and printable
+                and grammar_ok
+                and "event=ascii" in diag_text
+                and "測" not in diag_text
+                and "試" not in diag_text
+                and "hk4" not in diag_text
+            )
+        check("ibus.sock GetDiag returns printable ASCII event=ascii after idle InputMode toggle with zero typed text",
+              en_diag and zh_diag and ty_w == T_WELCOME and seq_w == 1 and diag_ok and closed_d,
+              repr((en_diag, zh_diag, hex(ty_w), hex(ty_d), seq_d, closed_d, diag_text[:200])))
     finally:
         s.close()
 
@@ -860,6 +1559,533 @@ def ibus_ctrl_socket_steps(c):
         os.close(lock_fd)
 
 
+def _wait_bus_name(conn, name, limit=5.0):
+    deadline = time.time() + limit
+    while time.time() < deadline:
+        try:
+            owned = conn.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", (name,)),
+                GLib.VariantType("(b)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            ).unpack()[0]
+            if owned:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.03)
+    return False
+
+
+def _unpack_ibus_text(params):
+    v = params.unpack()
+    while isinstance(v, tuple) and len(v) == 1:
+        v = v[0]
+    if isinstance(v, tuple) and len(v) >= 3 and v[0] == "IBusText":
+        return v[2]
+    return None
+
+
+def _ready_ms_from_stderr(path, restarted=None):
+    try:
+        text = open(path, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return []
+    pat = r"bopomola-engine: ready ms=(\d+) restarted=([01])"
+    out = []
+    for m in re.finditer(pat, text):
+        ms, r = int(m.group(1)), int(m.group(2))
+        if restarted is None or r == restarted:
+            out.append(ms)
+    return out
+
+
+def _stderr_has_typed_text(path):
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return False
+    return any(tok in data for tok in ("測".encode(), "試".encode(), "你".encode(), "電".encode()))
+
+
+# NotReady delays: the engine drops a buffered sequence older than BUF_TTL (5 s, notready_buf.rs) when the models become ready, so
+# the gap is (delay + model load) - (first buffered key), both counted from the worker's bus join. On the CI runner the load after
+# the delay takes about 3.1 s (a 2000 ms delay gave ready ms=5088 and 5133 in the two failed delayed-SIGKILL runs). Each delay
+# below keeps that gap at most 3.5 s, 1.5 s inside the TTL.
+def _note_ttl_gap(name, t_first, t_done):
+    """Prints, not asserts, the first-buffered-key-to-commit time: an upper bound of the TTL gap (it adds replay and polling)."""
+    print(f"INFO {name}: first buffered key to commit {t_done - t_first:.2f} s (TTL 5 s)", flush=True)
+
+
+def notready_replay_client():
+    """Subprocess check (§3.2 item 1): NotReady buffering & async replay with BOPOMOLA_TEST_LOAD_DELAY_MS=300."""
+    c = Client("bopomola-e2e-nr-replay", settle_s=0.15)
+    _wait_bus_name(c.bus.get_connection(), "org.freedesktop.IBus.Bopomola", 5.0)
+    pump(0.1)
+    c.commits.clear()
+    c.preedit = ""
+    handled_seq = []
+    preedit_seq = []
+    commits_during = []
+    # The first key comes >= 0.1 s after the bus join: gap <= 0.3 + 3.1 - 0.1 s.
+    t_first = time.monotonic()
+    for k in list(HK4G4) + ["Return"]:
+        handled_seq.append(c.press(k))
+        preedit_seq.append(c.preedit)
+        commits_during.append(list(c.commits))
+    buffered_ok = handled_seq == [True] * 6 and all(p == "" for p in preedit_seq) and all(cm == [] for cm in commits_during)
+    check("NotReady buffering: hk4g4 + Return all return handled=True with empty preedit and zero premature commits",
+          buffered_ok, repr((handled_seq, preedit_seq, commits_during)))
+    replayed = wait_for(lambda: c.commits == ["測試"], 15)
+    _note_ttl_gap("NotReady async replay", t_first, time.monotonic())
+    check("NotReady async replay: 測試 commits once models finish loading", replayed, repr(c.commits))
+    return 0 if failures == 0 else 1
+
+
+def notready_password_client():
+    """Subprocess check (§3.2 item 2): PasswordOrPin gate passes keys through during NotReady with zero replay."""
+    stderr_path = os.environ["NR_STDERR"]
+    c = Client("bopomola-e2e-nr-pw", settle_s=0.15)
+    _wait_bus_name(c.bus.get_connection(), "org.freedesktop.IBus.Bopomola", 5.0)
+    pump(0.1)
+    c.content(int(IBus.InputPurpose.PASSWORD), 0)
+    c.commits.clear()
+    c.preedit = ""
+    handled = c.type(HK4G4)
+    check("NotReady + PASSWORD: hk4g4 passes through key by key (handled=False)",
+          handled == [False] * 5 and c.preedit == "" and c.commits == [],
+          repr((handled, c.preedit, c.commits)))
+    loaded = wait_for(lambda: bool(_ready_ms_from_stderr(stderr_path, restarted=0)), 15)
+    pump(0.5)
+    check("NotReady + PASSWORD: zero replay after models finish loading",
+          loaded and c.commits == [] and c.preedit == "",
+          repr((loaded, c.commits, c.preedit)))
+    c.content(0, 0)
+    got = hk4g4_commit(c)
+    check("NotReady + PASSWORD: normal typing works after leaving password field", got == "測試", repr(got))
+    return 0 if failures == 0 else 1
+
+
+def notready_sigkill_client():
+    """Subprocess check (§3.2 item 5): delayed-load supervised SIGKILL buffers 'h' during NotReady and commits 測試."""
+    daemon = int(os.environ["DAEMON_PID"])
+    stderr_path = os.environ["NR_STDERR"]
+    c = Client("bopomola-e2e-sigkill-delay")
+    if not c.wait_ready(30):
+        check("delayed SIGKILL: initial worker ready", False, "timeout")
+        return 1
+    got0 = hk4g4_commit(c)
+    check("delayed SIGKILL: initial hk4g4 commits 測試", got0 == "測試", repr(got0))
+    sups = children(daemon)
+    workers = children(sups[0]) if len(sups) == 1 else []
+    check("delayed SIGKILL: found supervisor and worker", len(sups) == 1 and len(workers) == 1, repr((sups, workers)))
+    if len(sups) != 1 or len(workers) != 1:
+        return 1
+    sup, old_worker = sups[0], workers[0]
+    c.commits.clear()
+    c.preedit = ""
+    t_kill = time.monotonic()
+    os.kill(old_worker, signal.SIGKILL)
+    new = wait_for(lambda: [w for w in children(sup) if w != old_worker], 5)
+    check("delayed SIGKILL: new worker spawned within 5 s", len(new) == 1, repr(new))
+    if len(new) != 1:
+        return 1
+    # Do NOT call wait_ready(): poll 'h' until reselect attaches the new engine while !engine::ready().
+    # 'h' is buffered within about 0.1 s of the new worker's bus join (a 2000 ms delay gave ready ms=5088 and 5133 in the two
+    # failed runs, so the gap passed 5 s): with a 300 ms delay the gap is <= 0.3 + 3.1 s.
+    deadline = time.time() + 5
+    h_handled = False
+    t_first = None
+    while time.time() < deadline:
+        c.preedit = ""
+        t_first = time.monotonic()
+        if c.press("h"):
+            h_handled = True
+            break
+        time.sleep(0.02)
+    check("delayed SIGKILL: 'h' buffered during NotReady (handled=True, preedit=='')",
+          h_handled and c.preedit == "", repr((h_handled, c.preedit)))
+    # Immediately type the remaining k4g4 + Return (continuing the buffered 'h').
+    rest_handled = c.type("k4g4")
+    ret_handled = c.press("Return")
+    check("delayed SIGKILL: remaining k4g4 + Return handled",
+          rest_handled == [True] * 4 and ret_handled is True, repr((rest_handled, ret_handled)))
+    replayed = wait_for(lambda: c.commits == ["測試"] and bool(_ready_ms_from_stderr(stderr_path, restarted=1)), 15)
+    _note_ttl_gap("delayed SIGKILL", t_first, time.monotonic())
+    elapsed_s = time.monotonic() - t_kill
+    ready_ms = _ready_ms_from_stderr(stderr_path, restarted=1)
+    check("delayed SIGKILL: commits 測試 after restarted worker loads (elapsed >= 0.3 s)",
+          replayed and bool(ready_ms) and elapsed_s >= 0.3,
+          repr((replayed, c.commits, ready_ms, round(elapsed_s, 3))))
+    return 0 if failures == 0 else 1
+
+
+def notready_buf_steps():
+    """LINUX-M6-ISSUE-348 (§3.2 items 1-5): NotReady buffering, PasswordOrPin gate, invalidation,
+    direct D-Bus 20-object ReplayRegistry cap + Service::destroy race, and delayed supervised SIGKILL."""
+    engine_bin = os.environ.get("ENGINE")
+    tmp_root = os.environ["T"]
+    if not engine_bin:
+        check("ENGINE exported by e2e.sh for NotReady buffer tests", False)
+        return
+
+    def mk_dirs(tag):
+        base = os.path.join(tmp_root, tag)
+        run_d = os.path.join(base, "r")
+        data_d = os.path.join(base, "d")
+        cfg_d = os.path.join(base, "c")
+        for d in (base, run_d, data_d, cfg_d):
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+        bus = os.path.join(base, "i.sock")
+        err = os.path.join(base, "err.log")
+        return run_d, data_d, cfg_d, bus, f"unix:path={bus}", err
+
+    def wait_sock(path, limit=10.0):
+        deadline = time.time() + limit
+        while not os.path.exists(path) and time.time() < deadline:
+            time.sleep(0.05)
+        return os.path.exists(path)
+
+    # 1. NotReady buffering & async replay (BOPOMOLA_TEST_LOAD_DELAY_MS=300; delays: see _note_ttl_gap).
+    run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr1")
+    d_env = dict(
+        os.environ,
+        IBUS_ADDRESS=addr,
+        XDG_RUNTIME_DIR=run_d,
+        XDG_DATA_HOME=data_d,
+        XDG_CONFIG_HOME=cfg_d,
+        BOPOMOLA_TEST_LOAD_DELAY_MS="300",
+    )
+    daemon = None
+    try:
+        with open(err, "wb") as errf:
+            daemon = subprocess.Popen(
+                ["ibus-daemon", "--single", "--panel=disable", "--config=disable", "--cache=none", "--verbose", f"--address={addr}"],
+                env=d_env, stdout=subprocess.DEVNULL, stderr=errf,
+            )
+        if not wait_sock(bus):
+            check("nr1 daemon started", False, bus)
+        else:
+            t_spawn = time.monotonic()
+            rc = subprocess.run([sys.executable, os.path.abspath(__file__), "--notready-replay"], env=d_env, timeout=60).returncode
+            elapsed_s = time.monotonic() - t_spawn
+            daemon.terminate()
+            daemon.wait(timeout=5)
+            ready_ms = _ready_ms_from_stderr(err, restarted=0)
+            check("NotReady buffering & async replay subprocess passed with elapsed >= 0.3 s and R2 clean",
+                  rc == 0 and bool(ready_ms) and elapsed_s >= 0.3 and not _stderr_has_typed_text(err),
+                  repr((rc, ready_ms, round(elapsed_s, 3), _stderr_has_typed_text(err))))
+    finally:
+        if daemon is not None and daemon.poll() is None:
+            daemon.kill()
+            daemon.wait()
+
+    # 2. NotReady + PasswordOrPin gate (BOPOMOLA_TEST_LOAD_DELAY_MS=2500; keys pass through, nothing is buffered, no TTL gap).
+    run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr2")
+    d_env = dict(
+        os.environ,
+        IBUS_ADDRESS=addr,
+        XDG_RUNTIME_DIR=run_d,
+        XDG_DATA_HOME=data_d,
+        XDG_CONFIG_HOME=cfg_d,
+        BOPOMOLA_TEST_LOAD_DELAY_MS="2500",
+        NR_STDERR=err,
+    )
+    daemon = None
+    try:
+        with open(err, "wb") as errf:
+            daemon = subprocess.Popen(
+                ["ibus-daemon", "--single", "--panel=disable", "--config=disable", "--cache=none", "--verbose", f"--address={addr}"],
+                env=d_env, stdout=subprocess.DEVNULL, stderr=errf,
+            )
+        if not wait_sock(bus):
+            check("nr2 daemon started", False, bus)
+        else:
+            rc = subprocess.run([sys.executable, os.path.abspath(__file__), "--notready-password"], env=d_env, timeout=60).returncode
+            daemon.terminate()
+            daemon.wait(timeout=5)
+            check("NotReady + PasswordOrPin subprocess passed with R2 clean",
+                  rc == 0 and not _stderr_has_typed_text(err), repr((rc, _stderr_has_typed_text(err))))
+    finally:
+        if daemon is not None and daemon.poll() is None:
+            daemon.kill()
+            daemon.wait()
+
+    # Helper for direct Gio.DBusConnection tests (items 3 & 4).
+    def dbus_press(conn, path, key, state=0):
+        if key in SPECIAL:
+            code, sym = SPECIAL[key]
+        else:
+            code, plain, _ = KEYS[key]
+            sym = plain
+        handled = conn.call_sync(
+            "org.freedesktop.IBus.Bopomola", path, "org.freedesktop.IBus.Engine", "ProcessKeyEvent",
+            GLib.Variant("(uuu)", (sym, code, state)), GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE, 2000, None,
+        ).unpack()[0]
+        conn.call_sync(
+            "org.freedesktop.IBus.Bopomola", path, "org.freedesktop.IBus.Engine", "ProcessKeyEvent",
+            GLib.Variant("(uuu)", (sym, code, state | RELEASE)), GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE, 2000, None,
+        )
+        return handled
+
+    def dbus_raw_press(conn, path, sym, code, state):
+        return conn.call_sync(
+            "org.freedesktop.IBus.Bopomola", path, "org.freedesktop.IBus.Engine", "ProcessKeyEvent",
+            GLib.Variant("(uuu)", (sym, code, state)), GLib.VariantType("(b)"),
+            Gio.DBusCallFlags.NONE, 2000, None,
+        ).unpack()[0]
+
+    def dbus_call_empty(conn, path, iface, method):
+        conn.call_sync(
+            "org.freedesktop.IBus.Bopomola", path, iface, method,
+            None, None, Gio.DBusCallFlags.NONE, 2000, None,
+        )
+
+    # 3. NotReady invalidation (SEC-05): FocusOut / Enable / SetContentType / Ctrl+c / Ctrl+Alt+G / bare Alt_L
+    # tested independently on 6 separate engine objects + 1 positive control object.
+    run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr3")
+    w_env = dict(
+        os.environ,
+        IBUS_ADDRESS=addr,
+        XDG_RUNTIME_DIR=run_d,
+        XDG_DATA_HOME=data_d,
+        XDG_CONFIG_HOME=cfg_d,
+        BOPOMOLA_TEST_LOAD_DELAY_MS="1000",
+    )
+    daemon = worker = conn = None
+    try:
+        daemon = subprocess.Popen(
+            ["ibus-daemon", "--single", "--panel=disable", "--config=disable", "--cache=none", f"--address={addr}"],
+            env=dict(os.environ, IBUS_ADDRESS=addr, XDG_RUNTIME_DIR=run_d),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        assert wait_sock(bus), "nr3 daemon socket missing"
+        t_spawn = time.monotonic()
+        with open(err, "wb") as errf:
+            worker = subprocess.Popen([engine_bin, "--ibus-worker"], env=w_env, stdout=subprocess.DEVNULL, stderr=errf)
+        conn = Gio.DBusConnection.new_for_address_sync(
+            addr,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None, None,
+        )
+        joined = _wait_bus_name(conn, "org.freedesktop.IBus.Bopomola", 5.0)
+        sig_log = {}
+        commits_by_path = {}
+
+        def on_sig_inv(_conn, _sender, path, _iface, member, params, *_):
+            sig_log.setdefault(path, []).append(member)
+            if member == "CommitText":
+                txt = _unpack_ibus_text(params)
+                if txt is not None:
+                    commits_by_path.setdefault(path, []).append(txt)
+
+        for member in ("CommitText", "UpdatePreeditText", "UpdateLookupTable", "HidePreeditText", "HideLookupTable"):
+            conn.signal_subscribe(None, "org.freedesktop.IBus.Engine", member, None, None, Gio.DBusSignalFlags.NONE, on_sig_inv)
+
+        paths = []
+        for _ in range(7):
+            p = conn.call_sync(
+                "org.freedesktop.IBus.Bopomola", "/org/freedesktop/IBus/Factory",
+                "org.freedesktop.IBus.Factory", "CreateEngine",
+                GLib.Variant("(s)", ("bopomola",)), GLib.VariantType("(o)"),
+                Gio.DBusCallFlags.NONE, 2000, None,
+            ).unpack()[0]
+            paths.append(p)
+            dbus_call_empty(conn, p, "org.freedesktop.IBus.Engine", "FocusIn")
+            dbus_call_empty(conn, p, "org.freedesktop.IBus.Engine", "Enable")
+
+        # The first buffered key comes >= 0.8 s after the bus join: gap <= 1.0 + 3.1 - 0.8 s (see _note_ttl_gap).
+        time.sleep(0.8)
+
+        # Buffer hk4 on objects 0..5, then apply each distinct invalidation trigger independently.
+        buf_ok = []
+        for p in paths[:6]:
+            buf_ok.append([dbus_press(conn, p, k) for k in "hk4"])
+        dbus_call_empty(conn, paths[0], "org.freedesktop.IBus.Engine", "FocusOut")
+        dbus_call_empty(conn, paths[1], "org.freedesktop.IBus.Engine", "Enable")
+        conn.call_sync(
+            "org.freedesktop.IBus.Bopomola", paths[2], "org.freedesktop.DBus.Properties", "Set",
+            GLib.Variant("(ssv)", ("org.freedesktop.IBus.Engine", "ContentType", GLib.Variant("(uu)", (0, 2048)))),
+            None, Gio.DBusCallFlags.NONE, 2000, None,
+        )
+        inv_ctrl_c = dbus_press(conn, paths[3], "c", state=CTRL)
+        inv_ctrl_alt_g = dbus_press(conn, paths[4], "g", state=CTRL | ALT)
+        inv_alt_l = dbus_raw_press(conn, paths[5], 0xFFE9, 56, 0)
+        pump(0.05)
+        for p in paths[:6]:
+            sig_log[p] = []
+            commits_by_path[p] = []
+
+        # Positive control (object 6): hk4g4 + Return without invalidation.
+        t_first = time.monotonic()
+        ctrl_handled = [dbus_press(conn, paths[6], k) for k in list(HK4G4) + ["Return"]]
+
+        ctrl_committed = wait_for(lambda: commits_by_path.get(paths[6]) == ["測試"], 15)
+        _note_ttl_gap("NotReady invalidation control", t_first, time.monotonic())
+        elapsed_s = time.monotonic() - t_spawn
+        pump(0.5)
+        leaked = {i: sig_log.get(paths[i], []) for i in range(6) if sig_log.get(paths[i])}
+        ready_ms = _ready_ms_from_stderr(err, restarted=0)
+        check("NotReady invalidation (FocusOut/Enable/SetContentType/Ctrl+c/Ctrl+Alt+G/bare Alt_L): zero replay while positive control commits 測試",
+              joined and all(b == [True, True, True] for b in buf_ok)
+              and inv_ctrl_c is False and inv_ctrl_alt_g is False and inv_alt_l is False
+              and ctrl_handled == [True] * 6 and ctrl_committed and not leaked
+              and bool(ready_ms) and elapsed_s >= 1.0 and not _stderr_has_typed_text(err),
+              repr((joined, buf_ok, inv_ctrl_c, inv_ctrl_alt_g, inv_alt_l, ctrl_handled, ctrl_committed, leaked, ready_ms, round(elapsed_s, 3))))
+    finally:
+        if conn is not None:
+            try:
+                conn.close_sync(None)
+            except Exception:
+                pass
+        for p in (worker, daemon):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait()
+
+    # 4. Direct D-Bus 20-object ReplayRegistry cap (16) & Service::destroy race (SEC-01, SEC-02).
+    run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr4")
+    w_env = dict(
+        os.environ,
+        IBUS_ADDRESS=addr,
+        XDG_RUNTIME_DIR=run_d,
+        XDG_DATA_HOME=data_d,
+        XDG_CONFIG_HOME=cfg_d,
+        BOPOMOLA_TEST_LOAD_DELAY_MS="1000",
+    )
+    daemon = worker = conn = None
+    try:
+        daemon = subprocess.Popen(
+            ["ibus-daemon", "--single", "--panel=disable", "--config=disable", "--cache=none", f"--address={addr}"],
+            env=dict(os.environ, IBUS_ADDRESS=addr, XDG_RUNTIME_DIR=run_d),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        assert wait_sock(bus), "nr4 daemon socket missing"
+        t_spawn = time.monotonic()
+        with open(err, "wb") as errf:
+            worker = subprocess.Popen([engine_bin, "--ibus-worker"], env=w_env, stdout=subprocess.DEVNULL, stderr=errf)
+        conn = Gio.DBusConnection.new_for_address_sync(
+            addr,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None, None,
+        )
+        joined = _wait_bus_name(conn, "org.freedesktop.IBus.Bopomola", 5.0)
+        all_sigs = {}
+        commits_by_path = {}
+        commit_order = []
+        destroyed_paths = set()
+        post_destroy_sigs = {}
+
+        def on_sig_20(_conn, _sender, path, _iface, member, params, *_):
+            all_sigs.setdefault(path, []).append(member)
+            if path in destroyed_paths:
+                post_destroy_sigs.setdefault(path, []).append(member)
+            if member == "CommitText":
+                txt = _unpack_ibus_text(params)
+                if txt is not None:
+                    commits_by_path.setdefault(path, []).append(txt)
+                    commit_order.append(path)
+
+        for member in ("CommitText", "UpdatePreeditText", "UpdateLookupTable", "HidePreeditText", "HideLookupTable"):
+            conn.signal_subscribe(None, "org.freedesktop.IBus.Engine", member, None, None, Gio.DBusSignalFlags.NONE, on_sig_20)
+
+        paths = []
+        for _ in range(20):
+            p = conn.call_sync(
+                "org.freedesktop.IBus.Bopomola", "/org/freedesktop/IBus/Factory",
+                "org.freedesktop.IBus.Factory", "CreateEngine",
+                GLib.Variant("(s)", ("bopomola",)), GLib.VariantType("(o)"),
+                Gio.DBusCallFlags.NONE, 2000, None,
+            ).unpack()[0]
+            paths.append(p)
+
+        # The first buffered key comes >= 0.8 s after the bus join: gap <= 1.0 + 3.1 - 0.8 s (see _note_ttl_gap).
+        time.sleep(0.8)
+
+        t_first = time.monotonic()
+        handled_matrix = []
+        for p in paths:
+            handled_matrix.append([dbus_press(conn, p, k) for k in list(HK4G4) + ["Return"]])
+
+        # Destroy objects 1..4 (indices 0..3) before models finish loading.
+        for p in paths[:4]:
+            dbus_call_empty(conn, p, "org.freedesktop.IBus.Service", "Destroy")
+            destroyed_paths.add(p)
+
+        surviving = paths[4:16]
+        all_replayed = wait_for(lambda: all(commits_by_path.get(p) == ["測試"] for p in surviving), 15)
+        _note_ttl_gap("direct D-Bus sequential drain", t_first, time.monotonic())
+        elapsed_s = time.monotonic() - t_spawn
+        pump(0.5)
+
+        cap_1_16_ok = all(row == [True] * 6 for row in handled_matrix[:16])
+        cap_17_20_full = all(row == [False] * 6 for row in handled_matrix[16:])
+        destroyed_clean = all(not post_destroy_sigs.get(p) for p in paths[:4])
+        overflow_clean = all(not commits_by_path.get(p) and not all_sigs.get(p) for p in paths[16:])
+        order_ok = commit_order == surviving
+        alive = worker.poll() is None
+        ready_ms = _ready_ms_from_stderr(err, restarted=0)
+
+        check("direct D-Bus 20-object cap: objects 1-16 buffered (True) and 17-20 hit Full (False)",
+              joined and cap_1_16_ok and cap_17_20_full,
+              repr((joined, handled_matrix[:2], handled_matrix[15:18])))
+        check("direct D-Bus Service::destroy: destroyed objects 1-4 emit zero post-Destroy signals",
+              destroyed_clean, repr(post_destroy_sigs))
+        check("direct D-Bus sequential drain: surviving objects 5-16 commit 測試 in order, 17-20 silent, worker alive",
+              all_replayed and order_ok and overflow_clean and alive and bool(ready_ms) and elapsed_s >= 1.0 and not _stderr_has_typed_text(err),
+              repr((all_replayed, order_ok, commit_order, {p: commits_by_path.get(p) for p in surviving}, overflow_clean, alive, ready_ms, round(elapsed_s, 3))))
+    finally:
+        if conn is not None:
+            try:
+                conn.close_sync(None)
+            except Exception:
+                pass
+        for p in (worker, daemon):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait()
+
+    # 5. Dedicated delayed-load supervised SIGKILL test (BOPOMOLA_TEST_LOAD_DELAY_MS=300, SEC-08).
+    run_d, data_d, cfg_d, bus, addr, err = mk_dirs("nr5")
+    d_env = dict(
+        os.environ,
+        IBUS_ADDRESS=addr,
+        XDG_RUNTIME_DIR=run_d,
+        XDG_DATA_HOME=data_d,
+        XDG_CONFIG_HOME=cfg_d,
+        BOPOMOLA_TEST_LOAD_DELAY_MS="300",
+        NR_STDERR=err,
+    )
+    daemon = None
+    try:
+        with open(err, "wb") as errf:
+            daemon = subprocess.Popen(
+                ["ibus-daemon", "--single", "--panel=disable", "--config=disable", "--cache=none", "--verbose", f"--address={addr}"],
+                env=d_env, stdout=subprocess.DEVNULL, stderr=errf,
+            )
+        if not wait_sock(bus):
+            check("nr5 daemon started", False, bus)
+        else:
+            c_env = dict(d_env, DAEMON_PID=str(daemon.pid))
+            rc = subprocess.run([sys.executable, os.path.abspath(__file__), "--notready-sigkill"], env=c_env, timeout=90).returncode
+            daemon.terminate()
+            daemon.wait(timeout=5)
+            check("delayed-load supervised SIGKILL subprocess passed with R2 clean",
+                  rc == 0 and not _stderr_has_typed_text(err), repr((rc, _stderr_has_typed_text(err))))
+    finally:
+        if daemon is not None and daemon.poll() is None:
+            daemon.kill()
+            daemon.wait()
+
+
 def main():
     IBus.init()
     if "--second" in sys.argv:
@@ -868,6 +2094,12 @@ def main():
         return busy_check()
     if "--installed" in sys.argv:
         return installed()
+    if "--notready-replay" in sys.argv:
+        return notready_replay_client()
+    if "--notready-password" in sys.argv:
+        return notready_password_client()
+    if "--notready-sigkill" in sys.argv:
+        return notready_sigkill_client()
     version = ibus_version()
     print("IBus %d.%d.%d" % version, flush=True)
     check("IBus purpose and hint numbers match privacy.rs",
@@ -1090,13 +2322,21 @@ def main():
         return any(pred(r) for r in c.mode_registers[n_reg:])
 
     n_reg = len(c.mode_registers)
+    write_settings("KeyScheme=0\nCandidateVertical=0\n")
+    t0 = time.time()
+    while time.time() - t0 < 15 and not wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" not in r, limit=0.6):
+        pump(0.2)
+    check("KeyScheme=0 registers InputMode without FullWidth",
+          wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" not in r, limit=1),
+          repr(c.mode_registers[n_reg:]))
+    n_reg = len(c.mode_registers)
     write_settings("KeyScheme=1\nCandidateVertical=0\n")
     t0 = time.time()
     while time.time() - t0 < 15 and shift_comma(c) != PASSED_THROUGH:
         pump(0.5)
     check("hot reload to KeyScheme=1 within 15 s: Shift+, passes through", time.time() - t0 < 15)
-    check("KeyScheme=1 registers InputMode without FullWidth",
-          wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" not in r),
+    check("KeyScheme=1 registers both InputMode and FullWidth",
+          wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" in r),
           repr(c.mode_registers[n_reg:]))
     n_reg = len(c.mode_registers)
     write_settings("KeyScheme=2\n")  # back to the Linux default key scheme (LINUX-C8); an empty file would keep the current settings
@@ -1104,8 +2344,8 @@ def main():
     while time.time() - t0 < 15 and shift_comma(c) != "，":
         pump(0.5)
     check("hot reload back to the default key scheme within 15 s", time.time() - t0 < 15)
-    check("KeyScheme=2 registers both InputMode and FullWidth",
-          wait_register(n_reg, lambda r: "'InputMode'" in r and "'FullWidth'" in r),
+    check("KeyScheme=2 keeps both InputMode and FullWidth",
+          all("'FullWidth'" in r for r in c.mode_registers[n_reg:]),
           repr(c.mode_registers[n_reg:]))
 
     # A rebuild keeps writing the same learning.tsv. The layout is a rebuild-only setting (a failed rebuild keeps the old layout),
@@ -1155,7 +2395,12 @@ def main():
           period[:3] == ["。", "．", "〉"] and "…" in period, repr(period))
 
     c2_steps(c, version)
+    cjk_spacing_steps(c)
+    space_and_ctrl_punct_steps(c)
+    simplified_output_steps(c)
+    shift_enter_commit_only_steps(c)
     ibus_ctrl_socket_steps(c)
+    notready_buf_steps()
 
     # Restart: kill -KILL the worker; a new one within 3 s; typing again within 15 s.
     killed_at = time.time()
@@ -1166,14 +2411,7 @@ def main():
         return 1
     worker = new[0]
     t0 = time.time()
-    back = False
-    while time.time() - t0 < 15:
-        if c.press("h"):
-            back = True
-            break
-        time.sleep(0.2)
-    c.press("Escape")
-    c.commits.clear()
+    back = c.wait_ready(15)
     check("typing works again within 15 s", back, "%.1f s" % (time.time() - t0))
     c.type(HK4G4)
     c.press("Return")

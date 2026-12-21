@@ -31,7 +31,8 @@ const char* sj_settings_app_version(void);
 // Full initial state snapshot as UTF-8 JSON (caller must free with sj_settings_free_str):
 // {
 //   "settings": {
-//     "key_scheme": 0|1, "liu_mode": bool, "layout": 0|1|2|3, "punct_layout": 0|1,
+//     "key_scheme": 0|1, "liu_mode": bool, "layout": 0|1|2|3, "punct_layout": 0|1|3,
+//     "ctrl_punct": bool, "space_behavior": 0|1|2, "shift_enter_commit_only": bool,
 //     "half_punct": bool, "half_punct_mask": u32, "half_punct_default_mask": u32,
 //     "profile_mode": 0|1|2,
 //     "app_profiles": [ {"name": "...", "mode": 0|1}, ... ],
@@ -39,16 +40,17 @@ const char* sj_settings_app_version(void);
 //     "prediction": bool, "browser_first_syllable": bool, "abbreviation": bool,
 //     "english": bool, "english_reversal_guard": bool, "english_key_order": bool, "english_overwrite": bool, "english_raw_preedit": bool,
 //     "shift_toggle": bool, "shift_side": 0|1|2,
-//     "cjk_spacing": bool,
+//     "cjk_spacing": bool, "simplified_output": bool,
 //     "demote_sensitive": bool, "rerank": bool, "rerank_level": 0|1|2,
 //     "pack_acg": bool, "pack_quotes": bool, "pack_it": bool, "pack_meme": bool, "pack_beauty": bool,
-//     "pack_medical": bool, "pack_legal": bool, "pack_astro": bool,
+//     "pack_medical": bool, "pack_legal": bool, "pack_astro": bool, "pack_acgmeme": bool,
 //     "fuzzy_flags": u32, "tone3_sandhi": bool,
 //     "candidate_vertical": bool, "candidate_size": 0|1|2,
 //     "diag_log": bool,
 //     "shuangpin_scheme": 0|1|2,              // 0 Microsoft (default), 1 GB/T 34947-2017, 2 custom
 //     "shuangpin_custom_installed": bool,     // a stored custom file the host would accept
-//     "shuangpin_custom_name": "..." | null   // sanitized basename, only when installed
+//     "shuangpin_custom_name": "..." | null,  // sanitized basename, only when installed
+//     "asset_mode": 0|1                       // 0 memory first (default), 1 speed first
 //   },
 //   "update": {
 //     "auto_check": bool, "notify": bool,

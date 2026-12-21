@@ -6,7 +6,7 @@ then payload.zip, then the zip's length as little-endian int64, then the magic b
     python -I windows/wujie-setup/build_setup.py --version 1.0.1 --bin <folder> --out <setup.exe>
 
 --bin is the binaries folder of `scripts/windows/build-msi.ps1 binaries` (release identity): it must hold shanjie_tip.dll,
-shanjie-host.exe, lexicon-core.sjlx, predidx-core.sjpi and bigram.sjli. The commercial Liu table (liu.cin) is never packed.
+shanjie-host.exe, lexicon-core.sjlx, english-auto.sjea, predidx-core.sjpi and bigram.sjli. The commercial Liu table (liu.cin) is never packed.
 """
 import argparse
 import pathlib
@@ -23,6 +23,7 @@ FROM_BIN = {
     "payload/shanjie_tip.dll": "shanjie_tip.dll",
     "payload/shanjie-host.exe": "shanjie-host.exe",
     "payload/data/lexicon/lexicon-core.sjlx": "lexicon-core.sjlx",
+    "payload/data/lexicon/english-auto.sjea": "english-auto.sjea",
     "payload/data/lexicon/predidx-core.sjpi": "predidx-core.sjpi",
     "payload/data/lm/bigram.sjli": "bigram.sjli",
 }

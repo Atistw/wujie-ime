@@ -46,8 +46,8 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 ### 1.4 關於頁
 
 - 設定視窗「關於」頁（`AboutSections`）在「善解輸入法」一節之後多一節「模型」，每個模型一列 `LabeledContent(中文名, value: 對外名稱)`，順序照 `models.tsv`；不加說明文字。
-- 讀 `Bundle.main` 的 `models.tsv`，只讀一次（靜態屬性）；檔案不在或讀不了（開發環境、測試）時整節不顯示。
-- 解析是純函式 `ModelList.parse`，載入是 `ModelList.load(from:)`，位於 `macos/Sources/ShanjieKit/ModelList.swift`。
+- 輸入法讀自己 bundle（`Bundle.main`）的 `models.tsv`，建立設定程式的啟動器時讀一次，放進快照的模型列表送給設定程式（`docs/spec/macos-shell.md` §9.4）；設定程式不讀檔。檔案不在或讀不了（開發環境、測試）時列表是空的，整節不顯示。
+- 解析是純函式 `ModelList.parse`，載入是 `ModelList.load(from:)`，位於 `macos/Sources/ShanjieSettingsKit/ModelList.swift`；讀檔的呼叫在 `SettingsLauncher` 的建構子。
 
 ### 1.5 命名
 
@@ -80,7 +80,11 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 ### 2.2 載入規則
 
 - `shanjie_engine_load_lm`：`classes.sjc` 必須在模型旁邊，缺了或不符回 3；`kn.sjkn` 在模型旁邊就載入，沒有就關閉，存在但讀不了或不符回 3（不靜默略過，連指向不存在檔案的符號連結也算「存在」）；連文表依當前設定惰性單設定載入（TRIGRAM-SLIM-2A：`load_lm` 立即對當前設定的表——預設聊天 `trigram-chat.sjt3`、書面 `trigram.sjt3`——建立 `TempMapped` 暫時映射驗證後解除映射並轉為 `BlockFile`＋`BlockCache`，存在但壞掉回 3，另一設定的連文表僅記下路徑、不開啟也不映射，直到首次 `shanjie_engine_set_profile` 切到該設定時才開啟驗證並轉為 `BlockFile`；該表不存在時只是該設定不用連文，存在但壞掉或斷裂軟連結則 `shanjie_engine_set_profile` 回 3 並保留原本設定與組字狀態，不重設引擎）。`Arc<Lm>`（含 `ShanjieShared`）跨詞包重建共享同一組 `OnceLock`，載過一次就不重載。
-- 通語（`bigram.sjlm`）、索引檔（`bigram.sjli`）、辨類（`classes.sjc`）、承接（`kn.sjkn`）、兩張連文表（`trigram.sjt3`、`trigram-chat.sjt3`）與常談（`colloquial.sjlm`）在載入期皆經 `core/src/mmap.rs::open_regular_file`＋暫時唯讀映射 `TempMapped::from_open_file` 完成格式與雜湊驗證後，立刻完整解除映射並將同一已開 `File` handle 交由 `BlockFile`＋共用 4 KiB 固定容量 `BlockCache` 隨需讀取（`docs/spec/decoder.md` §3.5）；會意模型（`tinylm.sjtl`）與主詞庫（`lexicon-core.sjlx`）則維持 `StagedMapped::open_bounded` → `seal()` → 持久唯讀 `Mapped`（會意的 int8 矩陣在模型活著的期間直接從映射讀，`docs/spec/semantic-rerank.md` §2.2）。載入與使用期間這些檔案皆不可原地截斷或改寫（暫時／持久映射期間會觸發 SIGBUS；`BlockFile` 讀取遇截斷或未預期 EOF 一律 fail closed）；建置工具（`build_lm.py`、`build_classes.py`、`kn_cont.py`、`build_trigram.py`）一律先寫暫存檔再以 `os.replace` 取代，安裝路徑一律整個 bundle 以 rename 換掉，Windows 安裝程式先停常駐程序再換檔。
+- 通語（`bigram.sjlm`）、索引檔（`bigram.sjli`）、辨類（`classes.sjc`）、承接（`kn.sjkn`）、兩張連文表（`trigram.sjt3`、`trigram-chat.sjt3`）、常談（`colloquial.sjlm`）、主詞庫（`lexicon-core.sjlx`）、預測索引（`predidx-core.sjpi`）與會意模型（`tinylm.sjtl`）在載入期皆經 `core/src/mmap.rs::open_regular_file`＋暫時唯讀映射 `TempMapped::from_open_file`（位於內層詞法作用域，保證在任何正常或錯誤路徑上皆早於 `File` 釋放）完成格式檢查與各檔要求的配對檢查（§2.1 表：檔頭記錄的通語、承接雜湊與詞彙數要和已載入的檔相符；這是配對檢查，不是每個檔自身的完整性檢查，檔案完整性由下載時的 `data/*.sha256` 核對，§11）後，立刻完整解除映射並保留同一已開 `File` handle 轉為 `BlockFile`（記憶體優先時全核心 0 個持久 `mmap` VMA；速度優先時改以整份映射檢查、封存後常駐，見下面「載入模式」那一條）：除 `tinylm.sjtl` 採 `BlockFile::read_direct_exact_at` 直接定位串流讀取以繞過 `BlockCache`（避免權重掃描沖掉熱 n-gram／詞庫／預測頁，`docs/spec/semantic-rerank.md` §2.4）外，其餘檔案皆經共用 4 KiB 固定容量 `BlockCache` 隨需讀取（`docs/spec/decoder.md` §3.5）。載入與使用期間這些檔案皆不可原地截斷或改寫（暫時映射期間會觸發 SIGBUS；`BlockFile` 讀取遇截斷或未預期 EOF 一律以固定無路徑訊息 `IO_PANIC_MSG` fail closed，經 C ABI 攔截回傳碼 4 且零資訊洩漏）；建置工具（`build_lm.py`、`build_classes.py`、`kn_cont.py`、`build_trigram.py`）一律先寫暫存檔再以 `os.replace` 取代。安裝與更新路徑都不在輸入法跑著時原地改寫隨附檔：
+  - macOS 的安裝程式（「這台 Mac」與「只限我的帳號」）與 `scripts/install-ime.sh`：新 bundle 先複製到同一個檔案系統的暫存位置，舊的換名移開、新的換名到位，之後才結束舊程序。Sparkle 更新與 Homebrew cask 依那兩個工具的做法整包移入（換名）；cask 在新 bundle 到位後才結束舊程序。
+  - Windows MSI：升級時舊版的解除安裝先嘗試結束 `shanjie-host.exe`（結束失敗就略過），再逐檔替換；正被使用的檔由 Windows Installer 換名移開、重新開機後刪除（仍載著舊 DLL 的 App 繼續讀舊檔）。解除安裝與修復同樣先嘗試結束 `shanjie-host.exe` 再刪檔。
+  - Linux 套件（`.deb`、`.rpm`）：沒有維護腳本，依套件管理員的做法先寫暫存檔再換名。
+  - 載入模式（`docs/spec/c-abi.md` §5.6）：上面的 fail closed、回碼 4 是記憶體優先的姿態。速度優先時上面十個檔加上 `english-auto.sjea`（共十一個檔：`lexicon-core.sjlx`、`english-auto.sjea`、`tinylm.sjtl`，以及經 `BlockFile` 讀的 `bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`colloquial.sjlm`、`predidx-core.sjpi`）在引擎存活期間常駐唯讀映射：Linux 上外部截斷之後讀到新檔尾之後的頁會 SIGBUS、程序結束；macOS 上，開發機實測（2026-12-17）截斷之後仍讀到映射時的原內容、分數不變，但這不是系統保證的行為，也可能像 Linux 一樣程序結束，`core/tests/asset_mode_maps.rs` 的 `speed_first_truncation_faults_or_reads_the_old_bytes` 兩種結果都接受；Windows 上映射存活期間檔案不能截斷，`Mapped` 保留的 `File` handle（`FILE_SHARE_READ`）也讓別的程序開不了寫入。內容被原地改寫只會得到錯的分數或回碼 4，不會越界讀（一律經有檢查的索引；`BlockFile` 的映射底層對映射長度檢查，越界和檔案底層一樣以 `IO_PANIC_MSG` 結束）。評測 CLI 用 `--asset-mode speed` 時不要原地覆蓋 `data/lm/` 與 `data/lexicon/` 的檔。
 - `shanjie_engine_load_tinylm`：要先有成功載入的通語；檔案必須是一般檔案、不超過 64 MiB、格式正確；通語雜湊與 KN 狀態要符合檔頭（§8.1）；失敗回 3，引擎保留原本的小模型（或沒有），n-gram 照常運作。
 - `shanjie_engine_load_colloquial`：把檔案當成純二元表讀（不載入旁邊的詞類表、KN、連文表）；讀不了或格式錯回 3。
 - 錯誤只帶種類，不帶任何內容。
@@ -406,7 +410,7 @@ App 內附的模型只有一份清單：`data/models.tsv`。每列 `檔名<TAB>S
 
 - 版本 4 起，會意檔記著調 α、τ、δ 時用的 `kn.sjkn` 的 SHA-256（整個檔案，32 bytes，與 Python `hashlib.sha256` 相同；全 0 表示沒有開 KN 時調的）。
 - `TinyLm::load_paired` 的規則：通語雜湊必須相同，否則 `OtherNgram`。KN 狀態必須相符，否則 `KneserNey`，並分三種情形各給不同的補救訊息：載入了側檔而檔裡是全 0（版本 1～3 也算）——`TunedWithout`；載入了側檔但雜湊不同——`OtherSideFile`；沒載入側檔但檔裡記著雜湊——`TunedWith`。32 bytes 全部比對，不是前綴。
-- 側檔「載入了」指模型旁邊載入了 `kn.sjkn`；書面有連文表時打分不用 KN，但側檔照樣載入、照樣參與配對。
+- 側檔「載入了」指模型旁邊載入了 `kn.sjkn`。載入側檔時，兩種設定打分都用 KN（§7）：書面有連文表時，三元機率 P3 退回的二元機率 P2 也經 KN（β 用 `FORMAL_KN_BETA` 0.75，`core/src/lm.rs` 的 `prob_c_kn`）。
 - 標頭讀法：版本 4 與 5 的 `kn_sha` 都在位移 212..244，長度檢查通過後才讀；版本 4 同時有 δ 與三檔。
 - 驗證：`core/tests/tinylm_tiny.rs` 的 `load_paired_binds_the_kn_side_file`、`v4_reads_levels_and_the_kn_hash_and_otherwise_equals_v3`、`v4_bad_files_are_format_errors`（每個前綴長度都回格式錯誤不 panic）；Python `hashlib` 與 Rust `kn_sha256` 對 `eval/golden/kn-tiny/kn.sjkn` 的值相同。
 - `shanjie_engine_load_tinylm` 的錯誤訊息不寫「用 `--no-kn`」這種對新情形不正確的建議，而是照三種情形分開說。
@@ -576,7 +580,7 @@ OpenCC 的對照表（`STCharacters`、`STPhrases`、`TWVariants`、`TWPhrases`�
 
 - 全部放在同一個資料夾 `data/lm/`。前三個一起用；`classes.sjc` 不含模型本身，`sj-wc-6-512c` 也只有這一個檔。綁定與載入規則見 §2。
 - App 裡：打包時清單上的模型放進 `Resources/`（§1.2），使用者不用另外下載。
-- 英文表（中英混打，`data/lexicon/english.tsv`，見 `docs/spec/english-mixed.md` §16.5）不是 Release 附件，直接收在 git，建置時由 `scripts/build-app.sh` 複製進 `Resources/` 並由 `scripts/check-app.sh` 核對逐位元組相同。
+- 英文表（中英混打，`data/lexicon/english.tsv`，見 `docs/spec/english-mixed.md` §16.5）不是 Release 附件，直接收在 git，建置時由 `scripts/build-app.sh` 複製進 `Resources/` 並於就位後建出預編譯檔 `english-auto.sjea`（`SJEA0001`，見 `docs/spec/english-mixed.md` §1.2），由 `scripts/check-app.sh` 分別核對套件中的 `english.tsv` 與儲存庫 `data/lexicon/english.tsv` 逐位元組相同，以及套件中的 `english-auto.sjea` 與重建之 `english-auto.sjea` 逐位元組相同。
 
 ```sh
 t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-lm-7-9.7m -R Nanako0129/BopoMola -p bigram.sjlm -D "$t" && mv "$t/bigram.sjlm" data/lm/ && rmdir "$t"
@@ -589,7 +593,7 @@ t=$(mktemp -d data/lm/.update.XXXXXX) && gh release download sj-cx-3-950k -R Nan
 shasum -a 256 -c data/bigram.sjlm.sha256 data/classes.sjc.sha256 data/kn.sjkn.sha256 data/tinylm.sjtl.sha256 data/trigram.sjt3.sha256 data/trigram-chat.sjt3.sha256 data/colloquial.sjlm.sha256 data/colloquial-attribution.tsv.sha256
 ```
 
-- 所有 n-gram 模型、索引與伴生檔（`bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`colloquial.sjlm`）以及持久映射的會意模型（`tinylm.sjtl`）更新時皆須在目標目錄 `data/lm/` 內建暫存目錄（確保與目標位於同一個檔案系統，使 `mv` 為原子 rename）先下載再移入，不要用 `--clobber` 原地覆蓋：正在執行的程序在載入期暫時映射（`TempMapped`）或持久映射（`tinylm.sjtl`）期間原地改寫會觸發 SIGBUS，轉為 `BlockFile` 後遭原地截斷或改寫則會 fail closed（panic 轉 `SHANJIE_ERR_INTERNAL`）或讀到不一致資料，同檔案系統原子 rename 則不會。
+- 所有隨附模型、索引與伴生檔（`bigram.sjlm`、`bigram.sjli`、`classes.sjc`、`kn.sjkn`、`trigram.sjt3`、`trigram-chat.sjt3`、`colloquial.sjlm`、`tinylm.sjtl`）更新時皆須在目標目錄 `data/lm/` 內建暫存目錄（確保與目標位於同一個檔案系統，使 `mv` 為原子 rename）先下載再移入，不要用 `--clobber` 原地覆蓋：正在執行的程序在載入期暫時映射（`TempMapped`）期間原地改寫會觸發 SIGBUS，轉為 `BlockFile` 後遭原地截斷或改寫則會 fail closed（panic 轉 `SHANJIE_ERR_INTERNAL`）或讀到不一致資料，同檔案系統原子 rename 則不會。以上是 macOS 與 Linux 的做法；Windows 上正在使用的模型檔不能被 rename 覆蓋（程序以 `FILE_SHARE_READ` 開著它），要等使用它的程序（常駐程序、還沒釋放的重排或預測工作）都結束再換，安裝程式升級前會先停常駐程序（`docs/spec/windows-tip.md`）。
 - 沒有登入 `gh` 時，改用 `https://github.com/Nanako0129/BopoMola/releases/download/<Release>/<檔名>` 下載。
 - CI 的下載是 `scripts/fetch-models.sh`（`docs/spec/release-and-ci.md` §2.2）。
 

@@ -79,12 +79,21 @@ const DUMP_BEFORE: [(&str, &str, &str); 4] = [
     // Remade again when MOEDICT-BACK put the 萌典補詞 rows back into overlay-add.tsv (docs/spec/lexicon-and-packs.md §2.7; was e92acd95… / aa2cfa1c… / d24d1669… / ccef211f… on main ca702197):
     // the summary pins of this test (n, top1, oracle@64, top1_sha256) did not change, so every first candidate string is unchanged; the dumps differ in lower-rank candidates.
     // Both dev302 dumps remade again for the lex-1204 manual words (was 54645b1f… chat, 94268ab3… formal): only rows 275 and 300 (拭鏡布) differ; the typing76 dumps are unchanged.
-    ("chat", "dev302", "f830e5ab38ee0ddb11418d9ee18386a121b0c301507097416db1512a55d02ab6"),
-    ("chat", "typing76", "1d3d6ba502957131797bef94714132b36670554bfba282c8f7ca8dfc094b1645"),
-    // The formal dev302 dump remade again for the overlay's 還 reading fixes (PACK-READING-GAPS, was 082e9020…): only row 73 differs, in a lower-rank
-    // candidate (你要喝咖啡骸是查 enters the list); its first candidate, and the other three dumps, are unchanged.
-    ("formal", "dev302", "fa2ba0961652b4d118f839f867c692d2cbf39781d65a34d24cd23287cbf39d97"),
-    ("formal", "typing76", "a70bc5832953874adc5eda2e1160212e19fb048ae2bfc2883dd31fe44916d15e"),
+    // All four dumps remade again for LEX-INTERJ-1 Slice A1 (16 single-char oral interjection/particle refills in overlay-manual.tsv,
+    // was f830e5ab… / 1d3d6ba5… / fa2ba096… / a70bc583…): 8 / 3 / 8 / 2 rows differ in lower-rank 64-candidate entries (ㄇㄚ/ㄨㄟˊ/ㄛ/ㄆㄟˋ);
+    // every first candidate (BEFORE and FORMAL_TYPING76_DEFAULT) is unchanged.
+    // All four dumps remade again for LEX-READING-REFILL-1 S1 (data/lexicon/reading-refill.tsv, 53 single-character readings,
+    // docs/spec/lexicon-and-packs.md §2.15; was 87f0f88c… / 5f19d4ba… / 1e85201f… / 1a1eec45…): 6 / 5 / 7 / 7 rows differ, from the 2nd / 4th /
+    // 2nd / 5th candidate on; every first candidate (string and score) and every summary line is unchanged.
+    // All four dumps remade again for LEX-READING-REFILL-1 S2 (47 single-character readings and 41 word readings from the allow list,
+    // docs/spec/lexicon-and-packs.md §2.15; was 6f8fde86… / 5dd99484… / abf8288b… / 5eeab695…): 2 / 2 / 4 / 3 rows differ, from the 35th / 31st /
+    // 28th / 24th candidate on; every first candidate (string and score) and every summary line is unchanged.
+    // All four dumps remade again when the 嘛 ㄇㄚ refill left overlay-manual.tsv (docs/spec/lexicon-and-packs.md §2.9; was fd08f38f… / c08a1e49… /
+    // 321b73d7… / ce4b7ab4…): 6 / 1 / 6 / 1 rows differ (the rows that read ㄇㄚ); every summary line is unchanged.
+    ("chat", "dev302", "0b5f5d262606852c7b05e446a5486ba19f86a47cce343e90b278745ee245a22e"),
+    ("chat", "typing76", "1edaaaf1593f04b22130fb44a06b374f603f2a04b1fd07baf245f684f984a4ba"),
+    ("formal", "dev302", "6e65e6c58871c845d4cdee077af962b0d3b80e858312fd231ac118b075a15526"),
+    ("formal", "typing76", "eb1c9e7301055713fe668708953b194d85966421094f3779c6010c3d7dfdaa9d"),
 ];
 
 fn args<'a>(profile: &'a str, tinylm: bool, rows: &'a str) -> Vec<&'a str> {

@@ -2,8 +2,12 @@
 //! The Python code is ground truth; float operation order is kept on purpose (no fusing or reordering).
 //! R2: errors carry no content; nothing here formats input text.
 
+use crate::block_cache::{
+    FenceBytes, FenceBytesBuilder, FenceU32, FenceU32Builder, FenceU32Low24, FenceU32Low24Builder, VocabSearchStep,
+};
 use crate::learn::{context_key, fine_key, mid_key, is_single, newword_score, record_key, Learner, Level, NEWWORD_MAX, NEWWORD_MIN, NEXT_PREFIX};
 use crate::lmidx::{self, LmIdxError};
+use crate::engine::AssetMode;
 use crate::trigram::{MapError, MappedBytes, StagedBytes, Tri, TriCtx, TriMemo};
 use crate::{Error, Lexicon, PER_KEY};
 use std::collections::{HashMap, HashSet};
@@ -24,18 +28,18 @@ pub const FORMAL_KN_BETA: f64 = 0.75;
 /// Uses a lock-releasing copy-out buffer (`read_chunk`) so sequential vocabulary scans do not acquire
 /// a `BlockCache` shard lock per word.
 #[cfg(test)]
-pub(crate) struct WordIds<'s, 'a, I> {
+pub(crate) struct WordIds<'s, I> {
     lm: &'s Lm,
     words: I,
     j: usize,
-    top: &'a [u8],
+    top: Vec<u8>,
     buf: Vec<u8>,
     buf_off: usize,
     buf_len: usize,
 }
 
 #[cfg(test)]
-impl<'s, 'a, I> WordIds<'s, 'a, I> {
+impl<'s, I> WordIds<'s, I> {
     fn cmp_word(&mut self, start: usize, end: usize, wb: &[u8]) -> std::cmp::Ordering {
         let len = end - start;
         if start >= self.buf_off && end <= self.buf_off + self.buf_len {
@@ -57,16 +61,18 @@ impl<'s, 'a, I> WordIds<'s, 'a, I> {
 }
 
 #[cfg(test)]
-impl<'s, 'a, I: Iterator<Item = &'a str>> Iterator for WordIds<'s, 'a, I> {
+impl<'s, W: std::borrow::Borrow<str>, I: Iterator<Item = W>> Iterator for WordIds<'s, I> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
         let w = self.words.next()?;
-        let wb = w.as_bytes();
-        if wb < self.top || w == "<s>" || w == "</s>" {
-            return Some(self.lm.word_id(w).unwrap_or(u32::MAX));
+        let ws = w.borrow();
+        let wb = ws.as_bytes();
+        if wb < self.top.as_slice() || ws == "<s>" || ws == "</s>" {
+            return Some(self.lm.word_id(ws).unwrap_or(u32::MAX));
         }
-        self.top = wb;
+        self.top.clear();
+        self.top.extend_from_slice(wb);
         if self.j >= self.lm.v {
             return Some(u32::MAX);
         }
@@ -153,10 +159,11 @@ fn kn_beta(kn: &Kn, profile: Option<Profile>) -> f64 {
 /// Opens `path` once and maps it temporarily for load-time validation, turning a 0-byte regular file into an empty `Mem`
 /// buffer so `parse_staged*` reports `Format` (matching `std::fs::read`), while missing, non-regular, unreadable, or
 /// past-`isize::MAX` paths remain `LmError::Io`.
-fn staged_or_empty(path: &Path) -> Result<StagedBytes, LmError> {
-    // SAFETY: callers follow the read-only staging contract (no in-place rewrite or truncation while `TempMapped` is alive;
-    // build_lm.py, build_classes.py, kn_cont.py, build_trigram.py and install paths replace files by rename).
-    match unsafe { StagedBytes::open_staged(path, None) } {
+/// With `AssetMode::SpeedFirst` the file is mapped whole and kept mapped (SPEEDFIRST-FULLMAP §1.1).
+fn staged_or_empty(path: &Path, mode: AssetMode) -> Result<StagedBytes, LmError> {
+    // SAFETY: callers follow the read-only staging contract (no in-place rewrite or truncation while `TempMapped` is alive, and in speed
+    // first while the `Lm` lives; build_lm.py, build_classes.py, kn_cont.py, build_trigram.py and install paths replace files by rename).
+    match unsafe { StagedBytes::open_staged_mode(path, None, mode) } {
         Ok(s) => Ok(s),
         Err(MapError::Empty) => Ok(StagedBytes::Mem(Vec::new())),
         Err(MapError::Io | MapError::TooLarge) => Err(LmError::Io),
@@ -320,6 +327,13 @@ impl Iterator for U32ChunkIter<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SuccFence<'a> {
+    None,
+    U32 { fence: &'a FenceU32, base_off: usize, sub_lo: usize },
+    Low24 { fence: &'a FenceU32Low24, base_off: usize, sub_lo: usize },
+}
+
 /// Read-only view over a context's sorted little-endian `u32` successor word ids (`Lm::successor_ids`).
 #[derive(Clone, Copy)]
 pub struct Successors<'a> {
@@ -327,6 +341,7 @@ pub struct Successors<'a> {
     off: usize,
     len: usize,
     low24: bool,
+    fence: SuccFence<'a>,
 }
 
 impl<'a> Successors<'a> {
@@ -350,10 +365,22 @@ impl<'a> Successors<'a> {
 
     #[inline]
     pub fn binary_search(&self, key: &u32) -> Result<usize, usize> {
-        if self.low24 {
-            self.raw.binary_search_u32_low24_le(self.off, self.len, *key).map(|(i, _)| i)
-        } else {
-            self.raw.binary_search_u32_le(self.off, self.len, *key)
+        match self.fence {
+            SuccFence::U32 { fence, base_off, sub_lo } => {
+                self.raw.binary_search_u32_subrange_fenced(base_off, sub_lo, sub_lo + self.len, *key, Some(fence))
+            }
+            SuccFence::Low24 { fence, base_off, sub_lo } => {
+                self.raw
+                    .binary_search_u32_low24_subrange_fenced(base_off, sub_lo, sub_lo + self.len, *key, Some(fence))
+                    .map(|(i, _)| i)
+            }
+            SuccFence::None => {
+                if self.low24 {
+                    self.raw.binary_search_u32_low24_le(self.off, self.len, *key).map(|(i, _)| i)
+                } else {
+                    self.raw.binary_search_u32_le(self.off, self.len, *key)
+                }
+            }
         }
     }
 
@@ -376,6 +403,9 @@ enum LmLayout {
         cnt_off: usize,
         /// The back-off weight of each context row.
         ctx_back: IdxTab<f64>,
+        vocab_fence: Option<FenceBytes>,
+        ctx_id_fence: Option<FenceU32>,
+        nxt_fence: Option<FenceU32>,
     },
     V2 {
         voff_off: usize,
@@ -397,6 +427,12 @@ enum LmLayout {
         hi_idx_off: usize,
         hi_back_off: usize,
         n_hi_back: usize,
+        vocab_fence: Option<FenceBytes>,
+        edges_fence: Option<FenceU32Low24>,
+        uni_ov_fence: Option<FenceU32>,
+        tot_ov_fence: Option<FenceU32>,
+        cnt_ov_fence: Option<FenceU32>,
+        hi_idx_fence: Option<FenceU32>,
     },
 }
 
@@ -431,6 +467,8 @@ enum TriSlot {
     /// Inactive profile path beside `bigram.sjlm`; opened, mapped and parsed at most once on first `Lm::ensure_tri`.
     Deferred {
         path: std::path::PathBuf,
+        /// How the table is read once opened: the load mode of the `Lm` it belongs to.
+        mode: AssetMode,
         cell: OnceLock<Result<Option<Tri>, ()>>,
     },
 }
@@ -555,19 +593,98 @@ pub(crate) struct PlainCtx<'a> {
     pub cv: Option<usize>,
 }
 
+const SEEN_SMALL_CHUNK: usize = 64;
+const SEEN_CHUNK: usize = 1024;
+const SEEN_OV_CHUNK: usize = 256;
+
+struct SeenV1Buf {
+    nxt: [u8; SEEN_CHUNK * 4],
+    cnt: [u8; SEEN_CHUNK * 4],
+}
+
+struct SeenV2OvBuf {
+    idx: [u8; SEEN_OV_CHUNK * 4],
+    val: [u8; SEEN_OV_CHUNK * 4],
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn next_v2_ov(
+    raw: &MappedBytes,
+    cnt_ov_idx_off: usize,
+    cnt_ov_val_off: usize,
+    n_ov_cnt: usize,
+    ov_pos: &mut usize,
+    cur_edge: usize,
+    ov: &mut Option<Box<SeenV2OvBuf>>,
+    ov_buf_pos: &mut usize,
+    ov_buf_len: &mut usize,
+) -> u32 {
+    if *ov_pos >= n_ov_cnt {
+        io_panic();
+    }
+    let buf = ov.get_or_insert_with(|| Box::new(SeenV2OvBuf { idx: [0u8; SEEN_OV_CHUNK * 4], val: [0u8; SEEN_OV_CHUNK * 4] }));
+    if *ov_buf_pos == *ov_buf_len {
+        let take = (n_ov_cnt - *ov_pos).min(SEEN_OV_CHUNK);
+        let bytes = take * 4;
+        raw.read_exact_at(cnt_ov_idx_off + 4 * *ov_pos, &mut buf.idx[..bytes]);
+        raw.read_exact_at(cnt_ov_val_off + 4 * *ov_pos, &mut buf.val[..bytes]);
+        *ov_buf_pos = 0;
+        *ov_buf_len = take;
+    }
+    let p = *ov_buf_pos * 4;
+    let idx = u32::from_le_bytes([buf.idx[p], buf.idx[p + 1], buf.idx[p + 2], buf.idx[p + 3]]);
+    if idx as usize != cur_edge {
+        io_panic();
+    }
+    let val = u32::from_le_bytes([buf.val[p], buf.val[p + 1], buf.val[p + 2], buf.val[p + 3]]);
+    if val < 255 {
+        io_panic();
+    }
+    *ov_buf_pos += 1;
+    *ov_pos += 1;
+    val
+}
+
 /// Lock-releasing copy-out chunked iterator over `(nxt, cnt)` pairs of a context row (`PlainCtx::seen`).
 enum SeenIter<'a> {
-    V1 {
+    V1Mapped {
+        bytes: &'a [u8],
+        nxt_off: usize,
+        cnt_off: usize,
+        rem: usize,
+    },
+    V1Small {
         raw: &'a MappedBytes,
         nxt_off: usize,
         cnt_off: usize,
         rem: usize,
-        nxt_buf: [u8; 256],
-        cnt_buf: [u8; 256],
+        nxt_buf: [u8; SEEN_SMALL_CHUNK * 4],
+        cnt_buf: [u8; SEEN_SMALL_CHUNK * 4],
         pos: usize,
         len: usize,
     },
-    V2 {
+    V1Chunk {
+        raw: &'a MappedBytes,
+        nxt_off: usize,
+        cnt_off: usize,
+        rem: usize,
+        bufs: Option<Box<SeenV1Buf>>,
+        pos: usize,
+        len: usize,
+    },
+    V2Mapped {
+        bytes: &'a [u8],
+        v: usize,
+        edges_off: usize,
+        cnt_ov_idx_off: usize,
+        cnt_ov_val_off: usize,
+        n_ov_cnt: usize,
+        ov_pos: usize,
+        edge_idx: usize,
+        rem: usize,
+    },
+    V2Small {
         raw: &'a MappedBytes,
         v: usize,
         edges_off: usize,
@@ -577,9 +694,29 @@ enum SeenIter<'a> {
         ov_pos: usize,
         edge_idx: usize,
         rem: usize,
-        buf: [u8; 256],
+        buf: [u8; SEEN_SMALL_CHUNK * 4],
         pos: usize,
         len: usize,
+        ov: Option<Box<SeenV2OvBuf>>,
+        ov_buf_pos: usize,
+        ov_buf_len: usize,
+    },
+    V2Chunk {
+        raw: &'a MappedBytes,
+        v: usize,
+        edges_off: usize,
+        cnt_ov_idx_off: usize,
+        cnt_ov_val_off: usize,
+        n_ov_cnt: usize,
+        ov_pos: usize,
+        edge_idx: usize,
+        rem: usize,
+        buf: Option<Box<[u8; SEEN_CHUNK * 4]>>,
+        pos: usize,
+        len: usize,
+        ov: Option<Box<SeenV2OvBuf>>,
+        ov_buf_pos: usize,
+        ov_buf_len: usize,
     },
 }
 
@@ -587,12 +724,25 @@ impl Iterator for SeenIter<'_> {
     type Item = (u32, u32);
     fn next(&mut self) -> Option<(u32, u32)> {
         match self {
-            SeenIter::V1 { raw, nxt_off, cnt_off, rem, nxt_buf, cnt_buf, pos, len } => loop {
+            SeenIter::V1Mapped { bytes, nxt_off, cnt_off, rem } => loop {
+                if *rem == 0 {
+                    return None;
+                }
+                let k = le_u32(bytes, *cnt_off);
+                let w = le_u32(bytes, *nxt_off);
+                *nxt_off += 4;
+                *cnt_off += 4;
+                *rem -= 1;
+                if k != 0 {
+                    return Some((w, k));
+                }
+            },
+            SeenIter::V1Small { raw, nxt_off, cnt_off, rem, nxt_buf, cnt_buf, pos, len } => loop {
                 if *pos == *len {
                     if *rem == 0 {
                         return None;
                     }
-                    let take = (*rem).min(64);
+                    let take = (*rem).min(SEEN_SMALL_CHUNK);
                     let bytes = take * 4;
                     raw.read_exact_at(*nxt_off, &mut nxt_buf[..bytes]);
                     raw.read_exact_at(*cnt_off, &mut cnt_buf[..bytes]);
@@ -610,12 +760,68 @@ impl Iterator for SeenIter<'_> {
                     return Some((w, k));
                 }
             },
-            SeenIter::V2 { raw, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem, buf, pos, len } => {
+            SeenIter::V1Chunk { raw, nxt_off, cnt_off, rem, bufs, pos, len } => loop {
                 if *pos == *len {
                     if *rem == 0 {
                         return None;
                     }
-                    let take = (*rem).min(64);
+                    let b = bufs.get_or_insert_with(|| Box::new(SeenV1Buf { nxt: [0u8; SEEN_CHUNK * 4], cnt: [0u8; SEEN_CHUNK * 4] }));
+                    let take = (*rem).min(SEEN_CHUNK);
+                    let bytes = take * 4;
+                    raw.read_exact_at(*nxt_off, &mut b.nxt[..bytes]);
+                    raw.read_exact_at(*cnt_off, &mut b.cnt[..bytes]);
+                    *nxt_off += bytes;
+                    *cnt_off += bytes;
+                    *rem -= take;
+                    *pos = 0;
+                    *len = take;
+                }
+                let b = bufs.as_deref().unwrap();
+                let p = *pos * 4;
+                *pos += 1;
+                let k = u32::from_le_bytes([b.cnt[p], b.cnt[p + 1], b.cnt[p + 2], b.cnt[p + 3]]);
+                if k != 0 {
+                    let w = u32::from_le_bytes([b.nxt[p], b.nxt[p + 1], b.nxt[p + 2], b.nxt[p + 3]]);
+                    return Some((w, k));
+                }
+            },
+            SeenIter::V2Mapped { bytes, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem } => {
+                if *rem == 0 {
+                    return None;
+                }
+                let packed = le_u32(bytes, *edges_off);
+                *edges_off += 4;
+                *rem -= 1;
+                let w = packed & 0x00FF_FFFF;
+                let c_low = (packed >> 24) as u8;
+                if (w as usize) >= *v || c_low == 0 {
+                    io_panic();
+                }
+                let cur_edge = *edge_idx;
+                *edge_idx += 1;
+                let k = if c_low < 255 {
+                    c_low as u32
+                } else {
+                    if *ov_pos >= *n_ov_cnt || le_u32(bytes, *cnt_ov_idx_off + 4 * *ov_pos) as usize != cur_edge {
+                        io_panic();
+                    }
+                    let val = le_u32(bytes, *cnt_ov_val_off + 4 * *ov_pos);
+                    if val < 255 {
+                        io_panic();
+                    }
+                    *ov_pos += 1;
+                    val
+                };
+                Some((w, k))
+            }
+            SeenIter::V2Small {
+                raw, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem, buf, pos, len, ov, ov_buf_pos, ov_buf_len,
+            } => {
+                if *pos == *len {
+                    if *rem == 0 {
+                        return None;
+                    }
+                    let take = (*rem).min(SEEN_SMALL_CHUNK);
                     let bytes = take * 4;
                     raw.read_exact_at(*edges_off, &mut buf[..bytes]);
                     *edges_off += bytes;
@@ -636,15 +842,41 @@ impl Iterator for SeenIter<'_> {
                 let k = if c_low < 255 {
                     c_low as u32
                 } else {
-                    if *ov_pos >= *n_ov_cnt || raw.read_u32_le(*cnt_ov_idx_off + 4 * *ov_pos) as usize != cur_edge {
-                        io_panic();
+                    next_v2_ov(raw, *cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, ov_pos, cur_edge, ov, ov_buf_pos, ov_buf_len)
+                };
+                Some((w, k))
+            }
+            SeenIter::V2Chunk {
+                raw, v, edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, ov_pos, edge_idx, rem, buf, pos, len, ov, ov_buf_pos, ov_buf_len,
+            } => {
+                if *pos == *len {
+                    if *rem == 0 {
+                        return None;
                     }
-                    let val = raw.read_u32_le(*cnt_ov_val_off + 4 * *ov_pos);
-                    if val < 255 {
-                        io_panic();
-                    }
-                    *ov_pos += 1;
-                    val
+                    let b = buf.get_or_insert_with(|| Box::new([0u8; SEEN_CHUNK * 4]));
+                    let take = (*rem).min(SEEN_CHUNK);
+                    let bytes = take * 4;
+                    raw.read_exact_at(*edges_off, &mut b[..bytes]);
+                    *edges_off += bytes;
+                    *rem -= take;
+                    *pos = 0;
+                    *len = take;
+                }
+                let b = buf.as_deref().unwrap();
+                let p = *pos * 4;
+                *pos += 1;
+                let packed = u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]);
+                let w = packed & 0x00FF_FFFF;
+                let c_low = (packed >> 24) as u8;
+                if (w as usize) >= *v || c_low == 0 {
+                    io_panic();
+                }
+                let cur_edge = *edge_idx;
+                *edge_idx += 1;
+                let k = if c_low < 255 {
+                    c_low as u32
+                } else {
+                    next_v2_ov(raw, *cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, ov_pos, cur_edge, ov, ov_buf_pos, ov_buf_len)
                 };
                 Some((w, k))
             }
@@ -657,38 +889,85 @@ impl PlainCtx<'_> {
     pub fn seen(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         let lm = self.lm;
         let rem = self.hi - self.lo;
+        let mapped = lm.raw.block_file().and_then(|bf| bf.mapped_slice()).or_else(|| lm.raw.mem_slice());
         match &lm.layout {
-            LmLayout::V1 { nxt_off, cnt_off, .. } => SeenIter::V1 {
-                raw: &lm.raw,
-                nxt_off: *nxt_off + 4 * self.lo,
-                cnt_off: *cnt_off + 4 * self.lo,
-                rem,
-                nxt_buf: [0u8; 256],
-                cnt_buf: [0u8; 256],
-                pos: 0,
-                len: 0,
-            },
-            LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
+            LmLayout::V1 { nxt_off, cnt_off, .. } => {
+                let nxt_off = *nxt_off + 4 * self.lo;
+                let cnt_off = *cnt_off + 4 * self.lo;
+                if let Some(bytes) = mapped {
+                    SeenIter::V1Mapped { bytes, nxt_off, cnt_off, rem }
+                } else if rem <= SEEN_SMALL_CHUNK {
+                    SeenIter::V1Small {
+                        raw: &lm.raw,
+                        nxt_off,
+                        cnt_off,
+                        rem,
+                        nxt_buf: [0u8; SEEN_SMALL_CHUNK * 4],
+                        cnt_buf: [0u8; SEEN_SMALL_CHUNK * 4],
+                        pos: 0,
+                        len: 0,
+                    }
+                } else {
+                    SeenIter::V1Chunk { raw: &lm.raw, nxt_off, cnt_off, rem, bufs: None, pos: 0, len: 0 }
+                }
+            }
+            LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, cnt_ov_fence, .. } => {
                 let ov_pos = if rem > 0 && *n_ov_cnt > 0 {
-                    match lm.raw.binary_search_u32_le(*cnt_ov_idx_off, *n_ov_cnt, self.lo as u32) {
+                    match lm.raw.binary_search_u32_fenced(*cnt_ov_idx_off, *n_ov_cnt, self.lo as u32, cnt_ov_fence.as_ref()) {
                         Ok(p) | Err(p) => p,
                     }
                 } else {
                     0
                 };
-                SeenIter::V2 {
-                    raw: &lm.raw,
-                    v: lm.v,
-                    edges_off: *edges_off + 4 * self.lo,
-                    cnt_ov_idx_off: *cnt_ov_idx_off,
-                    cnt_ov_val_off: *cnt_ov_val_off,
-                    n_ov_cnt: *n_ov_cnt,
-                    ov_pos,
-                    edge_idx: self.lo,
-                    rem,
-                    buf: [0u8; 256],
-                    pos: 0,
-                    len: 0,
+                let edges_off = *edges_off + 4 * self.lo;
+                if let Some(bytes) = mapped {
+                    SeenIter::V2Mapped {
+                        bytes,
+                        v: lm.v,
+                        edges_off,
+                        cnt_ov_idx_off: *cnt_ov_idx_off,
+                        cnt_ov_val_off: *cnt_ov_val_off,
+                        n_ov_cnt: *n_ov_cnt,
+                        ov_pos,
+                        edge_idx: self.lo,
+                        rem,
+                    }
+                } else if rem <= SEEN_SMALL_CHUNK {
+                    SeenIter::V2Small {
+                        raw: &lm.raw,
+                        v: lm.v,
+                        edges_off,
+                        cnt_ov_idx_off: *cnt_ov_idx_off,
+                        cnt_ov_val_off: *cnt_ov_val_off,
+                        n_ov_cnt: *n_ov_cnt,
+                        ov_pos,
+                        edge_idx: self.lo,
+                        rem,
+                        buf: [0u8; SEEN_SMALL_CHUNK * 4],
+                        pos: 0,
+                        len: 0,
+                        ov: None,
+                        ov_buf_pos: 0,
+                        ov_buf_len: 0,
+                    }
+                } else {
+                    SeenIter::V2Chunk {
+                        raw: &lm.raw,
+                        v: lm.v,
+                        edges_off,
+                        cnt_ov_idx_off: *cnt_ov_idx_off,
+                        cnt_ov_val_off: *cnt_ov_val_off,
+                        n_ov_cnt: *n_ov_cnt,
+                        ov_pos,
+                        edge_idx: self.lo,
+                        rem,
+                        buf: None,
+                        pos: 0,
+                        len: 0,
+                        ov: None,
+                        ov_buf_pos: 0,
+                        ov_buf_len: 0,
+                    }
                 }
             }
         }
@@ -813,6 +1092,52 @@ impl Lm {
         }
     }
 
+    /// Total heap bytes held by this model's 4 KiB fence tables (including any loaded trigram tables).
+    #[cfg(test)]
+    pub(crate) fn fence_heap_bytes(&self) -> usize {
+        let f32 = |x: &Option<FenceU32>| x.as_ref().map_or(0, FenceU32::heap_bytes);
+        let fb = |x: &Option<FenceBytes>| x.as_ref().map_or(0, FenceBytes::heap_bytes);
+        let own = match &self.layout {
+            LmLayout::V1 { vocab_fence, ctx_id_fence, nxt_fence, .. } => {
+                fb(vocab_fence) + f32(ctx_id_fence) + f32(nxt_fence)
+            }
+            LmLayout::V2 { vocab_fence, edges_fence, uni_ov_fence, tot_ov_fence, cnt_ov_fence, hi_idx_fence, .. } => {
+                fb(vocab_fence)
+                    + edges_fence.as_ref().map_or(0, FenceU32Low24::heap_bytes)
+                    + f32(uni_ov_fence)
+                    + f32(tot_ov_fence)
+                    + f32(cnt_ov_fence)
+                    + f32(hi_idx_fence)
+            }
+        };
+        let slot_bytes = |s: &TriSlot| match s {
+            TriSlot::Loaded(Some(t)) => t.fence_heap_bytes(),
+            TriSlot::Deferred { cell, .. } => cell.get().and_then(|r| r.as_ref().ok()).and_then(|o| o.as_ref()).map_or(0, Tri::fence_heap_bytes),
+            TriSlot::Loaded(None) => 0,
+        };
+        own + slot_bytes(&self.tri_formal) + slot_bytes(&self.tri_chat)
+    }
+
+    /// Own fence bytes only (excluding trigram tables), useful for per-model assertions.
+    #[cfg(test)]
+    pub(crate) fn own_fence_heap_bytes(&self) -> usize {
+        let f32 = |x: &Option<FenceU32>| x.as_ref().map_or(0, FenceU32::heap_bytes);
+        let fb = |x: &Option<FenceBytes>| x.as_ref().map_or(0, FenceBytes::heap_bytes);
+        match &self.layout {
+            LmLayout::V1 { vocab_fence, ctx_id_fence, nxt_fence, .. } => {
+                fb(vocab_fence) + f32(ctx_id_fence) + f32(nxt_fence)
+            }
+            LmLayout::V2 { vocab_fence, edges_fence, uni_ov_fence, tot_ov_fence, cnt_ov_fence, hi_idx_fence, .. } => {
+                fb(vocab_fence)
+                    + edges_fence.as_ref().map_or(0, FenceU32Low24::heap_bytes)
+                    + f32(uni_ov_fence)
+                    + f32(tot_ov_fence)
+                    + f32(cnt_ov_fence)
+                    + f32(hi_idx_fence)
+            }
+        }
+    }
+
     /// Whether the two tables are read from index bytes (a mapped file or an image in memory) rather than built.
     #[cfg(test)]
     pub(crate) fn index_is_view(&self) -> bool {
@@ -878,6 +1203,24 @@ impl Lm {
         self.tri_of_profile(profile).map(Tri::is_block_cached)
     }
 
+    /// Per file this `Lm` reads (SPEEDFIRST-FULLMAP §2.2): `Some(true)` a whole-file mapping, `Some(false)` read through `BlockCache`,
+    /// `None` not loaded or in memory.
+    #[cfg(test)]
+    pub(crate) fn file_backings(&self) -> Vec<(&'static str, Option<bool>)> {
+        let idx = match &self.layout {
+            LmLayout::V1 { voff: IdxTab::Mapped { img, .. }, .. } => img.whole_mapped(),
+            _ => None,
+        };
+        vec![
+            ("bigram.sjlm", self.raw.whole_mapped()),
+            ("bigram.sjli", idx),
+            ("classes.sjc", self.classes.as_ref().and_then(|c| c.raw.whole_mapped())),
+            ("kn.sjkn", self.kn.as_ref().and_then(|k| k.raw.whole_mapped())),
+            ("trigram.sjt3", self.tri_of_profile(Profile::Formal).and_then(Tri::whole_mapped)),
+            ("trigram-chat.sjt3", self.tri_of_profile(Profile::Chat).and_then(Tri::whole_mapped)),
+        ]
+    }
+
     /// The model at `path` and the `classes.sjc` beside it (docs/spec/models.md §2.2). A missing or mismatching class
     /// file is an error, never a silent fallback. A `kn.sjkn` beside the model switches the Kneser-Ney term on
     /// (docs/spec/decoder.md §3.3); one that does not match the model is an error too.
@@ -904,23 +1247,29 @@ impl Lm {
     ///
     /// The model's index file is never read here (`load_indexed` and `load_indexed_for_profile` are the entries that read it): a `.sjli` beside the model plays no part.
     pub fn load_opts(path: &Path, classes: bool, kn: bool, tri: &[Profile]) -> Result<Lm, LmError> {
-        Lm::load_full(path, classes, kn, tri, None)
+        Lm::load_full(path, classes, kn, tri, None, AssetMode::MemoryFirst)
     }
 
     /// `load` for the engine's main model, with the word offsets and the back-off weights read in place from the model's index file
     /// (`idx`; docs/spec/models.md §2.4) instead of built on the heap. The parse checks every element of the file against the model; a
     /// file that fails anything is `LmError::Index(kind)`, never the heap tables instead.
     pub fn load_indexed(path: &Path, idx: LmIdxFrom<'_>) -> Result<Lm, LmError> {
-        Lm::load_full(path, true, true, &[Profile::Chat, Profile::Formal], Some(idx))
+        Lm::load_full(path, true, true, &[Profile::Chat, Profile::Formal], Some(idx), AssetMode::MemoryFirst)
+    }
+
+    /// `load_opts` in load mode `mode` (docs/spec/c-abi.md §5.6): with `AssetMode::SpeedFirst` every file it reads is mapped whole for the
+    /// `Lm`'s life (the evaluation CLI's `--asset-mode`, `ColloquialTable::load_mode`). The checks and every value read are the same.
+    pub fn load_opts_mode(path: &Path, classes: bool, kn: bool, tri: &[Profile], mode: AssetMode) -> Result<Lm, LmError> {
+        Lm::load_full(path, classes, kn, tri, None, mode)
     }
 
     /// `load_indexed` of the model alone (no class file, no Kneser-Ney side file, no trigram table): what checks an index file.
     pub(crate) fn load_plain_indexed(path: &Path, idx: LmIdxFrom<'_>) -> Result<Lm, LmError> {
-        Lm::load_full(path, false, false, &[], Some(idx))
+        Lm::load_full(path, false, false, &[], Some(idx), AssetMode::MemoryFirst)
     }
 
-    fn load_full(path: &Path, classes: bool, kn: bool, tri: &[Profile], idx: Option<LmIdxFrom<'_>>) -> Result<Lm, LmError> {
-        let model = staged_or_empty(path)?;
+    fn load_full(path: &Path, classes: bool, kn: bool, tri: &[Profile], idx: Option<LmIdxFrom<'_>>, mode: AssetMode) -> Result<Lm, LmError> {
+        let model = staged_or_empty(path, mode)?;
         // SEC-SJLM2-05: detect SJLM0002 before touching any `.sjli` file.
         // Beside ignores `.sjli` (zero stat/open); explicit File/Image rejects with UnsupportedModel.
         let is_v2 = model.starts_with(MAGIC_V2);
@@ -933,7 +1282,7 @@ impl Lm {
             match idx {
                 None => None,
                 Some(LmIdxFrom::Image(b)) => Some(StagedBytes::Mem(b)),
-                Some(LmIdxFrom::File(f)) => Some(lmidx::open(f, model.len() as u64).map_err(LmError::Index)?),
+                Some(LmIdxFrom::File(f)) => Some(lmidx::open(f, model.len() as u64, mode).map_err(LmError::Index)?),
                 Some(LmIdxFrom::Beside) => {
                     let side = path.with_extension(lmidx::EXT);
                     if side == path {
@@ -942,7 +1291,7 @@ impl Lm {
                         // `symlink_metadata`: only no entry at all means the heap tables (as for the lexicon file).
                         match std::fs::symlink_metadata(&side) {
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                            _ => Some(lmidx::open(&side, model.len() as u64).map_err(LmError::Index)?),
+                            _ => Some(lmidx::open(&side, model.len() as u64, mode).map_err(LmError::Index)?),
                         }
                     }
                 }
@@ -953,7 +1302,7 @@ impl Lm {
         // (e.g. 0-byte model + missing `classes.sjc` -> `LmError::Io`).
         let lm_res = Lm::parse_staged_idx(model, idx);
         let mut lm = if classes {
-            let c = staged_or_empty(&path.with_file_name("classes.sjc"))?;
+            let c = staged_or_empty(&path.with_file_name("classes.sjc"), mode)?;
             let mut lm = lm_res?;
             lm.add_classes_staged(c)?;
             lm
@@ -963,17 +1312,17 @@ impl Lm {
         if kn {
             if let Some(side) = beside(path, "kn.sjkn").map_err(|_| LmError::KnSide)? {
                 // SAFETY: same read-only staging contract as the model and trigram tables; tools/kn_cont.py and install paths replace by rename.
-                let staged = unsafe { StagedBytes::open_staged(&side, None) }.map_err(|_| LmError::KnSide)?;
+                let staged = unsafe { StagedBytes::open_staged_mode(&side, None, mode) }.map_err(|_| LmError::KnSide)?;
                 lm.add_kn_staged(staged)?;
             }
         }
         for &profile in tri {
-            // Validated via TempMapped then switched to BlockFile + BlockCache (docs/spec/decoder.md §3.5). The same "exists" test as `beside`.
+            // Validated via TempMapped then switched to BlockFile + BlockCache (docs/spec/decoder.md §3.5), or speed first kept mapped. The same "exists" test as `beside`.
             if let Some(side) = beside(path, tri_file(profile)).map_err(|_| LmError::TriTable)? {
                 // SAFETY: nothing rewrites this file in place while `TempMapped` is alive. The App's Resources and a user's data/lm are
                 // replaced only by rename (scripts/install-ime.sh, the installer, the Homebrew cask), and tools/build_trigram.py writes a
                 // temp file and renames it onto the target.
-                let staged = unsafe { StagedBytes::open_staged(&side, None) }.map_err(|_| LmError::TriTable)?;
+                let staged = unsafe { StagedBytes::open_staged_mode(&side, None, mode) }.map_err(|_| LmError::TriTable)?;
                 lm.add_tri_staged(profile, staged)?;
             }
         }
@@ -1040,27 +1389,34 @@ impl Lm {
     ///
     /// Retained as a public/test API without `.sjli` index loading; `Engine::load_lm` uses [`Lm::load_indexed_for_profile`].
     pub fn load_for_profile(path: &Path, active: Profile) -> Result<Lm, LmError> {
-        Lm::load_lazy(path, true, true, active, None)
+        Lm::load_lazy(path, true, true, active, None, AssetMode::MemoryFirst)
     }
 
     /// `load_for_profile` with the model's index file read as `load_indexed` reads it (docs/spec/models.md §2.4): the engine's main model.
     pub fn load_indexed_for_profile(path: &Path, idx: LmIdxFrom<'_>, active: Profile) -> Result<Lm, LmError> {
-        Lm::load_lazy(path, true, true, active, Some(idx))
+        Lm::load_indexed_for_profile_mode(path, idx, active, AssetMode::MemoryFirst)
+    }
+
+    /// `load_indexed_for_profile` in load mode `mode` (docs/spec/c-abi.md §5.6): with `AssetMode::SpeedFirst` the model, its index file,
+    /// classes.sjc, kn.sjkn and both trigram tables (the deferred one too, when `ensure_tri` opens it) are mapped whole for the `Lm`'s
+    /// life instead of read through `BlockCache` (SPEEDFIRST-FULLMAP §1.1). The checks and every value read are the same in both modes.
+    pub fn load_indexed_for_profile_mode(path: &Path, idx: LmIdxFrom<'_>, active: Profile, mode: AssetMode) -> Result<Lm, LmError> {
+        Lm::load_lazy(path, true, true, active, Some(idx), mode)
     }
 
     /// `load_opts` for a single active profile with the inactive profile deferred (`TriSlot::Deferred`, zero syscalls/mmap until `ensure_tri`).
     #[cfg(test)]
     pub(crate) fn load_opts_lazy(path: &Path, classes: bool, kn: bool, active: Profile) -> Result<Lm, LmError> {
-        Lm::load_lazy(path, classes, kn, active, None)
+        Lm::load_lazy(path, classes, kn, active, None, AssetMode::MemoryFirst)
     }
 
-    fn load_lazy(path: &Path, classes: bool, kn: bool, active: Profile, idx: Option<LmIdxFrom<'_>>) -> Result<Lm, LmError> {
-        let mut lm = Lm::load_full(path, classes, kn, &[active], idx)?;
+    fn load_lazy(path: &Path, classes: bool, kn: bool, active: Profile, idx: Option<LmIdxFrom<'_>>, mode: AssetMode) -> Result<Lm, LmError> {
+        let mut lm = Lm::load_full(path, classes, kn, &[active], idx, mode)?;
         let other = match active {
             Profile::Chat => Profile::Formal,
             Profile::Formal => Profile::Chat,
         };
-        let slot = TriSlot::Deferred { path: path.with_file_name(tri_file(other)), cell: OnceLock::new() };
+        let slot = TriSlot::Deferred { path: path.with_file_name(tri_file(other)), mode, cell: OnceLock::new() };
         match other {
             Profile::Chat => lm.tri_chat = slot,
             Profile::Formal => lm.tri_formal = slot,
@@ -1078,13 +1434,13 @@ impl Lm {
         };
         match slot {
             TriSlot::Loaded(_) => Ok(()),
-            TriSlot::Deferred { path, cell } => {
+            TriSlot::Deferred { path, mode, cell } => {
                 let res = cell.get_or_init(|| match std::fs::symlink_metadata(path) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                     Err(_) => Err(()),
                     Ok(_) => {
                         // SAFETY: same read-only staging contract as `load_opts` (docs/spec/models.md §2.2).
-                        let staged = unsafe { StagedBytes::open_staged(path, None) }.map_err(|_| ())?;
+                        let staged = unsafe { StagedBytes::open_staged_mode(path, None, *mode) }.map_err(|_| ())?;
                         let tri = Tri::parse_staged(staged, self.v, &self.sha).map_err(|_| ())?;
                         Ok(Some(tri))
                     }
@@ -1258,8 +1614,9 @@ impl Lm {
             }
             return Lm::parse_staged_v2(raw);
         }
+        let build_fences = matches!(raw, StagedBytes::Staged { .. });
         let total_len = raw.len();
-        let (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, sha) = {
+        let (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, vocab_fence, ctx_id_fence, nxt_fence, sha) = {
             let b: &[u8] = &raw;
             let idx_b: Option<&[u8]> = idx.as_deref();
             let mut r = Rd(b);
@@ -1311,8 +1668,23 @@ impl Lm {
                 _ => built_voff[i],
             };
             let word = |i: usize| &b[voff_at_i(i) as usize + 2..voff_at_i(i + 1) as usize];
-            if word(0) != b"<s>" || word(1) != b"</s>" || (3..v).any(|i| word(i - 1) >= word(i)) {
+            if word(0) != b"<s>" || word(1) != b"</s>" {
                 return Err(LmError::Format);
+            }
+            let mut vocab_fb = build_fences.then(|| FenceBytesBuilder::new(0, 0));
+            if let Some(fb) = &mut vocab_fb {
+                if v > 2 {
+                    fb.push(2, voff_at_i(2) as usize + 2, word(2));
+                }
+            }
+            for i in 3..v {
+                let wi = word(i);
+                if word(i - 1) >= wi {
+                    return Err(LmError::Format);
+                }
+                if let Some(fb) = &mut vocab_fb {
+                    fb.push(i, voff_at_i(i) as usize + 2, wi);
+                }
             }
             r.take(v.checked_mul(8).ok_or(LmError::Format)?)?;
             let c = r.u32()? as usize;
@@ -1344,6 +1716,8 @@ impl Lm {
             if off_at(0) != 0 || off_at(c) as usize != e {
                 return Err(LmError::Format);
             }
+            let mut ctx_id_fb = build_fences.then(|| FenceU32Builder::new(ctx_id_off, 4));
+            let mut nxt_fb = build_fences.then(|| FenceU32Builder::new(nxt_off, 4));
             let mut built_back = Vec::with_capacity(if back_at.is_some() { 0 } else { c });
             for i in 0..c {
                 let cid = ctx_id_at(i);
@@ -1353,12 +1727,18 @@ impl Lm {
                 if cid >= vmax || (i > 0 && ctx_id_at(i - 1) >= cid) || tot == 0 || lo > hi || hi > e {
                     return Err(LmError::Format);
                 }
+                if let Some(fb) = &mut ctx_id_fb {
+                    fb.push(i, cid);
+                }
                 // back(v): sum (count - D) in file order, then divide once.
                 let mut kept_sum = 0.0f64;
                 for j in lo..hi {
                     let w = nxt_at(j);
                     if w >= vmax || (j > lo && nxt_at(j - 1) >= w) {
                         return Err(LmError::Format);
+                    }
+                    if let Some(fb) = &mut nxt_fb {
+                        fb.push(j, w);
                     }
                     kept_sum += cnt_at(j) as f64 - d;
                 }
@@ -1374,7 +1754,10 @@ impl Lm {
                 Some(h) => h.iter().map(|byte| format!("{byte:02x}")).collect(),
                 None => crate::eval::sha256_hex(b),
             };
-            (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, sha)
+            let vocab_fence = vocab_fb.and_then(FenceBytesBuilder::finish);
+            let ctx_id_fence = ctx_id_fb.and_then(|fb| fb.finish(c));
+            let nxt_fence = nxt_fb.and_then(|fb| fb.finish(e));
+            (v, n, eos_total, d, built_voff, voff_at, uni_off, ctx_id_off, ctx_tot_off, off_off, c, nxt_off, cnt_off, e, built_back, back_at, vocab_fence, ctx_id_fence, nxt_fence, sha)
         };
         let cached_idx = idx.map(|x| Arc::new(x.into_cached()));
         let voff = match (&cached_idx, voff_at) {
@@ -1402,6 +1785,9 @@ impl Lm {
                 nxt_off,
                 cnt_off,
                 ctx_back,
+                vocab_fence,
+                ctx_id_fence,
+                nxt_fence,
             },
             classes: None,
             sha,
@@ -1416,6 +1802,7 @@ impl Lm {
     /// packed 4-byte edges, overflow tables, and bit-exact `hi_back` (`deg >= 16`) on `&TempMapped` before hashing
     /// and switching to `BlockFile` + 4 KiB `BlockCache`.
     fn parse_staged_v2(raw: StagedBytes) -> Result<Lm, LmError> {
+        let build_fences = matches!(raw, StagedBytes::Staged { .. });
         let (v, c, e_total, n, eos_total, d, layout, sha) = {
             let b: &[u8] = &raw;
             if b.len() < HEADER_V2_LEN || &b[..8] != MAGIC_V2 {
@@ -1519,6 +1906,7 @@ impl Lm {
             if le_u32(b, voff_off) != 0 || le_u32(b, voff_off + 4 * v) as usize != vocab_bytes {
                 return Err(LmError::Format);
             }
+            let mut vocab_fb = build_fences.then(|| FenceBytesBuilder::new(0, 0));
             let mut prev_word: Option<&[u8]> = None;
             for i in 0..v {
                 let s = le_u32(b, voff_off + 4 * i) as usize;
@@ -1550,6 +1938,9 @@ impl Lm {
                                 return Err(LmError::Format);
                             }
                         }
+                        if let Some(fb) = &mut vocab_fb {
+                            fb.push(i, vocab_off + s, wb);
+                        }
                         prev_word = Some(wb);
                     }
                 }
@@ -1559,6 +1950,7 @@ impl Lm {
             if b[uni_low_off] != 0 || b[uni_low_off + 1] != 0 {
                 return Err(LmError::Format);
             }
+            let mut uni_ov_fb = build_fences.then(|| FenceU32Builder::new(uni_ov_idx_off, 4));
             let mut p_uni = 0usize;
             for v_id in 0..v {
                 if b[uni_low_off + v_id] == 255 {
@@ -1567,6 +1959,9 @@ impl Lm {
                     }
                     if le_u64(b, uni_ov_val_off + 8 * p_uni) < 255 {
                         return Err(LmError::Format);
+                    }
+                    if let Some(fb) = &mut uni_ov_fb {
+                        fb.push(p_uni, v_id as u32);
                     }
                     p_uni += 1;
                 }
@@ -1582,6 +1977,10 @@ impl Lm {
             if le_u32(b, ctx_off_off + 4) != le_u32(b, ctx_off_off + 8) {
                 return Err(LmError::Format);
             }
+            let mut tot_ov_fb = build_fences.then(|| FenceU32Builder::new(tot_ov_idx_off, 4));
+            let mut edges_fb = build_fences.then(|| FenceU32Low24Builder::new(edges_off));
+            let mut cnt_ov_fb = build_fences.then(|| FenceU32Builder::new(cnt_ov_idx_off, 4));
+            let mut hi_idx_fb = build_fences.then(|| FenceU32Builder::new(hi_idx_off, 4));
             let mut seen_c = 0usize;
             let mut p_tot = 0usize;
             let mut p_cnt = 0usize;
@@ -1613,6 +2012,9 @@ impl Lm {
                     if val < 255 {
                         return Err(LmError::Format);
                     }
+                    if let Some(fb) = &mut tot_ov_fb {
+                        fb.push(p_tot, v_id as u32);
+                    }
                     p_tot += 1;
                     val
                 } else {
@@ -1629,6 +2031,9 @@ impl Lm {
                     if w_id as usize >= v || (e_idx > lo && w_id <= prev_w) || c_low == 0 {
                         return Err(LmError::Format);
                     }
+                    if let Some(fb) = &mut edges_fb {
+                        fb.push(e_idx, packed);
+                    }
                     prev_w = w_id;
                     let cnt = if c_low == 255 {
                         if p_cnt >= n_ov_cnt || le_u32(b, cnt_ov_idx_off + 4 * p_cnt) as usize != e_idx {
@@ -1637,6 +2042,9 @@ impl Lm {
                         let val = le_u32(b, cnt_ov_val_off + 4 * p_cnt);
                         if val < 255 {
                             return Err(LmError::Format);
+                        }
+                        if let Some(fb) = &mut cnt_ov_fb {
+                            fb.push(p_cnt, e_idx as u32);
                         }
                         p_cnt += 1;
                         val
@@ -1662,6 +2070,9 @@ impl Lm {
                     let got_back = le_f64(b, hi_back_off + 8 * p_hi);
                     if got_back.to_bits() != back.to_bits() {
                         return Err(LmError::Format);
+                    }
+                    if let Some(fb) = &mut hi_idx_fb {
+                        fb.push(p_hi, v_id as u32);
                     }
                     p_hi += 1;
                 }
@@ -1692,6 +2103,12 @@ impl Lm {
                 hi_idx_off,
                 hi_back_off,
                 n_hi_back,
+                vocab_fence: vocab_fb.and_then(FenceBytesBuilder::finish),
+                edges_fence: edges_fb.and_then(|fb| fb.finish(e_total)),
+                uni_ov_fence: uni_ov_fb.and_then(|fb| fb.finish(n_ov_uni)),
+                tot_ov_fence: tot_ov_fb.and_then(|fb| fb.finish(n_ov_tot)),
+                cnt_ov_fence: cnt_ov_fb.and_then(|fb| fb.finish(n_ov_cnt)),
+                hi_idx_fence: hi_idx_fb.and_then(|fb| fb.finish(n_hi_back)),
             };
             (v, c, e_total, n, eos_total, d, layout, sha)
         };
@@ -1725,7 +2142,15 @@ impl Lm {
     }
 
     #[inline]
-    fn v2_resolve_cnt(&self, cnt_ov_idx_off: usize, cnt_ov_val_off: usize, n_ov_cnt: usize, edge_idx: usize, c_low: u8) -> u32 {
+    fn v2_resolve_cnt(
+        &self,
+        cnt_ov_idx_off: usize,
+        cnt_ov_val_off: usize,
+        n_ov_cnt: usize,
+        cnt_ov_fence: Option<&FenceU32>,
+        edge_idx: usize,
+        c_low: u8,
+    ) -> u32 {
         if c_low == 0 {
             io_panic();
         }
@@ -1734,7 +2159,7 @@ impl Lm {
         } else {
             let pos = self
                 .raw
-                .binary_search_u32_le(cnt_ov_idx_off, n_ov_cnt, edge_idx as u32)
+                .binary_search_u32_fenced(cnt_ov_idx_off, n_ov_cnt, edge_idx as u32, cnt_ov_fence)
                 .unwrap_or_else(|_| io_panic());
             let val = self.raw.read_u32_le(cnt_ov_val_off + 4 * pos);
             if val < 255 {
@@ -1748,7 +2173,7 @@ impl Lm {
     fn uni(&self, i: usize) -> u64 {
         match &self.layout {
             LmLayout::V1 { uni_off, .. } => self.raw.read_u64_le(*uni_off + 8 * i),
-            LmLayout::V2 { uni_low_off, uni_ov_idx_off, uni_ov_val_off, n_ov_uni, .. } => {
+            LmLayout::V2 { uni_low_off, uni_ov_idx_off, uni_ov_val_off, n_ov_uni, uni_ov_fence, .. } => {
                 if i >= self.v {
                     io_panic();
                 }
@@ -1758,7 +2183,7 @@ impl Lm {
                 } else {
                     let pos = self
                         .raw
-                        .binary_search_u32_le(*uni_ov_idx_off, *n_ov_uni, i as u32)
+                        .binary_search_u32_fenced(*uni_ov_idx_off, *n_ov_uni, i as u32, uni_ov_fence.as_ref())
                         .unwrap_or_else(|_| io_panic());
                     let val = self.raw.read_u64_le(*uni_ov_val_off + 8 * pos);
                     if val < 255 {
@@ -1784,6 +2209,27 @@ impl Lm {
         }
     }
 
+    #[inline]
+    fn cmp_vocab_with_page_buf(&self, vbuf: &[u8], page_start: usize, s: usize, e: usize, wb: &[u8]) -> std::cmp::Ordering {
+        let page_end = page_start + vbuf.len();
+        if s >= page_start && e <= page_end {
+            return vbuf[s - page_start..e - page_start].cmp(wb);
+        }
+        if s >= page_start && s < page_end && e > page_end {
+            let head = &vbuf[s - page_start..];
+            let cmp_head = head.len().min(wb.len());
+            let ord = head[..cmp_head].cmp(&wb[..cmp_head]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            if wb.len() <= head.len() {
+                return std::cmp::Ordering::Greater;
+            }
+            return self.raw.cmp_bytes_at(page_end, e - page_end, &wb[head.len()..]);
+        }
+        self.raw.cmp_bytes_at(s, e - s, wb)
+    }
+
     /// Vocabulary id; ids 0 and 1 are the sentence markers, the rest are sorted by UTF-8 bytes.
     pub fn word_id(&self, w: &str) -> Option<u32> {
         match w {
@@ -1794,7 +2240,71 @@ impl Lm {
         let wb = w.as_bytes();
         let (mut lo, mut hi) = (2usize, self.v);
         match &self.layout {
-            LmLayout::V1 { voff, .. } => {
+            LmLayout::V1 { voff, uni_off, vocab_fence, .. } => {
+                if let (Some(fence), Some(raw_bf)) = (vocab_fence.as_ref(), self.raw.block_file()) {
+                    let page = match fence.narrow(lo, hi, wb) {
+                        Ok(idx) => return Some(idx as u32),
+                        Err((l, h, p)) => {
+                            lo = l;
+                            hi = h;
+                            p
+                        }
+                    };
+                    if lo >= hi {
+                        return None;
+                    }
+                    if let Some(page) = page {
+                        let page_start = (page as usize) << 12;
+                        let page_end = (page_start + 4096).min(*uni_off);
+                        let mut vbuf = [0u8; 4096];
+                        let nbytes = page_end.saturating_sub(page_start);
+                        raw_bf.read_exact_at(page_start, &mut vbuf[..nbytes]);
+                        let vslice = &vbuf[..nbytes];
+                        if let IdxTab::Mapped { img, off } = voff {
+                            if let Some(voff_bf) = img.block_file() {
+                                let mut used_two = false;
+                                while lo < hi {
+                                    let res = voff_bf
+                                        .search_vocab_with_voff_block(*off, raw_bf.len(), lo, hi, vslice, page_start, 0, 2, wb)
+                                        .or_else(|| {
+                                            if !used_two {
+                                                used_two = true;
+                                                voff_bf.search_vocab_with_voff_two_blocks(*off, raw_bf.len(), lo, hi, vslice, page_start, 0, 2, wb)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                    match res {
+                                        Some((VocabSearchStep::Found(mid), _, _)) => return Some(mid as u32),
+                                        Some((VocabSearchStep::NotFound, _, _)) => return None,
+                                        Some((VocabSearchStep::Straddle { mid, start, end }, l, h)) => {
+                                            lo = l;
+                                            hi = h;
+                                            match self.cmp_vocab_with_page_buf(vslice, page_start, start, end, wb) {
+                                                std::cmp::Ordering::Less => lo = mid + 1,
+                                                std::cmp::Ordering::Greater => hi = mid,
+                                                std::cmp::Ordering::Equal => return Some(mid as u32),
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let (v0, v1) = voff.get_pair(mid);
+                            let start = v0 as usize + 2;
+                            let end = v1 as usize;
+                            match self.cmp_vocab_with_page_buf(vslice, page_start, start, end, wb) {
+                                std::cmp::Ordering::Less => lo = mid + 1,
+                                std::cmp::Ordering::Greater => hi = mid,
+                                std::cmp::Ordering::Equal => return Some(mid as u32),
+                            }
+                        }
+                        return None;
+                    }
+                }
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
                     let (v0, v1) = voff.get_pair(mid);
@@ -1807,7 +2317,66 @@ impl Lm {
                     }
                 }
             }
-            LmLayout::V2 { voff_off, vocab_off, vocab_bytes, .. } => {
+            LmLayout::V2 { voff_off, vocab_off, vocab_bytes, vocab_fence, .. } => {
+                if let (Some(fence), Some(raw_bf)) = (vocab_fence.as_ref(), self.raw.block_file()) {
+                    let page = match fence.narrow(lo, hi, wb) {
+                        Ok(idx) => return Some(idx as u32),
+                        Err((l, h, p)) => {
+                            lo = l;
+                            hi = h;
+                            p
+                        }
+                    };
+                    if lo >= hi {
+                        return None;
+                    }
+                    if let Some(page) = page {
+                        let page_start = (page as usize) << 12;
+                        let vocab_end = vocab_off.saturating_add(*vocab_bytes);
+                        let page_end = (page_start + 4096).min(vocab_end);
+                        let mut vbuf = [0u8; 4096];
+                        let nbytes = page_end.saturating_sub(page_start);
+                        raw_bf.read_exact_at(page_start, &mut vbuf[..nbytes]);
+                        let vslice = &vbuf[..nbytes];
+                        let mut used_two = false;
+                        while lo < hi {
+                            let res = raw_bf
+                                .search_vocab_with_voff_block(*voff_off, raw_bf.len(), lo, hi, vslice, page_start, *vocab_off, 0, wb)
+                                .or_else(|| {
+                                    if !used_two {
+                                        used_two = true;
+                                        raw_bf.search_vocab_with_voff_two_blocks(*voff_off, raw_bf.len(), lo, hi, vslice, page_start, *vocab_off, 0, wb)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            match res {
+                                Some((VocabSearchStep::Found(mid), _, _)) => return Some(mid as u32),
+                                Some((VocabSearchStep::NotFound, _, _)) => return None,
+                                Some((VocabSearchStep::Straddle { mid, start, end }, l, h)) => {
+                                    lo = l;
+                                    hi = h;
+                                    match self.cmp_vocab_with_page_buf(vslice, page_start, start, end, wb) {
+                                        std::cmp::Ordering::Less => lo = mid + 1,
+                                        std::cmp::Ordering::Greater => hi = mid,
+                                        std::cmp::Ordering::Equal => return Some(mid as u32),
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let (start, len) = self.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, mid);
+                            match self.cmp_vocab_with_page_buf(vslice, page_start, start, start + len, wb) {
+                                std::cmp::Ordering::Less => lo = mid + 1,
+                                std::cmp::Ordering::Greater => hi = mid,
+                                std::cmp::Ordering::Equal => return Some(mid as u32),
+                            }
+                        }
+                        return None;
+                    }
+                }
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
                     let (start, len) = self.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, mid);
@@ -1827,13 +2396,13 @@ impl Lm {
     /// word at or above every word before it has its id at or after where the walk stands. A word below an earlier one, or a sentence
     /// marker, is looked up by `word_id` itself.
     #[cfg(test)]
-    pub(crate) fn word_ids<'a>(&self, words: impl Iterator<Item = &'a str>) -> Vec<u32> {
+    pub(crate) fn word_ids<W: std::borrow::Borrow<str>>(&self, words: impl Iterator<Item = W>) -> Vec<u32> {
         self.word_ids_iter(words).collect()
     }
 
     #[cfg(test)]
-    pub(crate) fn word_ids_iter<'s, 'a, I: Iterator<Item = &'a str>>(&'s self, words: I) -> WordIds<'s, 'a, I> {
-        WordIds { lm: self, words, j: 2, top: b"", buf: Vec::new(), buf_off: 0, buf_len: 0 }
+    pub(crate) fn word_ids_iter<'s, W: std::borrow::Borrow<str>, I: Iterator<Item = W>>(&'s self, words: I) -> WordIds<'s, I> {
+        WordIds { lm: self, words, j: 2, top: Vec::new(), buf: Vec::new(), buf_off: 0, buf_len: 0 }
     }
 
     fn ctx_of(&self, id: Option<u32>) -> Ctx {
@@ -1844,8 +2413,8 @@ impl Lm {
             _ => NO_CLASS,
         };
         match &self.layout {
-            LmLayout::V1 { ctx_id_off, ctx_tot_off, off_off, ctx_back, .. } => {
-                let idx = id.and_then(|id| self.raw.binary_search_u32_le(*ctx_id_off, self.c, id).ok());
+            LmLayout::V1 { ctx_id_off, ctx_tot_off, off_off, ctx_back, ctx_id_fence, .. } => {
+                let idx = id.and_then(|id| self.raw.binary_search_u32_fenced(*ctx_id_off, self.c, id, ctx_id_fence.as_ref()).ok());
                 let (lo, hi, tot, back_bits) = match idx {
                     Some(i) => {
                         let pair = self.raw.read_u64_le(*off_off + 4 * i);
@@ -1871,6 +2440,9 @@ impl Lm {
                 hi_idx_off,
                 hi_back_off,
                 n_hi_back,
+                tot_ov_fence,
+                cnt_ov_fence,
+                hi_idx_fence,
                 ..
             } => {
                 let Some(v) = id else {
@@ -1896,7 +2468,7 @@ impl Lm {
                 } else {
                     let pos = self
                         .raw
-                        .binary_search_u32_le(*tot_ov_idx_off, *n_ov_tot, v)
+                        .binary_search_u32_fenced(*tot_ov_idx_off, *n_ov_tot, v, tot_ov_fence.as_ref())
                         .unwrap_or_else(|_| io_panic());
                     let val = self.raw.read_u64_le(*tot_ov_val_off + 8 * pos);
                     if val < 255 {
@@ -1912,14 +2484,14 @@ impl Lm {
                     let mut kept_sum = 0.0f64;
                     for (rel, chunk) in buf[..bytes].chunks_exact(4).enumerate() {
                         let c_low = chunk[3];
-                        let cnt = self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, lo + rel, c_low);
+                        let cnt = self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, cnt_ov_fence.as_ref(), lo + rel, c_low);
                         kept_sum += (cnt as f64) - self.d;
                     }
                     1.0 - kept_sum / (tot as f64)
                 } else {
                     let pos = self
                         .raw
-                        .binary_search_u32_le(*hi_idx_off, *n_hi_back, v)
+                        .binary_search_u32_fenced(*hi_idx_off, *n_hi_back, v, hi_idx_fence.as_ref())
                         .unwrap_or_else(|_| io_panic());
                     self.raw.read_f64_le(*hi_back_off + 8 * pos)
                 };
@@ -1939,14 +2511,14 @@ impl Lm {
             return false;
         }
         match &self.layout {
-            LmLayout::V1 { nxt_off, cnt_off, .. } => {
+            LmLayout::V1 { nxt_off, cnt_off, nxt_fence, .. } => {
                 self.raw
-                    .binary_search_u32_le(*nxt_off + 4 * ctx.lo, ctx.hi - ctx.lo, w)
+                    .binary_search_u32_subrange_fenced(*nxt_off, ctx.lo, ctx.hi, w, nxt_fence.as_ref())
                     .is_ok_and(|j| self.raw.read_u32_le(*cnt_off + 4 * (ctx.lo + j)) != 0)
             }
-            LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
-                match self.raw.binary_search_u32_low24_le(*edges_off + 4 * ctx.lo, ctx.hi - ctx.lo, w) {
-                    Ok((j, c_low)) => self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, ctx.lo + j, c_low) != 0,
+            LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, edges_fence, cnt_ov_fence, .. } => {
+                match self.raw.binary_search_u32_low24_subrange_fenced(*edges_off, ctx.lo, ctx.hi, w, edges_fence.as_ref()) {
+                    Ok((j, c_low)) => self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, cnt_ov_fence.as_ref(), ctx.lo + j, c_low) != 0,
                     Err(_) => false,
                 }
             }
@@ -1988,8 +2560,8 @@ impl Lm {
         if ctx.lo < ctx.hi {
             if let Some(w) = w {
                 match &self.layout {
-                    LmLayout::V1 { nxt_off, cnt_off, .. } => {
-                        if let Ok(j) = self.raw.binary_search_u32_le(*nxt_off + 4 * ctx.lo, ctx.hi - ctx.lo, w) {
+                    LmLayout::V1 { nxt_off, cnt_off, nxt_fence, .. } => {
+                        if let Ok(j) = self.raw.binary_search_u32_subrange_fenced(*nxt_off, ctx.lo, ctx.hi, w, nxt_fence.as_ref()) {
                             seen = true;
                             let k = self.raw.read_u32_le(*cnt_off + 4 * (ctx.lo + j));
                             if k != 0 {
@@ -1997,9 +2569,9 @@ impl Lm {
                             }
                         }
                     }
-                    LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
-                        if let Ok((j, c_low)) = self.raw.binary_search_u32_low24_le(*edges_off + 4 * ctx.lo, ctx.hi - ctx.lo, w) {
-                            let k = self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, ctx.lo + j, c_low);
+                    LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, edges_fence, cnt_ov_fence, .. } => {
+                        if let Ok((j, c_low)) = self.raw.binary_search_u32_low24_subrange_fenced(*edges_off, ctx.lo, ctx.hi, w, edges_fence.as_ref()) {
+                            let k = self.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, cnt_ov_fence.as_ref(), ctx.lo + j, c_low);
                             return (true, (k as f64 - self.d) / (ctx.tot as f64) + back * pb);
                         }
                     }
@@ -2173,8 +2745,26 @@ impl Lm {
     pub fn successor_ids(&self, v: &str) -> Successors<'_> {
         let ctx = self.ctx_of(self.word_id(v));
         match &self.layout {
-            LmLayout::V1 { nxt_off, .. } => Successors { raw: &self.raw, off: *nxt_off + 4 * ctx.lo, len: ctx.hi - ctx.lo, low24: false },
-            LmLayout::V2 { edges_off, .. } => Successors { raw: &self.raw, off: *edges_off + 4 * ctx.lo, len: ctx.hi - ctx.lo, low24: true },
+            LmLayout::V1 { nxt_off, nxt_fence, .. } => Successors {
+                raw: &self.raw,
+                off: *nxt_off + 4 * ctx.lo,
+                len: ctx.hi - ctx.lo,
+                low24: false,
+                fence: match nxt_fence.as_ref() {
+                    Some(f) => SuccFence::U32 { fence: f, base_off: *nxt_off, sub_lo: ctx.lo },
+                    None => SuccFence::None,
+                },
+            },
+            LmLayout::V2 { edges_off, edges_fence, .. } => Successors {
+                raw: &self.raw,
+                off: *edges_off + 4 * ctx.lo,
+                len: ctx.hi - ctx.lo,
+                low24: true,
+                fence: match edges_fence.as_ref() {
+                    Some(f) => SuccFence::Low24 { fence: f, base_off: *edges_off, sub_lo: ctx.lo },
+                    None => SuccFence::None,
+                },
+            },
         }
     }
 
@@ -2237,7 +2827,7 @@ impl Lm {
         let (succ, succ_cnt) = if deg > 0 && deg <= MAX_SUCC_MAT {
             match &self.layout {
                 LmLayout::V1 { nxt_off, cnt_off, .. } => (Some(read_u32_vec(*nxt_off)), Some(read_u32_vec(*cnt_off))),
-                LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
+                LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, cnt_ov_fence, .. } => {
                     let mut succ = Vec::with_capacity(deg);
                     let mut succ_cnt = Vec::with_capacity(deg);
                     let use_direct = deg > 256 && self.raw.block_file().is_some();
@@ -2266,7 +2856,7 @@ impl Lm {
                                         if *n_ov_cnt == 0 {
                                             io_panic();
                                         }
-                                        match self.raw.binary_search_u32_le(*cnt_ov_idx_off, *n_ov_cnt, (start_edge + rel) as u32) {
+                                        match self.raw.binary_search_u32_fenced(*cnt_ov_idx_off, *n_ov_cnt, (start_edge + rel) as u32, cnt_ov_fence.as_ref()) {
                                             Ok(p) => p,
                                             Err(_) => io_panic(),
                                         }
@@ -2364,6 +2954,10 @@ impl Lm {
                 return Some(SliceOrTemp::Borrowed(s));
             }
             let bf = m.block_file()?;
+            // Speed first: the file is already mapped whole for the `Lm`'s life.
+            if let Some(s) = bf.mapped_slice() {
+                return Some(SliceOrTemp::Borrowed(s));
+            }
             // SAFETY: `bf` holds the exact validated regular immutable file opened at load time under
             // the caller's no-in-place-mutation contract; `TempMapped` is `!Send + !Sync` and drops
             // before startup returns.
@@ -2537,8 +3131,8 @@ impl<'a> LmStartupView<'a> {
         }
     }
 
-    pub(crate) fn word_ids_iter<'s, 'w, I: Iterator<Item = &'w str>>(&'s self, words: I) -> StartupWordIds<'s, 'a, 'w, I> {
-        StartupWordIds { sv: self, words, j: 2, top: b"" }
+    pub(crate) fn word_ids_iter<'s, W: std::borrow::Borrow<str>, I: Iterator<Item = W>>(&'s self, words: I) -> StartupWordIds<'s, 'a, I> {
+        StartupWordIds { sv: self, words, j: 2, top: Vec::new() }
     }
 
     #[inline]
@@ -2573,23 +3167,25 @@ impl<'a> LmStartupView<'a> {
     }
 }
 
-pub(crate) struct StartupWordIds<'s, 'a, 'w, I> {
+pub(crate) struct StartupWordIds<'s, 'a, I> {
     sv: &'s LmStartupView<'a>,
     words: I,
     j: usize,
-    top: &'w [u8],
+    top: Vec<u8>,
 }
 
-impl<'s, 'a, 'w, I: Iterator<Item = &'w str>> Iterator for StartupWordIds<'s, 'a, 'w, I> {
+impl<'s, 'a, W: std::borrow::Borrow<str>, I: Iterator<Item = W>> Iterator for StartupWordIds<'s, 'a, I> {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
         let w = self.words.next()?;
-        let wb = w.as_bytes();
-        if wb < self.top || w == "<s>" || w == "</s>" {
-            return Some(self.sv.word_id(w).unwrap_or(u32::MAX));
+        let ws = w.borrow();
+        let wb = ws.as_bytes();
+        if wb < self.top.as_slice() || ws == "<s>" || ws == "</s>" {
+            return Some(self.sv.word_id(ws).unwrap_or(u32::MAX));
         }
-        self.top = wb;
+        self.top.clear();
+        self.top.extend_from_slice(wb);
         if self.j >= self.sv.lm.v {
             return Some(u32::MAX);
         }
@@ -2642,8 +3238,8 @@ impl PredCtx {
         match &self.succ {
             Some(s) => s.binary_search(&w).ok(),
             None => match &lm.layout {
-                LmLayout::V1 { nxt_off, .. } => lm.raw.binary_search_u32_le(*nxt_off + 4 * self.ctx.lo, self.ctx.hi - self.ctx.lo, w).ok(),
-                LmLayout::V2 { edges_off, .. } => lm.raw.binary_search_u32_low24_le(*edges_off + 4 * self.ctx.lo, self.ctx.hi - self.ctx.lo, w).ok().map(|(j, _)| j),
+                LmLayout::V1 { nxt_off, nxt_fence, .. } => lm.raw.binary_search_u32_subrange_fenced(*nxt_off, self.ctx.lo, self.ctx.hi, w, nxt_fence.as_ref()).ok(),
+                LmLayout::V2 { edges_off, edges_fence, .. } => lm.raw.binary_search_u32_low24_subrange_fenced(*edges_off, self.ctx.lo, self.ctx.hi, w, edges_fence.as_ref()).ok().map(|(j, _)| j),
             },
         }
     }
@@ -2657,10 +3253,10 @@ impl PredCtx {
                 Some(sc) => sc[j],
                 None => match &lm.layout {
                     LmLayout::V1 { cnt_off, .. } => lm.raw.read_u32_le(*cnt_off + 4 * (self.ctx.lo + j)),
-                    LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, .. } => {
+                    LmLayout::V2 { edges_off, cnt_ov_idx_off, cnt_ov_val_off, n_ov_cnt, cnt_ov_fence, .. } => {
                         let edge_idx = self.ctx.lo + j;
                         let c_low = lm.raw.read_u8(*edges_off + 4 * edge_idx + 3);
-                        lm.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, edge_idx, c_low)
+                        lm.v2_resolve_cnt(*cnt_ov_idx_off, *cnt_ov_val_off, *n_ov_cnt, cnt_ov_fence.as_ref(), edge_idx, c_low)
                     }
                 },
             };
@@ -2751,13 +3347,14 @@ impl Demote {
     /// The table's rows as entry positions: `(position, delta)` sorted by position, a specific reading overriding `*`, and per row whether it
     /// named an entry. Only one part of the lexicon is looked at: the positions `scan` (for `*` rows) and the readings whose entries are the
     /// layer's (`layer` true) or the core's (false). `word_at` gives the word at a position of that part.
-    fn resolve<'w>(&self, base: &Lexicon, word_at: impl Fn(usize) -> &'w str, scan: std::ops::Range<usize>, layer: bool) -> (Vec<(usize, f64)>, Vec<bool>) {
+    fn resolve<W: std::borrow::Borrow<str>>(&self, base: &crate::LexStartupView<'_>, word_at: impl Fn(usize) -> W, scan: std::ops::Range<usize>, layer: bool) -> (Vec<(usize, f64)>, Vec<bool>) {
         let mut at: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
         let mut found = vec![false; self.rows.len()];
         let stars: HashMap<&str, (usize, f64)> = self.rows.iter().enumerate().filter(|(_, (r, _, _))| r == "*").map(|(i, (_, w, d))| (w.as_str(), (i, *d))).collect();
         if !stars.is_empty() {
             for p in scan {
-                if let Some(&(i, d)) = stars.get(word_at(p)) {
+                let w = word_at(p);
+                if let Some(&(i, d)) = stars.get(w.borrow()) {
                     at.insert(p, d);
                     found[i] = true;
                 }
@@ -2765,12 +3362,12 @@ impl Demote {
         }
         for (i, (reading, word, d)) in self.rows.iter().enumerate().filter(|(_, (r, _, _))| r != "*") {
             let syls: Vec<String> = reading.split('-').map(str::to_string).collect();
-            let Some(r) = base.find(&base.ids(&syls)) else { continue };
-            if base.in_layer(r) != layer {
+            let Some(r) = base.find(&base.lex().ids(&syls)) else { continue };
+            if base.lex().in_layer(r) != layer {
                 continue;
             }
             for p in base.range(r) {
-                if word_at(p) == word {
+                if word_at(p).borrow() == word {
                     at.insert(p, *d);
                     found[i] = true;
                 }
@@ -2816,6 +3413,8 @@ pub struct CappedCore {
     curated_bits: Vec<u64>,
     /// Curated words with no core word index (`colloq_ranges` only). Excluded from `cap_bits_sha256`.
     curated_extra: HashSet<String>,
+    /// The readings the zhuyin prediction list leaves out (`PredExcl`), shared with every `predict::Index` built over this core.
+    pred_excl: Arc<PredExcl>,
     built_for: (u64, usize, usize),
 }
 
@@ -2867,8 +3466,20 @@ impl CappedEnts {
             }
         }
     }
+    pub(crate) fn temp_map(&self) -> Option<crate::mmap::TempMapped> {
+        match self {
+            CappedEnts::Built(_) => None,
+            CappedEnts::Mapped { image, .. } => image.temp_map(),
+        }
+    }
     /// The entries at the positions `range`, in order.
+    #[cfg(test)]
     pub(crate) fn to_vec(&self, range: std::ops::Range<usize>) -> Vec<crate::Ent> {
+        self.to_vec_with_map(range, None)
+    }
+
+    /// The entries at the positions `range`, in order, using a transient `TempMapped` when supplied.
+    pub(crate) fn to_vec_with_map(&self, range: std::ops::Range<usize>, tmp: Option<&crate::mmap::TempMapped>) -> Vec<crate::Ent> {
         match self {
             CappedEnts::Built(v) => v[range].to_vec(),
             CappedEnts::Mapped { image, off, n } => {
@@ -2877,8 +3488,16 @@ impl CappedEnts {
                 if count == 0 {
                     return Vec::new();
                 }
+                let start = off + range.start * CAPPED_ENT_BYTES;
+                let end = start + count * CAPPED_ENT_BYTES;
+                if let Some(t) = tmp {
+                    return t[start..end].as_chunks::<CAPPED_ENT_BYTES>().0.iter().map(capped_ent_from_le).collect();
+                }
+                if let Some(b) = image.owned_bytes() {
+                    return b[start..end].as_chunks::<CAPPED_ENT_BYTES>().0.iter().map(capped_ent_from_le).collect();
+                }
                 let mut buf = vec![0u8; count * CAPPED_ENT_BYTES];
-                image.read_exact_at(off + range.start * CAPPED_ENT_BYTES, &mut buf);
+                image.read_exact_at(start, &mut buf);
                 buf.as_chunks::<CAPPED_ENT_BYTES>().0.iter().map(capped_ent_from_le).collect()
             }
         }
@@ -3051,33 +3670,50 @@ pub struct CapMask {
     pub(crate) extra: HashSet<String>,
     pub(crate) curated_bits: Vec<u64>,
     pub(crate) curated_extra: HashSet<String>,
+    /// The `(wix, reading)` pairs of the `REFILL_TAG` rows, in file order (`PredExcl::new` sorts them).
+    pub(crate) pred_excl: Vec<(u32, u32)>,
 }
 
 impl CapMask {
     pub(crate) fn new(lex: &Lexicon) -> CapMask {
         let n = lex.core_word_count().div_ceil(64);
-        CapMask { bits: vec![0; n], extra: HashSet::new(), curated_bits: vec![0; n], curated_extra: HashSet::new() }
+        CapMask { bits: vec![0; n], extra: HashSet::new(), curated_bits: vec![0; n], curated_extra: HashSet::new(), pred_excl: Vec::new() }
     }
 
     /// One row of an overlay file (line end removed): the word of its second column is an overlay word. `colloq` holds the words of the colloquial rows,
     /// the only entries a word with no index can name; any other word with no index names no entry and is not kept.
     /// When `curated_all` is true (`names-add.tsv`) or column 4 is `"slang"` (`overlay-add.tsv`), the word is also recorded in `curated_bits` / `curated_extra`.
-    pub(crate) fn feed_line(&mut self, lex: &Lexicon, colloq: &HashSet<&str>, line: &str, curated_all: bool) {
+    #[cfg(test)]
+    pub(crate) fn feed_line<S: std::borrow::Borrow<str> + Eq + std::hash::Hash>(&mut self, lex: &Lexicon, colloq: &HashSet<S>, line: &str, curated_all: bool) {
+        let lv = lex.startup_view();
+        self.feed_line_view(&lv, colloq, line, curated_all);
+    }
+
+    pub(crate) fn feed_line_view<S: std::borrow::Borrow<str> + Eq + std::hash::Hash>(&mut self, lex: &crate::LexStartupView<'_>, colloq: &HashSet<S>, line: &str, curated_all: bool) {
         if line.trim().is_empty() || line.starts_with('#') {
             return;
         }
         let mut cols = line.split('\t');
-        let Some(w) = cols.nth(1) else { return };
-        let curated = curated_all || cols.nth(1) == Some("slang");
-        match lex.find_wix(w) {
-            Some(i) => self.bits[i as usize >> 6] |= 1 << (i & 63),
-            None if colloq.contains(w) => {
-                self.extra.insert(w.to_string());
+        let rd = cols.next().unwrap_or("");
+        let Some(w) = cols.next() else { return };
+        let tag = cols.nth(1);
+        let curated = curated_all || tag == Some("slang");
+        if tag == Some(REFILL_TAG) {
+            self.pred_excl.extend(pred_excl_pair(lex, rd, w));
+        }
+        // A refill row (`is_refill`) sets no overlay bit (and clears none another row set); the anti-split mask below is decided as for any row,
+        // the same as `feed_curated_line_view` on the mapped path.
+        if !is_refill(tag) {
+            match lex.find_wix(w) {
+                Some(i) => self.bits[i as usize >> 6] |= 1 << (i & 63),
+                None if colloq.contains(w) => {
+                    self.extra.insert(w.to_string());
+                }
+                None => {}
             }
-            None => {}
         }
         if curated {
-            match lex.core_find_wix(w) {
+            match lex.core_word_index(w).ok().map(|i| i as u32) {
                 Some(i) => self.curated_bits[i as usize >> 6] |= 1 << (i & 63),
                 None if colloq.contains(w) => {
                     self.curated_extra.insert(w.to_string());
@@ -3087,18 +3723,24 @@ impl CapMask {
         }
     }
 
-    /// Curated-only line streaming for mapped `load_capped_core` and `load_curated_mask`: skips `lex.core_find_wix` on non-`slang` rows
-    /// and builds `colloq` lazily only if a curated word misses `core_find_wix`.
-    pub(crate) fn feed_curated_line(&mut self, lex: &Lexicon, colloq: &mut Option<HashSet<String>>, line: &str, curated_all: bool) {
+    /// Curated-only line streaming for mapped `load_capped_core` and `load_curated_mask`: skips `core_word_index` on non-`slang` rows
+    /// and builds `colloq` lazily only if a curated word misses `core_word_index`.
+    pub(crate) fn feed_curated_line_view(&mut self, lex: &crate::LexStartupView<'_>, colloq: &mut Option<HashSet<String>>, line: &str, curated_all: bool) {
         if line.trim().is_empty() || line.starts_with('#') {
             return;
         }
         let mut cols = line.split('\t');
-        let Some(w) = cols.nth(1) else { return };
-        if !curated_all && cols.nth(1) != Some("slang") {
+        let rd = cols.next().unwrap_or("");
+        let Some(w) = cols.next() else { return };
+        let tag = cols.nth(1);
+        // The prediction exclusions are this scan's too (the mapped path reads no other copy of the files), so before the early return.
+        if tag == Some(REFILL_TAG) {
+            self.pred_excl.extend(pred_excl_pair(lex, rd, w));
+        }
+        if !curated_all && tag != Some("slang") {
             return;
         }
-        match lex.core_find_wix(w) {
+        match lex.core_word_index(w).ok().map(|i| i as u32) {
             Some(i) => self.curated_bits[i as usize >> 6] |= 1 << (i & 63),
             None => {
                 let set = colloq.get_or_insert_with(|| lex.colloq_ranges().flatten().map(|p| lex.word(p).to_string()).collect());
@@ -3140,8 +3782,8 @@ fn desc(a: f64, b: f64) -> std::cmp::Ordering {
 }
 
 /// The score the less-typed spelling of a variant-order row may not pass: the best score of `more` in `list`, minus `VARIANT_GAP`.
-fn variant_limit<'a>(list: impl Iterator<Item = (&'a str, f64)>, more: &str) -> f64 {
-    list.filter(|&(w, _)| w == more).map(|(_, s)| s).fold(f64::NEG_INFINITY, f64::max) - crate::VARIANT_GAP
+fn variant_limit<W: std::borrow::Borrow<str>>(list: impl Iterator<Item = (W, f64)>, more: &str) -> f64 {
+    list.filter(|(w, _)| w.borrow() == more).map(|(_, s)| s).fold(f64::NEG_INFINITY, f64::max) - crate::VARIANT_GAP
 }
 
 fn bit(bits: &[u64], p: usize) -> bool {
@@ -3150,6 +3792,82 @@ fn bit(bits: &[u64], p: usize) -> bool {
 
 fn col(text: &str, k: usize) -> impl Iterator<Item = &str> {
     text.lines().filter_map(move |l| l.split('\t').nth(k))
+}
+
+/// Column 4 of an overlay or names row that adds a reading to a word the lexicon already holds (`data/lexicon/reading-refill.tsv`,
+/// docs/spec/lexicon-and-packs.md §1.4, §2.15): the row does not make its word an overlay word, so the word's other readings keep their
+/// scores and the row itself is not capped either.
+/// A `REFILL_TAG` row adds a reading to a character or word the lexicon already holds (a primary or secondary character reading, or a
+/// multi-character twin): the decoder and the homophone window list it, the zhuyin prediction list does not (`PredExcl`).
+pub const REFILL_TAG: &str = "refill";
+
+/// Column 4 of a refill row for a character the lexicon did not hold: capped like a `REFILL_TAG` row, predicted like any other row.
+pub const REFILL_PRED_TAG: &str = "refill-pred";
+
+/// Whether column 4 is one of the two refill tags (neither makes its word an overlay word).
+pub(crate) fn is_refill(tag: Option<&str>) -> bool {
+    matches!(tag, Some(REFILL_TAG | REFILL_PRED_TAG))
+}
+
+/// The overlay words of an overlay text: column 2 of every row except the refill rows (`feed_line_view` skips them the same way).
+fn capping_words(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| !is_refill(l.split('\t').nth(3))).filter_map(|l| l.split('\t').nth(1))
+}
+
+/// The `(wix, reading)` of a `REFILL_TAG` row's word and its `-`-joined reading in `lex` (a core view): `None` when the lexicon has not got
+/// that entry (then nothing is predicted from it anyway).
+fn pred_excl_pair(lex: &crate::LexStartupView<'_>, rd: &str, w: &str) -> Option<(u32, u32)> {
+    let ids: Option<Vec<u32>> = rd.split('-').map(|s| lex.lex().syl_id(s)).collect();
+    Some((lex.find_wix(w)?, lex.find(&ids?)? as u32))
+}
+
+/// The readings the zhuyin prediction list leaves out (docs/spec/prediction.md §2.6): the `(wix, reading)` of every `REFILL_TAG` row of the
+/// always-on overlay and the names layer, `reading` the lexicon's reading index. Kept in memory beside the capped core, out of
+/// `predidx-core.sjpi` and `cap_bits_sha256`; the index keeps every entry, `predict::tiered` skips these before it dedupes by word.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct PredExcl {
+    /// One bit per word index that has at least one pair: the scan tests it before it looks the reading up.
+    wix_bits: Vec<u64>,
+    pairs: Vec<(u32, u32)>,
+}
+
+impl PredExcl {
+    pub(crate) fn new(mut pairs: Vec<(u32, u32)>) -> PredExcl {
+        pairs.sort_unstable();
+        pairs.dedup();
+        let mut wix_bits = vec![0u64; pairs.last().map_or(0, |p| p.0 as usize / 64 + 1)];
+        for &(w, _) in &pairs {
+            wix_bits[w as usize / 64] |= 1 << (w % 64);
+        }
+        PredExcl { wix_bits, pairs }
+    }
+
+    fn from_text(lex: &crate::LexStartupView<'_>, text: &str) -> PredExcl {
+        PredExcl::new(
+            text.lines()
+                .filter_map(|l| {
+                    let c: Vec<&str> = l.splitn(5, '\t').collect();
+                    (c.len() >= 4 && c[3] == REFILL_TAG).then(|| pred_excl_pair(lex, c[0], c[1])).flatten()
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether word `wix` has a left-out reading (one bit test).
+    #[inline]
+    pub(crate) fn has_word(&self, wix: u32) -> bool {
+        self.wix_bits.get(wix as usize / 64).is_some_and(|&b| b >> (wix % 64) & 1 == 1)
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, wix: u32, reading: u32) -> bool {
+        self.has_word(wix) && self.pairs.binary_search(&(wix, reading)).is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pairs.len()
+    }
 }
 
 /// The words of the rows tagged `PACK_OOV_TAG`.
@@ -3186,7 +3904,7 @@ impl PartBits {
 /// forced words found.
 #[allow(clippy::too_many_arguments)]
 fn cap_part(
-    base: &Lexicon,
+    base: &crate::LexStartupView<'_>,
     ranges: impl Iterator<Item = std::ops::Range<usize>>,
     owns: impl Fn(usize) -> bool,
     ents: &mut [crate::Ent],
@@ -3204,8 +3922,8 @@ fn cap_part(
         for i in range.clone() {
             let e = &mut ents[i];
             let w = base.str_at(e.off, e.len);
-            let WordFlags { overlay: over, pack: in_pack, forced: in_forced, generated } = class(i, w);
-            let count = if over && !in_forced { Some(sv.count(w)) } else { None };
+            let WordFlags { overlay: over, pack: in_pack, forced: in_forced, generated } = class(i, &w);
+            let count = if over && !in_forced { Some(sv.count(&w)) } else { None };
             let unseen_pack = !in_forced && over && in_pack && count == Some(0);
             bits.overlay[i / 64] |= (over as u64) << (i % 64);
             if !bits.pack.is_empty() {
@@ -3225,7 +3943,7 @@ fn cap_part(
     }
     // Variant order again, on the capped scores (docs/spec/decoder.md §2.3): the cap may have put a common spelling that is an
     // overlay word under the one people type less.
-    for (r, v) in base.variants().iter().filter(|(r, _)| owns(*r)) {
+    for (r, v) in base.lex().variants().iter().filter(|(r, _)| owns(*r)) {
         let range = base.range(*r);
         let range = range.start - shift..range.end - shift;
         let word_of = |e: &crate::Ent| base.str_at(e.off, e.len);
@@ -3240,15 +3958,21 @@ fn cap_part(
     packs
 }
 
-fn sort_packs(base: &Lexicon, packs: &mut Vec<(u32, u32)>) {
-    packs.sort_by(|a, b| base.str_at(a.0, a.1).cmp(base.str_at(b.0, b.1)));
+fn sort_packs(base: &crate::LexStartupView<'_>, packs: &mut Vec<(u32, u32)>) {
+    packs.sort_by(|a, b| base.str_at(a.0, a.1).cmp(&base.str_at(b.0, b.1)));
     packs.dedup_by(|a, b| base.str_at(a.0, a.1) == base.str_at(b.0, b.1));
 }
 
 impl CappedCore {
     /// The core's part of the prediction index built from this capped core; `base` is the core view it was capped on.
+    #[cfg(test)]
+    pub(crate) fn prefix_fence_heap_bytes(&self) -> usize {
+        self.index.get().map_or(0, |ic| ic.tables().2.fence_heap_bytes())
+    }
+
     pub(crate) fn index_core(&self, base: Arc<Lexicon>, lm: &Lm) -> crate::predict::IndexCore {
-        crate::predict::IndexCore::new(base, |lex, r| main_list(lex, self, None, r, lm), lm)
+        let ce_tmp = self.ents.temp_map();
+        crate::predict::IndexCore::new(base, |lv, r| main_list_with_view(lv, self, ce_tmp.as_ref(), None, r, lm), lm)
     }
 
     /// Puts a core part of the prediction index that was read from a mapped file where `predict_index` would build one (`predidx::load`, on
@@ -3269,6 +3993,13 @@ impl CappedCore {
         self.index.get()
     }
 
+    /// Clears `IndexCore`'s cached `CompactDigitWords` without initializing the prediction index (`CORE-HEAP-SLIM-1` §1.2).
+    pub(crate) fn clear_words_cache(&self) {
+        if let Some(idx) = self.index.get() {
+            idx.clear_words_cache();
+        }
+    }
+
     /// The two tables `predidx-core.sjpi` holds of a capped core, for `predidx::encode`: the capped entries and the overlay bits. Only the
     /// engine's capped core is written (`with_word_masks`): no pack row and no unseen ceiling, so the other fields are empty.
     pub(crate) fn tables(&self) -> (&CappedEnts, &[u64]) {
@@ -3287,9 +4018,18 @@ impl CappedCore {
         matches!(&self.ents, CappedEnts::Mapped { image, .. } if image.is_block_cached())
     }
 
+    /// `predidx-core.sjpi`'s backing, as `Lm::file_backings` gives it (`None`: built, no file).
+    #[cfg(test)]
+    pub(crate) fn image_whole_mapped(&self) -> Option<bool> {
+        match &self.ents {
+            CappedEnts::Mapped { image, .. } => image.whole_mapped(),
+            CappedEnts::Built(_) => None,
+        }
+    }
+
     /// Resolves `demote` over borrowed little-endian `capped_ents` bytes (over `TempMapped` before unmapping into `BlockFile`).
-    pub(crate) fn resolve_demote_le(base: &Lexicon, ents: &[[u8; CAPPED_ENT_BYTES]], demote: Option<&Demote>) -> (Vec<(usize, f64)>, Vec<bool>) {
-        assert!(!base.has_layer() && ents.len() == base.core_ents(), "the capped core is the lexicon's core view's");
+    pub(crate) fn resolve_demote_le(base: &crate::LexStartupView<'_>, ents: &[[u8; CAPPED_ENT_BYTES]], demote: Option<&Demote>) -> (Vec<(usize, f64)>, Vec<bool>) {
+        assert!(!base.lex().has_layer() && ents.len() == base.core_ents(), "the capped core is the lexicon's core view's");
         match demote {
             Some(d) => d.resolve(base, |p| { let e = capped_ent_from_le(&ents[p]); base.str_at(e.off, e.len) }, 0..ents.len(), false),
             None => (Vec::new(), Vec::new()),
@@ -3300,12 +4040,18 @@ impl CappedCore {
     /// (the lexicon's core view) and bound to `lm`, with `deltas`/`found` already resolved before unmapping `TempMapped`.
     pub(crate) fn from_mapped_resolved(base: &Lexicon, ents: CappedEnts, overlay_bits: Vec<u64>, deltas: Vec<(usize, f64)>, found: Vec<bool>, lm: &Lm) -> CappedCore {
         assert!(!base.has_layer() && ents.len() == base.core_ents(), "the capped core is the lexicon's core view's");
-        CappedCore { index: OnceLock::new(), legal: OnceLock::new(), ents, deltas, found, overlay_bits, pack_bits: Vec::new(), packs: Vec::new(), unseen_ceil: None, ceil_bits: Vec::new(), curated_bits: Vec::new(), curated_extra: HashSet::new(), built_for: lm.identity() }
+        CappedCore { index: OnceLock::new(), legal: OnceLock::new(), ents, deltas, found, overlay_bits, pack_bits: Vec::new(), packs: Vec::new(), unseen_ceil: None, ceil_bits: Vec::new(), curated_bits: Vec::new(), curated_extra: HashSet::new(), pred_excl: Arc::default(), built_for: lm.identity() }
     }
 
     pub(crate) fn set_curated(&mut self, cap: &CapMask) {
         self.curated_bits = cap.curated_bits.clone();
         self.curated_extra = cap.curated_extra.clone();
+        self.pred_excl = Arc::new(PredExcl::new(cap.pred_excl.clone()));
+    }
+
+    /// The readings the zhuyin prediction list leaves out.
+    pub(crate) fn pred_excl(&self) -> &Arc<PredExcl> {
+        &self.pred_excl
     }
 
     /// SHA-256 over the three capping bit vectors (`overlay_bits`, `pack_bits`, `ceil_bits`, in this order): for each, one tag byte (1, 2, 3),
@@ -3327,11 +4073,14 @@ impl CappedCore {
         base: &Lexicon, overlay: &str, pack_text: &str, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>, curated: Option<&CapMask>,
     ) -> CappedCore {
         let generated: HashSet<&str> = if unseen_ceil.is_some() { generated_words(overlay) } else { HashSet::new() };
-        let words: HashSet<&str> = col(overlay, 1).collect();
+        let words: HashSet<&str> = capping_words(overlay).collect();
         let pack: HashSet<&str> = col(pack_text, 1).collect();
         let forced = forced_words(pack_text);
         let flags = |w: &str| WordFlags { overlay: words.contains(w), pack: pack.contains(w), forced: forced.contains(w), generated: generated.contains(w) };
-        Self::capped(base, lm, demote, unseen_ceil, !pack.is_empty(), flags, curated)
+        let mut core = Self::capped(base, lm, demote, unseen_ceil, !pack.is_empty(), flags, curated);
+        // From the text itself, the files the caller handed over (a `curated` mask streamed from the data folder may name other files).
+        core.pred_excl = Arc::new(PredExcl::from_text(&base.startup_view(), overlay));
+        core
     }
 
     /// `build` for the engine (`Engine::install_lm`), with the overlay words as bits of the core's own word index instead of text, so neither the 21 MB
@@ -3339,29 +4088,35 @@ impl CappedCore {
     /// word: the packs' rows are the layer's (`CappedLexicon::layered`). The result equals `build` on the text of those files and no pack rows,
     /// field by field (the unseen ceiling is the evaluation CLI's alone, so it is off here).
     pub(crate) fn with_word_masks(base: &Lexicon, cap: &CapMask, lm: &Lm, demote: Option<&Demote>) -> CappedCore {
+        let lv = base.startup_view();
         let flags = |w: &str| {
-            let overlay = match base.find_wix(w) {
+            let overlay = match lv.find_wix(w) {
                 Some(i) => cap.bits[i as usize >> 6] >> (i & 63) & 1 == 1,
                 // A word with no index is a colloquial-row word that only the files name.
                 None => cap.extra.contains(w),
             };
             WordFlags { overlay, pack: false, forced: false, generated: false }
         };
-        Self::capped(base, lm, demote, None, false, flags, Some(cap))
+        Self::capped_view(&lv, lm, demote, None, false, flags, Some(cap))
     }
 
     /// The one capping both constructors share: `flags` says, per word, whether it is an overlay word, a pack word of an enabled `PACK_OOV` pack,
     /// forced, or a generated one (the unseen ceiling); `has_pack` is whether there is any pack word (`pack` bits are kept only then).
     fn capped(base: &Lexicon, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>, has_pack: bool, flags: impl Fn(&str) -> WordFlags, curated: Option<&CapMask>) -> CappedCore {
-        assert!(!base.has_layer(), "the capped core is built on the lexicon's core view");
-        let mut ents: Vec<crate::Ent> = (0..base.core_ents()).map(|p| base.core_ent(p)).collect();
+        let lv = base.startup_view();
+        Self::capped_view(&lv, lm, demote, unseen_ceil, has_pack, flags, curated)
+    }
+
+    fn capped_view(lv: &crate::LexStartupView<'_>, lm: &Lm, demote: Option<&Demote>, unseen_ceil: Option<f64>, has_pack: bool, flags: impl Fn(&str) -> WordFlags, curated: Option<&CapMask>) -> CappedCore {
+        assert!(!lv.lex().has_layer(), "the capped core is built on the lexicon's core view");
+        let mut ents: Vec<crate::Ent> = (0..lv.core_ents()).map(|p| lv.core_ent(p)).collect();
         let mut bits = PartBits::new(ents.len(), has_pack, unseen_ceil.is_some());
         // The colloquial rows' words are capped like any other (their ranges follow the readings').
-        let ranges = (0..base.n_readings()).map(|r| base.range(r)).chain(base.colloq_ranges());
-        let mut packs = cap_part(base, ranges, |_| true, &mut ents, 0, |_, w| flags(w), unseen_ceil, &mut bits, lm);
-        sort_packs(base, &mut packs);
+        let ranges = (0..lv.n_readings()).map(|r| lv.range(r)).chain(lv.colloq_ranges());
+        let mut packs = cap_part(lv, ranges, |_| true, &mut ents, 0, |_, w| flags(w), unseen_ceil, &mut bits, lm);
+        sort_packs(lv, &mut packs);
         let (deltas, found) = match demote {
-            Some(d) => d.resolve(base, |p| base.str_at(ents[p].off, ents[p].len), 0..ents.len(), false),
+            Some(d) => d.resolve(lv, |p| lv.str_at(ents[p].off, ents[p].len), 0..ents.len(), false),
             None => (Vec::new(), Vec::new()),
         };
         CappedCore {
@@ -3377,6 +4132,7 @@ impl CappedCore {
             ceil_bits: bits.ceil,
             curated_bits: curated.map_or_else(Vec::new, |c| c.curated_bits.clone()),
             curated_extra: curated.map_or_else(HashSet::new, |c| c.curated_extra.clone()),
+            pred_excl: Arc::new(curated.map_or_else(PredExcl::default, |c| PredExcl::new(c.pred_excl.clone()))),
             built_for: lm.identity(),
         }
     }
@@ -3536,9 +4292,14 @@ impl CappedLexicon {
         false
     }
 
+    /// The readings the zhuyin prediction list leaves out (the capped core's).
+    pub(crate) fn pred_excl(&self) -> &Arc<PredExcl> {
+        self.core.pred_excl()
+    }
+
     /// Whether `word` is a forced pack word (a pack row tagged `PACK_OOV_TAG`, docs/spec/decoder.md §2.5).
     pub fn is_pack(&self, word: &str) -> bool {
-        self.packs.binary_search_by(|&(off, len)| self.base.str_at(off, len).cmp(word)).is_ok()
+        self.packs.binary_search_by(|&(off, len)| self.base.str_at(off, len).as_str().cmp(word)).is_ok()
     }
 
     /// The model id the decoder scores `word` with: `None` (unknown) for a forced pack word, whose score then comes from the
@@ -3623,7 +4384,7 @@ impl CappedLexicon {
     /// treated by their tag.
     fn layered_from_text(base: Arc<Lexicon>, core: Arc<CappedCore>, layer_text: &str, pack_rows: &str, lm: &Lm, demote: Option<&Demote>) -> Option<CappedLexicon> {
         let src = base.layer_ents().1;
-        let words: HashSet<&str> = col(layer_text, 1).collect();
+        let words: HashSet<&str> = capping_words(layer_text).collect();
         let pack: HashSet<&str> = col(pack_rows, 1).collect();
         let forced = forced_words(pack_rows);
         let generated: HashSet<&str> = if core.unseen_ceil.is_some() { generated_words(layer_text) } else { HashSet::new() };
@@ -3648,15 +4409,16 @@ impl CappedLexicon {
     /// resolved, and the forced words. `None` when a row of the demotion table names no entry of the core or the layer.
     fn cap_layer(base: &Lexicon, core: &CappedCore, class: impl Fn(usize, &str) -> WordFlags, has_pack: bool, lm: &Lm, demote: Option<&Demote>) -> Option<(CappedLayer, Vec<(u32, u32)>)> {
         assert!(core.built_for == lm.identity() && core.pack_bits.is_empty(), "the capped core belongs to this model and holds no pack row");
-        let n = base.core_ents();
+        let lv = base.startup_view();
+        let n = lv.core_ents();
         let mut ents = base.layer_ents().0.to_vec();
         let mut bits = PartBits::new(ents.len(), has_pack, core.unseen_ceil.is_some());
         let readings: Vec<usize> = base.layer_readings().collect();
-        let mut packs = cap_part(base, readings.iter().map(|&r| base.range(r)), |r| base.in_layer(r), &mut ents, n, class, core.unseen_ceil, &mut bits, lm);
-        sort_packs(base, &mut packs);
+        let mut packs = cap_part(&lv, readings.iter().map(|&r| lv.range(r)), |r| base.in_layer(r), &mut ents, n, class, core.unseen_ceil, &mut bits, lm);
+        sort_packs(&lv, &mut packs);
         let deltas = match demote {
             Some(d) => {
-                let (deltas, found) = d.resolve(base, |p| base.str_at(ents[p - n].off, ents[p - n].len), n..n + ents.len(), true);
+                let (deltas, found) = d.resolve(&lv, |p| lv.str_at(ents[p - n].off, ents[p - n].len), n..n + ents.len(), true);
                 if core.found.len() != found.len() || !core.found.iter().zip(&found).all(|(a, b)| *a || *b) {
                     return None;
                 }
@@ -3672,10 +4434,12 @@ impl CappedLexicon {
     pub fn legal(&self, lm: &Lm) -> crate::digits::Legal {
         let core = self.core.legal.get_or_init(|| {
             let cv = self.base.core_view();
-            let strs = |r: usize| -> (Vec<&str>, Vec<(&str, f64)>) {
-                (cv.key_of(r).iter().map(|i| cv.syl_names()[i as usize].as_str()).collect(), main_list(&cv, &self.core, None, r, lm).into_iter().map(|e| (cv.str_at(e.off, e.len), e.score)).collect())
+            let lv = cv.startup_view();
+            let ce_tmp = self.core.ents.temp_map();
+            let strs = |r: usize| -> (Vec<&str>, Vec<(crate::WordBuf<'_>, f64)>) {
+                (lv.key_of(r).iter().map(|i| cv.syl_names()[i as usize].as_str()).collect(), main_list_with_view(&lv, &self.core, ce_tmp.as_ref(), None, r, lm).into_iter().map(|e| (lv.str_at(e.off, e.len), e.score)).collect())
             };
-            Arc::new(crate::digits::Legal::new((0..cv.n_readings()).map(strs)))
+            Arc::new(crate::digits::Legal::new((0..lv.n_readings()).map(strs)))
         });
         crate::digits::Legal::over(core.clone(), self.layer_readings(lm))
     }
@@ -3700,7 +4464,7 @@ impl CappedLexicon {
 
     /// Capped `(word, score)` at entry position `p`.
     #[inline]
-    pub(crate) fn cent_entry(&self, p: usize) -> (&str, f64) {
+    pub(crate) fn cent_entry(&self, p: usize) -> (crate::WordBuf<'_>, f64) {
         let e = self.cent(p);
         (self.word_of(&e), e.score)
     }
@@ -3739,12 +4503,12 @@ impl CappedLexicon {
         &self.base
     }
 
-    fn word_of(&self, e: &crate::Ent) -> &str {
+    fn word_of(&self, e: &crate::Ent) -> crate::WordBuf<'_> {
         self.base.str_at(e.off, e.len)
     }
 
     /// Capped (word, score) list of one reading, best first; empty when the reading is unknown.
-    pub fn entries(&self, key: &[String]) -> Vec<(&str, f64)> {
+    pub fn entries(&self, key: &[String]) -> Vec<(crate::WordBuf<'_>, f64)> {
         match self.base.find(&self.base.ids(key)) {
             Some(r) => self.base.range(r).map(|p| self.cent(p)).map(|e| (self.word_of(&e), e.score)).collect(),
             None => Vec::new(),
@@ -3756,24 +4520,28 @@ impl CappedLexicon {
     /// pack word is rebuilt here the way `new` without the exemption orders it (base order, pack words capped with `lm`, the model the
     /// lexicon was built with, then a stable sort), so the engine keeps no second copy of those lists. The core's readings come first (in
     /// their order), then the readings only the layer has.
-    pub fn readings<'s, 'm>(&'s self, lm: &'m Lm) -> impl Iterator<Item = (Vec<&'s str>, Vec<(&'s str, f64)>)> + use<'s, 'm> {
+    pub fn readings<'s, 'm>(&'s self, lm: &'m Lm) -> impl Iterator<Item = (Vec<&'s str>, Vec<(crate::WordBuf<'s>, f64)>)> + use<'s, 'm> {
         debug_assert!(self.built_for == lm.identity(), "readings() needs the model the lexicon was capped with");
-        (0..self.base.n_readings()).map(move |r| self.reading_strs(r, lm))
+        let lv = self.base.startup_view();
+        let ce_tmp = self.core.ents.temp_map();
+        (0..self.base.n_readings()).map(move |r| self.reading_strs_view(&lv, ce_tmp.as_ref(), r, lm))
     }
 
     /// The readings whose entries are the layer's, as `readings` gives them.
-    pub fn layer_readings<'s, 'm>(&'s self, lm: &'m Lm) -> impl Iterator<Item = (Vec<&'s str>, Vec<(&'s str, f64)>)> + use<'s, 'm> {
-        self.base.layer_readings().map(move |r| self.reading_strs(r, lm))
+    pub fn layer_readings<'s, 'm>(&'s self, lm: &'m Lm) -> impl Iterator<Item = (Vec<&'s str>, Vec<(crate::WordBuf<'s>, f64)>)> + use<'s, 'm> {
+        let lv = self.base.startup_view();
+        let ce_tmp = self.core.ents.temp_map();
+        self.base.layer_readings().map(move |r| self.reading_strs_view(&lv, ce_tmp.as_ref(), r, lm))
     }
 
-    fn reading_strs(&self, r: usize, lm: &Lm) -> (Vec<&str>, Vec<(&str, f64)>) {
-        let key = self.base.key_of(r).iter().map(|i| self.base.syl_names()[i as usize].as_str()).collect();
-        (key, self.main_list(r, lm).into_iter().map(|e| (self.base.str_at(e.off, e.len), e.score)).collect())
+    fn reading_strs_view(&self, lv: &crate::LexStartupView<'_>, ce_tmp: Option<&crate::mmap::TempMapped>, r: usize, lm: &Lm) -> (Vec<&str>, Vec<(crate::WordBuf<'_>, f64)>) {
+        let key = lv.key_of(r).iter().map(|i| self.base.syl_names()[i as usize].as_str()).collect();
+        (key, main_list_with_view(lv, &self.core, ce_tmp, Some(&self.layer), r, lm).into_iter().map(|e| (crate::WordBuf::from_str_owned(&lv.str_at(e.off, e.len)), e.score)).collect())
     }
 
-    /// Reading `r`'s entries as main caps them (`readings`).
-    pub(crate) fn main_list(&self, r: usize, lm: &Lm) -> Vec<crate::Ent> {
-        main_list(&self.base, &self.core, Some(&self.layer), r, lm)
+    /// Reading `r`'s entries as main caps them (`readings`), using a pre-acquired `LexStartupView`.
+    pub(crate) fn main_list_with_view(&self, lv: &crate::LexStartupView<'_>, r: usize, lm: &Lm) -> Vec<crate::Ent> {
+        main_list_with_view(lv, &self.core, None, Some(&self.layer), r, lm)
     }
 
     /// Highest capped score of `word` under the reading `key` (duplicate entries: the maximum).
@@ -3789,7 +4557,7 @@ impl CappedLexicon {
 
 /// Reading `r` of `base` with main's cap (every overlay word capped, a pack word like any other), best first, the variant-order rows applied.
 /// `layer` is the capped layer of `base` (`None`: `base` has none).
-fn main_list(base: &Lexicon, core: &CappedCore, layer: Option<&CappedLayer>, r: usize, lm: &Lm) -> Vec<crate::Ent> {
+fn main_list_with_view(base: &crate::LexStartupView<'_>, core: &CappedCore, ce_tmp: Option<&crate::mmap::TempMapped>, layer: Option<&CappedLayer>, r: usize, lm: &Lm) -> Vec<crate::Ent> {
     let (range, n) = (base.range(r), core.ents.len());
     // The part the reading's entries are in: its capped entries, its file-score entries, its bit vectors, and where its positions start.
     let in_layer = matches!(layer, Some(_) if range.start >= n);
@@ -3798,14 +4566,14 @@ fn main_list(base: &Lexicon, core: &CappedCore, layer: Option<&CappedLayer>, r: 
         _ => (&core.overlay_bits, &core.pack_bits, &core.ceil_bits, 0),
     };
     // The file-score entry at a position of the part: the layer's own list, or the core's image, one entry at a time.
-    let file = |p: usize| if in_layer { base.layer_ents().0[p] } else { base.core_ent(p) };
+    let file = |p: usize| if in_layer { base.lex().layer_ents().0[p] } else { base.core_ent(p) };
     let range = range.start - shift..range.end - shift;
     // The bits are set per position; the capped entries permute positions only within a reading, so `range` covers the same bits.
     let mut list: Vec<crate::Ent> = if !pack_bits.is_empty() && range.clone().any(|p| bit(pack_bits, p)) {
         let mut l: Vec<crate::Ent> = range
             .map(|p| {
                 let b = file(p);
-                crate::Ent { score: if bit(overlay_bits, p) { capped_score(lm, b.score, base.str_at(b.off, b.len), core.unseen_ceil.filter(|_| bit(ceil_bits, p))) } else { b.score }, ..b }
+                crate::Ent { score: if bit(overlay_bits, p) { capped_score(lm, b.score, &base.str_at(b.off, b.len), core.unseen_ceil.filter(|_| bit(ceil_bits, p))) } else { b.score }, ..b }
             })
             .collect();
         l.sort_by(|a, b| desc(a.score, b.score));
@@ -3813,11 +4581,11 @@ fn main_list(base: &Lexicon, core: &CappedCore, layer: Option<&CappedLayer>, r: 
     } else {
         match layer {
             Some(l) if in_layer => l.ents[range].to_vec(),
-            _ => core.ents.to_vec(range),
+            _ => core.ents.to_vec_with_map(range, ce_tmp),
         }
     };
     let word_of = |e: &crate::Ent| base.str_at(e.off, e.len);
-    for (_, v) in base.variants().iter().filter(|(vr, _)| *vr == r) {
+    for (_, v) in base.lex().variants().iter().filter(|(vr, _)| *vr == r) {
         let limit = variant_limit(list.iter().map(|e| (word_of(e), e.score)), &v.more);
         list.iter_mut().filter(|e| word_of(e) == v.less).for_each(|e| e.score = e.score.min(limit));
         list.sort_by(|a, b| desc(a.score, b.score));
@@ -3843,7 +4611,7 @@ pub enum End<'a> {
 /// decode would have (lp0, score minus the gain) before it enters the pool (`Engine::sinit_unlift`).
 /// And the mixed-word marker (`.6`, docs/spec/decoder.md §4.7): the word is the Han part of a mixed word, put out through the edge of `MixedEdges`. Its
 /// recorded lp is the whole score of the edge (the best ordinary path over its syllables plus the bonus) and its delta 0: it has no word term of its own.
-pub type DecodedWord<'a> = (&'a str, f64, f64, usize, bool, Option<(f64, f64)>, bool);
+pub type DecodedWord<'a> = (crate::WordBuf<'a>, f64, f64, usize, bool, Option<(f64, f64)>, bool);
 
 /// docs/spec/decoder.md §4.7: what the edge of a mixed word adds to the score of the best ordinary path over the same syllables (log10, the unit of the lexicon
 /// scores). Chosen on the grid {0.5, 1, 2, 3, 4, 6} by the two scans of docs/spec/english-mixed.md §14; always above 0, so the edge never ties with that path.
@@ -4155,7 +4923,7 @@ impl CappedLexicon {
             let e = self.cent(p);
             (self.word_of(&e), e.score)
         };
-        let mut put = |readings: Vec<(usize, Vec<u32>)>, words: Vec<(&str, f64, usize, usize)>, pen: f64, sound: bool| {
+        let mut put = |readings: Vec<(usize, Vec<u32>)>, words: Vec<(crate::WordBuf<'_>, f64, usize, usize)>, pen: f64, sound: bool| {
             for (a, (r, k)) in readings.iter().enumerate() {
                 let picked: Vec<usize> = words.iter().filter(|w| w.3 == a).map(|w| w.2).collect();
                 if !picked.is_empty() {
@@ -4181,14 +4949,14 @@ impl CappedLexicon {
             // capped scores and the cap per key.
             // An unaccepted syllable of the sandhi table has no adjacent reading (docs/spec/decoder.md §6.6): it is read through the sandhi source only.
             let (readings, words) = base.tolerant_pick(ids, span, fuzzy, t3_span, PER_KEY, if one_only && unknown { one_total } else { PER_KEY }, entry);
-            let taken: HashSet<&str> = words.iter().map(|w| w.0).collect();
+            let taken: HashSet<crate::WordBuf<'_>> = words.iter().map(|w| w.0.clone()).collect();
             put(readings, words, pen, !unknown);
             let (readings, words) = base.tolerant_pick_extra(ids, span, fuzzy, t3_span, PER_KEY, one_total, entry, &taken);
             put(readings, words, crate::fuzzy::DELTA_ONE_SYM, false);
         }
         if let Some((t3, delta)) = tone3 {
             let (readings, words) = base.tone3_pick(ids, t3, PER_KEY, PER_KEY, entry);
-            let taken: HashSet<&str> = words.iter().map(|w| w.0).collect();
+            let taken: HashSet<crate::WordBuf<'_>> = words.iter().map(|w| w.0.clone()).collect();
             put(readings, words, delta, false);
             // K: the one-syllable words of a neutral syllable's alternatives, those not read under Xˇ above; then the neutral source for the longer
             // spans. Both take `DELTA_NEUTRAL` once, and neither is a fuzzy word.
@@ -4244,8 +5012,8 @@ impl CappedLexicon {
             One(usize),
             Many(Vec<usize>),
         }
-        let mut pool: Vec<(f64, f64, f64, usize, usize, &str, bool, bool)> = Vec::new();
-        let mut kept: HashMap<&str, WordSlot> = HashMap::new();
+        let mut pool: Vec<(f64, f64, f64, usize, usize, crate::WordBuf<'_>, bool, bool)> = Vec::new();
+        let mut kept: HashMap<crate::WordBuf<'_>, WordSlot> = HashMap::new();
         for (a, &(r, rpen)) in base_readings.iter().enumerate() {
             let range = base.range(r);
             let dl = if demote { self.deltas_in(&range) } else { &[] };
@@ -4268,10 +5036,10 @@ impl CappedLexicon {
                     }
                 }
                 if let (Some(rd), Some(syl)) = (reading, first_syl) {
-                    offset += rd.term(base, syl, w);
+                    offset += rd.term(base, syl, &w);
                 }
                 let eff = lp0 + offset;
-                match kept.get_mut(w) {
+                match kept.get_mut(w.as_str()) {
                     Some(WordSlot::One(idx)) => {
                         let (_, e_lp, e_off, _, _, _, e_learned, _) = pool[*idx];
                         if !e_learned && !has_learned && e_lp >= lp0 && e_off >= offset {
@@ -4282,7 +5050,7 @@ impl CappedLexicon {
                         } else {
                             let old = *idx;
                             let ni = pool.len();
-                            pool.push((eff, lp0, offset, p, a, w, has_learned, true));
+                            pool.push((eff, lp0, offset, p, a, w.clone(), has_learned, true));
                             kept.insert(w, WordSlot::Many(vec![old, ni]));
                         }
                     }
@@ -4312,13 +5080,13 @@ impl CappedLexicon {
                     }
                     None => {
                         let ni = pool.len();
-                        pool.push((eff, lp0, offset, p, a, w, has_learned, true));
+                        pool.push((eff, lp0, offset, p, a, w.clone(), has_learned, true));
                         kept.insert(w, WordSlot::One(ni));
                     }
                 }
             }
         }
-        let mut entries: Vec<(f64, usize, usize, &str)> = pool
+        let mut entries: Vec<(f64, usize, usize, crate::WordBuf<'_>)> = pool
             .into_iter()
             .filter_map(|(eff, _, _, p, a, w, _, alive)| alive.then_some((eff, p, a, w)))
             .collect();
@@ -4326,11 +5094,11 @@ impl CappedLexicon {
         let least = base_readings.iter().map(|&(_, p)| p).fold(f64::INFINITY, f64::min);
         // Count `PATTERN_WORDS_PENALIZED` and `PATTERN_WORDS` per distinct word so multiple Pareto readings
         // of the same word share one word quota without evicting other words.
-        let mut accepted: HashSet<&str> = HashSet::new();
+        let mut accepted: HashSet<crate::WordBuf<'_>> = HashSet::new();
         let mut penalized_words = 0usize;
         let mut words: Vec<(f64, usize, usize)> = Vec::new();
         for (eff, p, a, w) in entries {
-            if accepted.contains(w) {
+            if accepted.contains(w.as_str()) {
                 words.push((eff, p, a));
                 continue;
             }
@@ -4365,11 +5133,11 @@ impl CappedLexicon {
             if lwords.is_empty() {
                 return Vec::new();
             }
-            let mut seen: HashSet<&str> = picked.iter().map(|&p| self.word_of(&self.cent(p))).collect();
+            let mut seen: HashSet<crate::WordBuf<'_>> = picked.iter().map(|&p| self.word_of(&self.cent(p))).collect();
             let mut extra = Vec::new();
             for p in base.range(r) {
                 let w = self.word_of(&self.cent(p));
-                if lwords.binary_search(&w).is_ok() && seen.insert(w) {
+                if lwords.binary_search(&w.as_str()).is_ok() && seen.insert(w) {
                     extra.push(p);
                 }
             }
@@ -4733,25 +5501,33 @@ pub(crate) fn decode_segment_pattern_cached<'a>(
 
     let max_l = base.max_len.min(crate::pattern::MAX_PATTERN_LEN);
 
-    enum CandSlot<'s> {
-        One(&'s str, &'s str, usize),
-        Many(Vec<(&'s str, &'s str, usize)>),
+    enum CandSlot {
+        One(usize),
+        Many(Vec<usize>),
     }
-    impl<'s> CandSlot<'s> {
+    impl CandSlot {
         #[inline]
-        fn find(&self, before: &str, word: &str) -> Option<usize> {
+        fn find(&self, cand: &[WorkHyp<'_>], tri_on: bool, start: &str, before: &str, word: &str) -> Option<usize> {
+            let matches = |q: usize| {
+                let ws = &cand[q].words;
+                let w_last = ws.last().map_or("", |x| x.1.as_str());
+                let w_before = if tri_on {
+                    if ws.len() >= 2 { ws[ws.len() - 2].1.as_str() } else { start }
+                } else {
+                    ""
+                };
+                w_before == before && w_last == word
+            };
             match self {
-                Self::One(b, w, q) => (*b == before && *w == word).then_some(*q),
-                Self::Many(v) => v.iter().find(|&&(b, w, _)| b == before && w == word).map(|&(_, _, q)| q),
+                Self::One(q) => matches(*q).then_some(*q),
+                Self::Many(v) => v.iter().copied().find(|&q| matches(q)),
             }
         }
         #[inline]
-        fn push(&mut self, before: &'s str, word: &'s str, q: usize) {
+        fn push(&mut self, q: usize) {
             match self {
-                Self::One(b, w, p) => {
-                    *self = Self::Many(vec![(*b, *w, *p), (before, word, q)]);
-                }
-                Self::Many(v) => v.push((before, word, q)),
+                Self::One(p) => *self = Self::Many(vec![*p, q]),
+                Self::Many(v) => v.push(q),
             }
         }
     }
@@ -4760,7 +5536,7 @@ pub(crate) fn decode_segment_pattern_cached<'a>(
     struct WorkHyp<'a> {
         score: f64,
         surface: String,
-        words: Vec<(usize, &'a str, f64, f64, usize, usize)>,
+        words: Vec<(usize, crate::WordBuf<'a>, f64, f64, usize, usize)>,
         prev: Option<u32>,
         last: Option<u32>,
         ctx: Ctx,
@@ -4817,7 +5593,7 @@ pub(crate) fn decode_segment_pattern_cached<'a>(
         let mut scratch = String::new();
         for i in (lcp + 1)..=n {
             let mut cand: Vec<WorkHyp<'a>> = Vec::new();
-            let mut idx: HashMap<String, CandSlot<'_>> = HashMap::new();
+            let mut idx: HashMap<String, CandSlot> = HashMap::new();
             let mut top: Vec<(usize, f64)> = Vec::with_capacity(beam.min(64) + 1);
             let mut floor = f64::NEG_INFINITY;
             for l in 1..=max_l.min(i) {
@@ -4843,7 +5619,7 @@ pub(crate) fn decode_segment_pattern_cached<'a>(
                             .chain(src.extra_picked.iter().map(|&p| (p, true)))
                         {
                             let (word, lp0) = lex.cent_entry(p);
-                            let wid = lex.model_id(lm, word);
+                            let wid = lex.model_id(lm, &word);
                             let pb0 = pow10(lp0);
                             let mut delta = dl.iter().find(|&&(q, _)| q == p).map_or(0.0, |x| x.1) + src.pen;
                             if let Some((pos, v)) = boost {
@@ -4852,7 +5628,7 @@ pub(crate) fn decode_segment_pattern_cached<'a>(
                                 }
                             }
                             let rd_term = match (reading, l) {
-                                (Some(rd), 1) if !span_names.is_empty() => rd.term(base, &span_names[0], word),
+                                (Some(rd), 1) if !span_names.is_empty() => rd.term(base, &span_names[0], &word),
                                 _ => 0.0,
                             };
                             entries.push(CachedPatternEntry { pos: p, extra, lp0, wid, pb0, delta, rd_term });
@@ -4898,7 +5674,7 @@ pub(crate) fn decode_segment_pattern_cached<'a>(
                             let (mut lp, mut pb, mut was_boosted) = (lp0, pb0, false);
                             if let Some((ln, _)) = learned {
                                 let (lv, ws, sentence_start) = &hits[hits_of[hi]];
-                                let rule10 = *sentence_start && is_single(word);
+                                let rule10 = *sentence_start && is_single(&word);
                                 let r10_hit = rule10 && ws.iter().any(|(w, _)| *w == word);
                                 let eps = if *lv == Level::Global { ln.eps_global } else { LEARN_EPS };
                                 match ws.iter().find(|(w, _)| *w == word) {
@@ -4925,25 +5701,25 @@ pub(crate) fn decode_segment_pattern_cached<'a>(
                             if beam > 0 && sc < floor {
                                 continue;
                             }
-                            let before = if tri_on { h.words.last().map_or(start, |w| w.1) } else { "" };
+                            let before = if tri_on { h.words.last().map_or(start, |w| w.1.as_str()) } else { "" };
                             scratch.clear();
                             scratch.push_str(&h.surface);
-                            scratch.push_str(word);
-                            let found = idx.get(scratch.as_str()).and_then(|s| s.find(before, word));
+                            scratch.push_str(&word);
+                            let found = idx.get(scratch.as_str()).and_then(|s| s.find(&cand, tri_on, start, before, &word));
                             match found {
                                 Some(q) if !(sc > cand[q].score) => {}
                                 found => {
                                     let mut words = h.words.clone();
-                                    words.push((ent.pos, word, lp, delta, l, src.reading_idx));
+                                    words.push((ent.pos, word.clone(), lp, delta, l, src.reading_idx));
                                     let surface = scratch.clone();
                                     let slot_idx = match found {
                                         Some(q) => q,
                                         None => {
                                             let q = cand.len();
                                             match idx.get_mut(scratch.as_str()) {
-                                                Some(slot) => slot.push(before, word, q),
+                                                Some(slot) => slot.push(q),
                                                 None => {
-                                                    idx.insert(surface.clone(), CandSlot::One(before, word, q));
+                                                    idx.insert(surface.clone(), CandSlot::One(q));
                                                 }
                                             }
                                             q
@@ -4998,7 +5774,7 @@ pub(crate) fn decode_segment_pattern_cached<'a>(
                 .map(|h| CachedPatternHyp {
                     score: h.score,
                     surface: h.surface.clone(),
-                    words: h.words.iter().map(|&(pos, _, lp, delta, len, r)| (pos, lp, delta, len, r)).collect(),
+                    words: h.words.iter().map(|(pos, _, lp, delta, len, r)| (*pos, *lp, *delta, *len, *r)).collect(),
                     prev: h.prev,
                     last: h.last,
                     boosted: h.boosted,
@@ -5192,7 +5968,7 @@ fn decode_segment_impl<'a>(
                                                 all_resolved = false;
                                                 break 'restore;
                                             };
-                                            words.push((w, *lp, *delta, *l, *sound, *sinit_mark, false));
+                                            words.push((crate::WordBuf::Borrowed(w), *lp, *delta, *l, *sound, *sinit_mark, false));
                                             word_pos.push(None);
                                         }
                                     }
@@ -5230,25 +6006,33 @@ fn decode_segment_impl<'a>(
             }
         }
     }
-    enum CandSlot<'s> {
-        One(&'s str, &'s str, usize),
-        Many(Vec<(&'s str, &'s str, usize)>),
+    enum CandSlot {
+        One(usize),
+        Many(Vec<usize>),
     }
-    impl<'s> CandSlot<'s> {
+    impl CandSlot {
         #[inline]
-        fn find(&self, before: &str, word: &str) -> Option<usize> {
+        fn find(&self, cand: &[Hyp<'_>], tri_on: bool, start: &str, before: &str, word: &str) -> Option<usize> {
+            let matches = |q: usize| {
+                let ws = &cand[q].words;
+                let w_last = ws.last().map_or("", |x| x.0.as_str());
+                let w_before = if tri_on {
+                    if ws.len() >= 2 { ws[ws.len() - 2].0.as_str() } else { start }
+                } else {
+                    ""
+                };
+                w_before == before && w_last == word
+            };
             match self {
-                Self::One(b, w, q) => (*b == before && *w == word).then_some(*q),
-                Self::Many(v) => v.iter().find(|&&(b, w, _)| b == before && w == word).map(|&(_, _, q)| q),
+                Self::One(q) => matches(*q).then_some(*q),
+                Self::Many(v) => v.iter().copied().find(|&q| matches(q)),
             }
         }
         #[inline]
-        fn push(&mut self, before: &'s str, word: &'s str, q: usize) {
+        fn push(&mut self, q: usize) {
             match self {
-                Self::One(b, w, p) => {
-                    *self = Self::Many(vec![(*b, *w, *p), (before, word, q)]);
-                }
-                Self::Many(v) => v.push((before, word, q)),
+                Self::One(p) => *self = Self::Many(vec![*p, q]),
+                Self::Many(v) => v.push(q),
             }
         }
     }
@@ -5257,7 +6041,7 @@ fn decode_segment_impl<'a>(
         let mut col_lookahead: u8 = 0;
         let mut cand: Vec<Hyp<'a>> = Vec::new();
         // One path per (surface, before, last word): keyed by `surface` so lookups probe with `&str` (zero String alloc).
-        let mut idx: HashMap<String, CandSlot<'_>> = HashMap::new();
+        let mut idx: HashMap<String, CandSlot> = HashMap::new();
         // Exact beam-th best score among distinct slots currently in `cand`: any score strictly `< floor` cannot enter top `beam`.
         // Disabled on columns with `mixed` edges so an ordinary hypothesis later replaced by a mixed edge preserves its first-seen slot order.
         let has_mixed_i = mixed.is_some_and(|m| m.0.iter().any(|e| e.0 == i));
@@ -5317,10 +6101,10 @@ fn decode_segment_impl<'a>(
                 };
                 if let (Some(ln), None) = (learned, &src.names) {
                     let words = ln.learner.words_of(span);
-                    let mut seen: HashSet<&str> = entries.iter().map(|&(p, _)| lex.word_of(&lex.cent(p))).collect();
+                    let mut seen: HashSet<crate::WordBuf<'_>> = entries.iter().map(|&(p, _)| lex.word_of(&lex.cent(p))).collect();
                     for p in range.clone().skip(PER_KEY) {
                         let w = lex.word_of(&lex.cent(p));
-                        if words.binary_search(&w).is_ok() && seen.insert(w) {
+                        if words.binary_search(&w.as_str()).is_ok() && seen.insert(w) {
                             entries.push((p, true));
                         }
                     }
@@ -5372,10 +6156,10 @@ fn decode_segment_impl<'a>(
                 }
                 // Lexicon entries (`Some(position)`), then the new words (`None`: no learned boost, no demotion).
                 let items = entries.into_iter().map(|(p, extra)| (p, extra, lex.cent(p))).map(|(p, extra, e)| (Some(p), extra, lex.word_of(&e), e.score));
-                for (p, extra, word, lp0) in items.chain(fresh.iter().map(|&(w, lp)| (None, false, w, lp))) {
-                    let (wid, pb0) = (lex.model_id(lm, word), pow10(lp0));
+                for (p, extra, word, lp0) in items.chain(fresh.iter().map(|&(w, lp)| (None, false, crate::WordBuf::Borrowed(w), lp))) {
+                    let (wid, pb0) = (lex.model_id(lm, &word), pow10(lp0));
                     // Context recurrence (docs/spec/decoder.md §4.6): the pairs inside the word, once per word.
-                    let (in_word, first) = recur.map_or((0, None), |r| (r.hits(word), word.chars().next()));
+                    let (in_word, first) = recur.map_or((0, None), |r| (r.hits(&word), word.chars().next()));
                     // The tolerance penalty rides in the delta (subtracted from the word's term, kept in the path), so that
                     // `Engine::total_score` and the rerank job see the score the decoder used.
                     let delta = p.and_then(|p| dl.iter().find(|&&(q, _)| q == p)).map_or(0.0, |x| x.1) + src.pen;
@@ -5390,7 +6174,7 @@ fn decode_segment_impl<'a>(
                     // The reading is the one the entry is under (`span`: the typed syllable, or a tolerant source's lexicon reading). A word learning
                     // lifted (`was_boosted`) does not take it: the term costs up to LAMBDA * CAP = 8, the lift gives at most 6, and a reading the user taught must stand.
                     let rd_term = match (reading, p, l) {
-                        (Some(rd), Some(_), 1) => rd.term(base, &span[0], word),
+                        (Some(rd), Some(_), 1) => rd.term(base, &span[0], &word),
                         _ => 0.0,
                     };
                     for (hi, h) in hyps[i - l].iter().enumerate() {
@@ -5398,7 +6182,7 @@ fn decode_segment_impl<'a>(
                         if let Some(ln) = learned.filter(|_| p.is_some()) {
                             let (lv, ws, sentence_start, fine) = &hits[hits_of[hi]];
                             // Rule 10 (SINIT): a single character under a sentence-start key, the coarse or the fine one.
-                            let rule10 = *sentence_start && is_single(word);
+                            let rule10 = *sentence_start && is_single(&word);
                             let r10_hit = rule10 && (ws.iter().any(|(w, _)| *w == word) || fine.iter().any(|(w, _)| *w == word));
                             let eps = if *lv == Level::Global { ln.eps_global } else { LEARN_EPS };
                             // eps 0 switches the level off, for `extra` entries too: `best + 0` would
@@ -5455,16 +6239,16 @@ fn decode_segment_impl<'a>(
                         if beam > 0 && !has_mixed_i && sc < floor {
                             continue;
                         }
-                        let before = if tri_on { h.words.last().map_or(start, |w| w.0) } else { "" };
+                        let before = if tri_on { h.words.last().map_or(start, |w| w.0.as_str()) } else { "" };
                         scratch.clear();
                         scratch.push_str(&h.surface);
-                        scratch.push_str(word);
-                        let found = idx.get(scratch.as_str()).and_then(|s| s.find(before, word));
+                        scratch.push_str(&word);
+                        let found = idx.get(scratch.as_str()).and_then(|s| s.find(&cand, tri_on, start, before, &word));
                         match found {
                             Some(q) if !(sc > cand[q].score) => {}
                             found => {
                                 let mut words = h.words.clone();
-                                words.push((word, lp, delta, l, src.sound, sinit_mark, false));
+                                words.push((word.clone(), lp, delta, l, src.sound, sinit_mark, false));
                                 let word_pos = if zcache_open {
                                     let mut wp = h.word_pos.clone();
                                     wp.push(p);
@@ -5485,9 +6269,9 @@ fn decode_segment_impl<'a>(
                                     None => {
                                         let q = cand.len();
                                         match idx.get_mut(scratch.as_str()) {
-                                            Some(slot) => slot.push(before, word, q),
+                                            Some(slot) => slot.push(q),
                                             None => {
-                                                idx.insert(surface.clone(), CandSlot::One(before, word, q));
+                                                idx.insert(surface.clone(), CandSlot::One(q));
                                             }
                                         }
                                         q
@@ -5529,8 +6313,8 @@ fn decode_segment_impl<'a>(
         for &(_, han) in mixed.iter().flat_map(|m| m.0).filter(|e| e.0 == i) {
             let Some(s) = cand.iter().filter(|h| !h.words[0].6).map(|h| h.score).max_by(f64::total_cmp) else { continue };
             let sc = s + mixed.map_or(0.0, |m| m.1);
-            let nh = Hyp { score: sc, surface: han.to_string(), words: vec![(han, sc, 0.0, i, false, None, true)], word_pos: Vec::new(), word_readings: Vec::new(), prev: start_id, last: lex.model_id(lm, han), ctx: lm.ctx_of(None), tri: None, boosted: false };
-            match idx.get(han).and_then(|s| s.find(if tri_on { start } else { "" }, han)) {
+            let nh = Hyp { score: sc, surface: han.to_string(), words: vec![(crate::WordBuf::Borrowed(han), sc, 0.0, i, false, None, true)], word_pos: Vec::new(), word_readings: Vec::new(), prev: start_id, last: lex.model_id(lm, han), ctx: lm.ctx_of(None), tri: None, boosted: false };
+            match idx.get(han).and_then(|s| s.find(&cand, tri_on, start, if tri_on { start } else { "" }, han)) {
                 Some(q) => cand[q] = nh,
                 None => cand.push(nh),
             }
@@ -5553,13 +6337,13 @@ fn decode_segment_impl<'a>(
                                 .words
                                 .iter()
                                 .zip(h.word_pos.iter())
-                                .map(|(&(w, lp, delta, l, sound, sinit_mark, _), pos)| {
+                                .map(|((w, lp, delta, l, sound, sinit_mark, _), pos)| {
                                     let wref = match *pos {
                                         Some(p) => CachedWordRef::Lex(p),
                                         None => CachedWordRef::Fresh { start, word: w.to_string() },
                                     };
-                                    start += l;
-                                    (wref, lp, delta, l, sound, sinit_mark)
+                                    start += *l;
+                                    (wref, *lp, *delta, *l, *sound, *sinit_mark)
                                 })
                                 .collect();
                             CachedZhuyinHyp {
@@ -5687,7 +6471,7 @@ pub type ScoredToneless<'a> = (f64, Vec<DecodedTonelessWord<'a>>);
 
 /// Drops per-word readings so a toneless n-best list can pass directly into `rerank_pool` and `rerank`.
 pub fn toneless_to_scored<'a>(paths: &[ScoredToneless<'a>]) -> Vec<Scored<'a>> {
-    paths.iter().map(|(sc, ws)| (*sc, ws.iter().map(|(w, _)| *w).collect())).collect()
+    paths.iter().map(|(sc, ws)| (*sc, ws.iter().map(|(w, _)| w.clone()).collect())).collect()
 }
 
 struct TonelessHyp<'a> {
@@ -5705,7 +6489,7 @@ struct TonelessItem<'a> {
     extra: bool,
     pen: f64,
     sound: bool,
-    word: &'a str,
+    word: crate::WordBuf<'a>,
     lp0: f64,
     best: f64,
     r_span: Vec<String>,
@@ -5732,7 +6516,7 @@ where
     let tl = base.toneless();
     let sound_mask = fuzzy & crate::fuzzy::FUZZY_SOUND;
     let mut out: Vec<TonelessItem<'f>> = Vec::new();
-    let mut exact_words: HashSet<&str> = HashSet::new();
+    let mut exact_words: HashSet<crate::WordBuf<'f>> = HashSet::new();
 
     for combo in &combos {
         let sids = tl.find_exact(combo);
@@ -5786,12 +6570,12 @@ where
             }
         }
 
-        let mut seen_pair: HashSet<(&str, Vec<String>)> = HashSet::new();
+        let mut seen_pair: HashSet<(crate::WordBuf<'f>, Vec<String>)> = HashSet::new();
         for (p, lp0, r_span, range, is_colloq) in pooled {
             let word = lex.word_of(&lex.cent(p));
-            if seen_pair.insert((word, r_span.clone())) {
+            if seen_pair.insert((word.clone(), r_span.clone())) {
                 if !is_colloq {
-                    exact_words.insert(word);
+                    exact_words.insert(word.clone());
                 }
                 out.push(TonelessItem {
                     pos: Some(p),
@@ -5816,8 +6600,8 @@ where
                 for p in range.clone() {
                     let e = lex.cent(p);
                     let w = lex.word_of(&e);
-                    if words.binary_search(&w).is_ok() && seen_pair.insert((w, r_span.clone())) {
-                        exact_words.insert(w);
+                    if words.binary_search(&w.as_str()).is_ok() && seen_pair.insert((w.clone(), r_span.clone())) {
+                        exact_words.insert(w.clone());
                         out.push(TonelessItem {
                             pos: Some(p),
                             extra: true,
@@ -5843,7 +6627,7 @@ where
                     extra: false,
                     pen: 0.0,
                     sound: false,
-                    word,
+                    word: crate::WordBuf::Borrowed(word),
                     lp0: newword_score(wt),
                     best: 0.0,
                     r_span: reading.to_vec(),
@@ -5854,7 +6638,7 @@ where
     }
 
     if sound_mask != 0 {
-        let mut f_best: HashMap<&str, (usize, f64, Vec<String>, std::ops::Range<usize>)> = HashMap::new();
+        let mut f_best: HashMap<crate::WordBuf<'f>, (usize, f64, Vec<String>, std::ops::Range<usize>)> = HashMap::new();
         for fcombo in tl.span_fuzzy_indexed(span_segs, sound_mask) {
             for &sid in tl.find_exact(&fcombo) {
                 if sid.is_colloq() {
@@ -5868,11 +6652,11 @@ where
                 for p in r_iter {
                     let e = lex.cent(p);
                     let w = lex.word_of(&e);
-                    if exact_words.contains(w) {
+                    if exact_words.contains(w.as_str()) {
                         continue;
                     }
                     let lp0 = e.score;
-                    let replace = f_best.get(w).is_none_or(|e| lp0 > e.1);
+                    let replace = f_best.get(w.as_str()).is_none_or(|e| lp0 > e.1);
                     if replace {
                         f_best.insert(w, (p, lp0, r_span.clone(), range.clone()));
                     }
@@ -5880,7 +6664,7 @@ where
             }
         }
         let mut fuzzy_list: Vec<_> = f_best.into_iter().collect();
-        fuzzy_list.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1).then_with(|| a.0.cmp(b.0)));
+        fuzzy_list.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1).then_with(|| a.0.cmp(&b.0)));
         if let Some(cap) = cap_exact {
             fuzzy_list.truncate(cap);
         }
@@ -6198,25 +6982,33 @@ fn decode_segment_toneless_impl<'a>(
         }
     }
 
-    enum TCandSlot<'s> {
-        One(&'s str, &'s str, usize),
-        Many(Vec<(&'s str, &'s str, usize)>),
+    enum TCandSlot {
+        One(usize),
+        Many(Vec<usize>),
     }
-    impl<'s> TCandSlot<'s> {
+    impl TCandSlot {
         #[inline]
-        fn find(&self, before: &str, word: &str) -> Option<usize> {
+        fn find(&self, cand: &[TonelessHyp<'_>], tri_on: bool, start: &str, before: &str, word: &str) -> Option<usize> {
+            let matches = |q: usize| {
+                let ws = &cand[q].words;
+                let w_last = ws.last().map_or("", |x| (x.0).0.as_str());
+                let w_before = if tri_on {
+                    if ws.len() >= 2 { (ws[ws.len() - 2].0).0.as_str() } else { start }
+                } else {
+                    ""
+                };
+                w_before == before && w_last == word
+            };
             match self {
-                Self::One(b, w, q) => (*b == before && *w == word).then_some(*q),
-                Self::Many(v) => v.iter().find(|&&(b, w, _)| b == before && w == word).map(|&(_, _, q)| q),
+                Self::One(q) => matches(*q).then_some(*q),
+                Self::Many(v) => v.iter().copied().find(|&q| matches(q)),
             }
         }
         #[inline]
-        fn push(&mut self, before: &'s str, word: &'s str, q: usize) {
+        fn push(&mut self, q: usize) {
             match self {
-                Self::One(b, w, p) => {
-                    *self = Self::Many(vec![(*b, *w, *p), (before, word, q)]);
-                }
-                Self::Many(v) => v.push((before, word, q)),
+                Self::One(p) => *self = Self::Many(vec![*p, q]),
+                Self::Many(v) => v.push(q),
             }
         }
     }
@@ -6225,7 +7017,7 @@ fn decode_segment_toneless_impl<'a>(
     for i in (reuse_k + 1)..=n {
         let mut col_lookahead: u8 = 0;
         let mut cand: Vec<TonelessHyp<'a>> = Vec::new();
-        let mut idx: HashMap<String, TCandSlot<'_>> = HashMap::new();
+        let mut idx: HashMap<String, TCandSlot> = HashMap::new();
         for l in 1..=max_l.min(i) {
             if hyps[i - l].is_empty() {
                 continue;
@@ -6249,15 +7041,15 @@ fn decode_segment_toneless_impl<'a>(
             for item in items {
                 let p = item.pos;
                 let dl = if demote && p.is_some() { lex.deltas_in(&item.range) } else { &[] };
-                let (wid, pb0) = (lex.model_id(lm, item.word), pow10(item.lp0));
-                let (in_word, first) = recur.map_or((0, None), |r| (r.hits(item.word), item.word.chars().next()));
+                let (wid, pb0) = (lex.model_id(lm, &item.word), pow10(item.lp0));
+                let (in_word, first) = recur.map_or((0, None), |r| (r.hits(&item.word), item.word.chars().next()));
                 let delta = p.and_then(|q| dl.iter().find(|&&(x, _)| x == q)).map_or(0.0, |x| x.1) + item.pen;
                 let delta = match (boost, p) {
                     (Some((pos, v)), Some(q)) if pos.binary_search(&q).is_ok() => delta - v,
                     _ => delta,
                 };
                 let rd_term = match (reading, p, l) {
-                    (Some(rd), Some(_), 1) => rd.term(base, &item.r_span[0], item.word),
+                    (Some(rd), Some(_), 1) => rd.term(base, &item.r_span[0], &item.word),
                     _ => 0.0,
                 };
                 let has_read_learn = learn.filter(|_| p.is_some() && learn.is_some_and(|ln| ln.learner.has_reading(&item.r_span)));
@@ -6290,7 +7082,7 @@ fn decode_segment_toneless_impl<'a>(
                                                 coarse_hits.extend(ws);
                                             }
                                         }
-                                        Some(SinitLayer::Mid | SinitLayer::Fine) if l == 1 && is_single(item.word) => {
+                                        Some(SinitLayer::Mid | SinitLayer::Fine) if l == 1 && is_single(&item.word) => {
                                             let (lv, ws) = ln.learner.lookup(k, &item.r_span, ln.today);
                                             if lv == Level::Exact {
                                                 fine_hits.extend(ws);
@@ -6305,7 +7097,7 @@ fn decode_segment_toneless_impl<'a>(
                                     coarse_hits = ws;
                                 }
                             }
-                            let rule10 = is_single(item.word);
+                            let rule10 = is_single(&item.word);
                             let r10_hit = rule10
                                 && (coarse_hits.iter().any(|(w, _)| *w == item.word) || fine_hits.iter().any(|(w, _)| *w == item.word));
                             let eps = if best_lv == Level::Global { ln.eps_global } else { LEARN_EPS };
@@ -6366,24 +7158,24 @@ fn decode_segment_toneless_impl<'a>(
                         _ => delta,
                     };
                     let sc = h.score + (term - delta) + if was_boosted { 0.0 } else { rd_term };
-                    let before = if tri_on { h.words.last().map_or(start, |w| (w.0).0) } else { "" };
+                    let before = if tri_on { h.words.last().map_or(start, |w| (w.0).0.as_str()) } else { "" };
                     scratch.clear();
                     scratch.push_str(&h.surface);
-                    scratch.push_str(item.word);
-                    let found = idx.get(scratch.as_str()).and_then(|s| s.find(before, item.word));
+                    scratch.push_str(&item.word);
+                    let found = idx.get(scratch.as_str()).and_then(|s| s.find(&cand, tri_on, start, before, &item.word));
                     match found {
                         Some(q) if !(sc > cand[q].score) => {}
                         found => {
                             let arc = r_arc.get_or_insert_with(|| Arc::<[String]>::from(item.r_span.as_slice()));
                             let mut words = h.words.clone();
-                            words.push(((item.word, lp, delta, l, item.sound, sinit_mark, false), p, Arc::clone(arc)));
+                            words.push(((item.word.clone(), lp, delta, l, item.sound, sinit_mark, false), p, Arc::clone(arc)));
                             let surface = scratch.clone();
                             if found.is_none() {
                                 let q = cand.len();
                                 match idx.get_mut(scratch.as_str()) {
-                                    Some(slot) => slot.push(before, item.word, q),
+                                    Some(slot) => slot.push(q),
                                     None => {
-                                        idx.insert(surface.clone(), TCandSlot::One(before, item.word, q));
+                                        idx.insert(surface.clone(), TCandSlot::One(q));
                                     }
                                 }
                             }
@@ -6405,22 +7197,22 @@ fn decode_segment_toneless_impl<'a>(
             let nh = TonelessHyp {
                 score: sc,
                 surface: han.to_string(),
-                words: vec![((han, sc, 0.0, i, false, None, true), None, Arc::<[String]>::from(r_span))],
+                words: vec![((crate::WordBuf::Borrowed(han), sc, 0.0, i, false, None, true), None, Arc::<[String]>::from(r_span))],
                 prev: start_id,
                 last: lex.model_id(lm, han),
                 ctx: lm.ctx_of(None),
                 tri: None,
             };
             let before = if tri_on { start } else { "" };
-            match idx.get(han).and_then(|s| s.find(before, han)) {
+            match idx.get(han).and_then(|s| s.find(&cand, tri_on, start, before, han)) {
                 Some(q) if !(sc > cand[q].score) => {}
                 Some(q) => cand[q] = nh,
                 None => {
                     let q = cand.len();
                     match idx.get_mut(han) {
-                        Some(slot) => slot.push(before, han, q),
+                        Some(slot) => slot.push(q),
                         None => {
-                            idx.insert(han.to_string(), TCandSlot::One(before, han, q));
+                            idx.insert(han.to_string(), TCandSlot::One(q));
                         }
                     }
                     cand.push(nh);
@@ -6571,7 +7363,7 @@ impl<'a> TonelessScoreEnv<'a> {
         let mut lp = item.lp0;
         let mut was_boosted = false;
         let mut learned_weight = 0.0;
-        if let (Some((_, _, eps_g)), Some((lv, w))) = (self.scfg.learner, lookup_learned(&self.scfg, &item.r_span, item.word)) {
+        if let (Some((_, _, eps_g)), Some((lv, w))) = (self.scfg.learner, lookup_learned(&self.scfg, &item.r_span, &item.word)) {
             if lv != Level::Global {
                 learned_weight = w;
             }
@@ -6587,14 +7379,14 @@ impl<'a> TonelessScoreEnv<'a> {
             }
         }
         let pb = pow10(lp);
-        let wid = self.capped.model_id(self.lm, item.word);
+        let wid = self.capped.model_id(self.lm, &item.word);
         let prob = if was_boosted {
             self.lm.prob_learned(self.ctx, wid, pb)
         } else {
             self.lm.prob_tri(self.scoring, self.tri, self.ctx, wid, pb)
         };
         let rd_term = match (self.scfg.reading, p, item.r_span.len()) {
-            (Some(rd), Some(_), 1) if !was_boosted => rd.term(&self.capped.base, &item.r_span[0], item.word),
+            (Some(rd), Some(_), 1) if !was_boosted => rd.term(&self.capped.base, &item.r_span[0], &item.word),
             _ => 0.0,
         };
         TonelessScore {
@@ -6623,7 +7415,7 @@ fn newword_toneless_item<'a>(r_span: &[String], word: &'a str, wt: f64) -> Tonel
         extra: false,
         pen: 0.0,
         sound: false,
-        word,
+        word: crate::WordBuf::Borrowed(word),
         lp0: newword_score(wt),
         best: 0.0,
         r_span: r_span.to_vec(),
@@ -6986,7 +7778,7 @@ impl<'a> FlypyCompEnv<'a> {
             extra: false,
             pen: 0.0,
             sound: false,
-            word: &w,
+            word: crate::WordBuf::Borrowed(&w),
             lp0: e.score,
             best: r_best,
             r_span,
@@ -7230,7 +8022,7 @@ impl<'a> FlypyCompEnv<'a> {
             let w_next = self.idx.hword(hit);
             let r_next = self.idx.reading_names(hit);
             let exact_trailing = allowed_bodies.is_some() && r_next.len() == 1;
-            let comp = self.score_continuation(w_next, &r_next, self.idx.hlp(hit), Some(wid), exact_trailing);
+            let comp = self.score_continuation(&w_next, &r_next, self.idx.hlp(hit), Some(wid), exact_trailing);
             self.upsert(map, comp);
         }
     }
@@ -7917,7 +8709,7 @@ pub(crate) mod tests {
         decode_segment_learned(lex, &syls, lm, 0.5, "<s>", End::Eos, 64, None, demote)
             .unwrap()
             .into_iter()
-            .map(|(s, ws)| (ws.iter().map(|w| w.0).collect(), s))
+            .map(|(s, ws)| (ws.iter().map(|w| w.0.as_str()).collect(), s))
             .collect()
     }
 
@@ -8071,7 +8863,7 @@ pub(crate) mod tests {
         let syls: Vec<String> = ["ㄒㄧㄚˋ", "ㄌㄞˊ", "ㄈㄣ", "ㄒㄧ"].iter().map(|s| s.to_string()).collect();
         let out = decode_segment_learned(&capped, &syls, &lm, 0.5, "<s>", End::Eos, 64, None, true).unwrap();
         assert_eq!(out.len(), 1, "the surface is listed once");
-        let words: Vec<&str> = out[0].1.iter().map(|x| x.0).collect();
+        let words: Vec<&str> = out[0].1.iter().map(|x| x.0.as_str()).collect();
         assert_eq!(words, ["下", "來", "分析"]);
         assert_eq!(out[0].0, split_all + lm.eos(0.5, "分析"));
     }
@@ -8541,13 +9333,13 @@ pub(crate) mod tests {
         let lex = Arc::new(Lexicon::parse(&text).unwrap());
         let capped = CappedLexicon::new(lex.clone(), "", &lm, None).unwrap();
         let syls = vec!["ㄗ".to_string()];
-        let window: Vec<&str> = lex.tolerant_words(&syls, 0b0010, &[]).into_iter().map(|(w, _)| w).collect();
+        let window: Vec<String> = lex.tolerant_words(&syls, 0b0010, &[]).into_iter().map(|(w, _)| w.to_string()).collect();
         assert_eq!(window.len(), 14, "the window lists every tolerant word: {window:?}");
-        assert!(!window.contains(&"乙"), "a word of the typed reading is not a tolerant one");
-        let picked: Vec<&str> = capped
+        assert!(!window.iter().any(|w| w == "乙"), "a word of the typed reading is not a tolerant one");
+        let picked: Vec<String> = capped
             .sources(&lex.ids(&syls), &syls, 0b0010, crate::fuzzy::DELTA_SOUND, None)
             .iter()
-            .flat_map(|src| src.picked.iter().map(|&p| capped.word_of(&capped.cent(p))))
+            .flat_map(|src| src.picked.iter().map(|&p| capped.word_of(&capped.cent(p)).to_string()))
             .collect();
         assert_eq!(picked, window[..PER_KEY], "the decoder takes the window's best PER_KEY, in the same order");
     }
@@ -8555,7 +9347,7 @@ pub(crate) mod tests {
     /// The pool rule on hand-made n-bests: a fuzzy first path is a skip; otherwise the first `topk` paths without a fuzzy word, in order.
     #[test]
     fn rerank_pool_takes_the_first_non_fuzzy_paths_and_skips_a_fuzzy_first() {
-        let path = |f: bool| (0.0, vec![("x", 0.0, 0.0, 1, false, None, false), ("y", 0.0, 0.0, 1, f, None, false)]);
+        let path = |f: bool| (0.0, vec![(crate::WordBuf::Borrowed("x"), 0.0, 0.0, 1, false, None, false), (crate::WordBuf::Borrowed("y"), 0.0, 0.0, 1, f, None, false)]);
         let nb = |fz: &[bool]| fz.iter().map(|&f| path(f)).collect::<Vec<Scored>>();
         assert_eq!(rerank_pool(&nb(&[false, true, false, false, true, false]), 3), Some(vec![0, 2, 3]));
         assert_eq!(rerank_pool(&nb(&[false, true, false]), 8), Some(vec![0, 2]), "fewer than topk: all of them");
@@ -8748,7 +9540,7 @@ pub(crate) mod tests {
     #[test]
     fn successors_bounds_and_search() {
         let empty_raw = MappedBytes::Mem(Vec::new());
-        let empty = Successors { raw: &empty_raw, off: 0, len: 0, low24: false };
+        let empty = Successors { raw: &empty_raw, off: 0, len: 0, low24: false, fence: SuccFence::None };
         assert_eq!(empty.len(), 0);
         assert!(empty.is_empty());
         assert_eq!(empty.get(0), None);
@@ -8762,7 +9554,7 @@ pub(crate) mod tests {
             bytes.extend(x.to_le_bytes());
         }
         let raw = MappedBytes::Mem(bytes);
-        let s = Successors { raw: &raw, off: 0, len: 4, low24: false };
+        let s = Successors { raw: &raw, off: 0, len: 4, low24: false, fence: SuccFence::None };
         assert_eq!(s.len(), 4);
         assert!(!s.is_empty());
         assert_eq!(s.get(0), Some(2));
@@ -8796,15 +9588,15 @@ pub(crate) mod tests {
             let bits = |c: &CappedLexicon| c.entries(k).into_iter().map(|(w, s)| (w.to_string(), s.to_bits())).collect::<Vec<_>>();
             assert_eq!(bits(a), bits(b), "{what}: capped entries of {k:?}");
             for (w, _) in a.entries(k) {
-                let d = |c: &CappedLexicon| c.best_lp_delta(k, w).map(|(s, d)| (s.to_bits(), d.to_bits()));
-                assert_eq!((d(a), a.is_pack(w)), (d(b), b.is_pack(w)), "{what}: demotion or forced mark of {w} under {k:?}");
+                let d = |c: &CappedLexicon| c.best_lp_delta(k, &w).map(|(s, d)| (s.to_bits(), d.to_bits()));
+                assert_eq!((d(a), a.is_pack(&w)), (d(b), b.is_pack(&w)), "{what}: demotion or forced mark of {w} under {k:?}");
                 words.insert(w.to_string());
             }
         }
         // The colloquial rows are capped like any other word: asked for with the switch on, under every reading that has one.
         for k in &keys {
             for (w, _) in a.base().entries_with(k, true) {
-                let d = |c: &CappedLexicon| c.best_lp_delta_with(k, w, true).map(|(s, d)| (s.to_bits(), d.to_bits()));
+                let d = |c: &CappedLexicon| c.best_lp_delta_with(k, &w, true).map(|(s, d)| (s.to_bits(), d.to_bits()));
                 assert_eq!(d(a), d(b), "{what}: colloquial-switch score of {w} under {k:?}");
                 words.insert(w.to_string());
             }
@@ -9155,7 +9947,7 @@ pub(crate) mod tests {
         ];
         let fz = decode_segment_fuzzy(&capped, &syls, &lm, 0.5, "<s>", End::Eos, 64, None, true, 0, crate::fuzzy::DELTA_SOUND, None, None, None).unwrap();
         let pt = decode_segment_pattern(&capped, &index, &units, &lm, 0.5, "<s>", End::Eos, 64, None, true).unwrap();
-        let surface = |ws: &[DecodedWord]| ws.iter().map(|w| w.0).collect::<String>();
+        let surface = |ws: &[DecodedWord]| ws.iter().map(|w| w.0.as_str()).collect::<String>();
         assert_eq!(pt.len(), fz.len(), "same number of n-best paths");
         for ((ps, pw), (fs, fw)) in pt.iter().zip(&fz) {
             assert_eq!(surface(pw), surface(fw));
@@ -9179,12 +9971,12 @@ pub(crate) mod tests {
 
         let units = [Unit::Full("ㄒㄧ".to_string()), Unit::Abbr(vec!['ㄏ'])];
         let out = decode_segment_pattern(&capped, &index, &units, &lm, 0.5, "<s>", End::Eos, 64, None, true).unwrap();
-        let top: String = out[0].1.iter().map(|w| w.0).collect();
+        let top: String = out[0].1.iter().map(|w| w.0.as_str()).collect();
         assert_eq!(top, "喜歡");
 
         let abbr_only = [Unit::Abbr(vec!['ㄙ', 'ㄕ']), Unit::Abbr(vec!['ㄅ']), Unit::Abbr(vec!['ㄙ', 'ㄕ'])];
         let out = decode_segment_pattern(&capped, &index, &abbr_only, &lm, 0.5, "<s>", End::Eos, 64, None, true).unwrap();
-        let top: String = out[0].1.iter().map(|w| w.0).collect();
+        let top: String = out[0].1.iter().map(|w| w.0.as_str()).collect();
         assert_eq!(top, "是不是");
     }
 
@@ -9257,7 +10049,7 @@ pub(crate) mod tests {
         let capped_q = CappedLexicon::new(lex_q, "", &lm, Some(&dem_q)).unwrap();
         let units_q = [Unit::AnyOf(vec![("ㄙ".into(), 0.0), ("ㄕ".into(), 2.75)])];
         let out_q = decode_segment_pattern(&capped_q, &idx_q, &units_q, &lm, 0.5, "<s>", End::Eos, 32, None, true).unwrap();
-        let surfs: Vec<String> = out_q.iter().map(|(_, ws)| ws.iter().map(|w| w.0).collect()).collect();
+        let surfs: Vec<String> = out_q.iter().map(|(_, ws)| ws.iter().map(|w| w.0.as_str()).collect()).collect();
         assert!(surfs.contains(&"乙".to_string()), "4 Pareto readings of 甲 must not evict 乙 from PATTERN_WORDS_PENALIZED: {surfs:?}");
 
         // 2. Learning branch preservation: when reading 1 has a learning record (`has_reading`), reading 2 of the same word
@@ -9711,12 +10503,76 @@ pub(crate) mod tests {
         );
     }
 
+    /// A `refill` row (docs/spec/lexicon-and-packs.md §1.4) does not make its word an overlay word, on the text path (`CappedCore::build`)
+    /// and on the streamed path (`feed_line` → `with_word_masks`) alike; the same row under any other tag does.
+    #[test]
+    fn refill_rows_do_not_make_overlay_words() {
+        let lm = Lm::parse(&tiny()).unwrap();
+        let lex = Arc::new(Lexicon::parse("ㄊㄞˊ-ㄅㄟˇ 台北 -2.0\nㄊㄞˊ 台 -3.0\nㄅㄟˇ 北 -3.0\n").unwrap());
+        let colloq: HashSet<&str> = HashSet::new();
+        let none = CappedCore::build(&lex, "", "", &lm, None, None);
+        for (tag, capped) in [(REFILL_TAG, false), (REFILL_PRED_TAG, false), ("manual", true)] {
+            let row = format!("ㄅㄛˋ\t北\t-6.8\t{tag}");
+            let text = CappedCore::build(&lex, &format!("{row}\n"), "", &lm, None, None);
+            let mut cap = CapMask::new(&lex);
+            cap.feed_line(&lex, &colloq, &row, false);
+            let streamed = CappedCore::with_word_masks(&lex, &cap, &lm, None);
+            assert_eq!(text.cap_bits_sha256(), streamed.cap_bits_sha256(), "{tag}");
+            assert_eq!(text.cap_bits_sha256() != none.cap_bits_sha256(), capped, "{tag}");
+        }
+        // A refill row never clears the bit another source's row of the word sets, whichever comes first, on both paths.
+        let manual_only = CappedCore::build(&lex, "ㄅㄟˇ\t北\t-3.0\tmanual\n", "", &lm, None, None).cap_bits_sha256();
+        for tag in ["manual", "wikt", "zhwiki", "names", "slang"] {
+            let other = format!("ㄅㄟˇ\t北\t-3.0\t{tag}");
+            let refill = format!("ㄅㄛˋ\t北\t-6.8\t{REFILL_TAG}");
+            for rows in [[other.as_str(), refill.as_str()], [refill.as_str(), other.as_str()]] {
+                let text = CappedCore::build(&lex, &format!("{}\n{}\n", rows[0], rows[1]), "", &lm, None, None);
+                let mut cap = CapMask::new(&lex);
+                rows.iter().for_each(|r| cap.feed_line(&lex, &colloq, r, tag == "names"));
+                let streamed = CappedCore::with_word_masks(&lex, &cap, &lm, None);
+                assert_eq!(text.cap_bits_sha256(), manual_only, "{tag} {rows:?}");
+                assert_eq!(streamed.cap_bits_sha256(), manual_only, "{tag} {rows:?}");
+            }
+        }
+    }
+
+    /// The readings the zhuyin prediction list leaves out (`PredExcl`, docs/spec/prediction.md §2.6) come out the same on the text path
+    /// (`CappedCore::build`), the streamed path (`feed_line` → `with_word_masks`) and the mapped path (`feed_curated_line_view` →
+    /// `set_curated`): only `REFILL_TAG` rows, keyed by word and the lexicon's reading index, out of `cap_bits_sha256`.
+    #[test]
+    fn pred_excl_is_the_same_on_every_load_path() {
+        let lm = Lm::parse(&tiny()).unwrap();
+        let lex = Lexicon::parse("ㄅㄟˇ 北 -3.0\nㄅㄛˋ 北 -6.8\nㄅㄛˋ 播 -4.0\nㄉㄚˋ 大 -3.0\nㄉㄞˋ 大 -3.5\nㄊㄞˊ 台 -3.0\n").unwrap();
+        let rows = ["ㄅㄛˋ\t北\t-6.8\trefill", "ㄉㄞˋ\t大\t-3.5\trefill-pred", "ㄊㄞˊ\t台\t-3.0\tmanual", "ㄇㄚ\t北\t-6.8\trefill"];
+        let text = CappedCore::build(&lex, &(rows.join("\n") + "\n"), "", &lm, None, None);
+        let lv = lex.startup_view();
+        let want = PredExcl::new(vec![(lv.find_wix("北").unwrap(), lv.find(&[lex.syl_id("ㄅㄛˋ").unwrap()]).unwrap() as u32)]);
+        assert_eq!(*text.pred_excl, want, "one pair: the refill-pred row and the row naming no entry (ㄇㄚ) add none");
+        assert_eq!(want.len(), 1);
+        let colloq: HashSet<&str> = HashSet::new();
+        let mut cap = CapMask::new(&lex);
+        rows.iter().for_each(|r| cap.feed_line(&lex, &colloq, r, false));
+        assert_eq!(*CappedCore::with_word_masks(&lex, &cap, &lm, None).pred_excl, want);
+        let mut mapped = CapMask::new(&lex);
+        let mut none = None;
+        rows.iter().for_each(|r| mapped.feed_curated_line_view(&lv, &mut none, r, false));
+        let mut core = CappedCore::with_word_masks(&lex, &CapMask::new(&lex), &lm, None);
+        assert_eq!(*core.pred_excl, PredExcl::default());
+        let sha = core.cap_bits_sha256();
+        core.set_curated(&mapped);
+        assert_eq!(*core.pred_excl, want);
+        assert_eq!(core.cap_bits_sha256(), sha, "the exclusions are no capping bits");
+        let w = lv.find_wix("北").unwrap();
+        assert!(want.has_word(w) && !want.contains(w, lv.find(&[lex.syl_id("ㄅㄟˇ").unwrap()]).unwrap() as u32));
+        assert!(!want.has_word(lv.find_wix("播").unwrap()) && !want.has_word(u32::MAX));
+    }
+
     #[test]
     fn curated_bits_do_not_change_cap_bits_sha256() {
         let lm = Lm::parse(&tiny()).unwrap();
         let lex = Arc::new(Lexicon::parse("ㄊㄞˊ-ㄅㄟˇ 台北 -2.0\nㄊㄞˊ 台 -3.0\nㄅㄟˇ 北 -3.0\n").unwrap());
         let overlay = "ㄊㄞˊ-ㄅㄟˇ\t台北\t-2.5\tslang\n";
-        let colloq = HashSet::new();
+        let colloq: HashSet<&str> = HashSet::new();
         let mut cap = CapMask::new(&lex);
         cap.feed_line(&lex, &colloq, "ㄊㄞˊ-ㄅㄟˇ\t台北\t-2.5\tslang", false);
         let without = CappedCore::build(&lex, overlay, "", &lm, None, None);
@@ -10593,5 +11449,590 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    fn build_v1_bytes_for_seen(words: &[&str], uni: &[u64], ctxs: &[(u32, u64, &[(u32, u32)])]) -> Vec<u8> {
+        let mut b = b"SJLM0001".to_vec();
+        b.extend_from_slice(&(words.len() as u32).to_le_bytes());
+        b.extend_from_slice(&100u64.to_le_bytes());
+        b.extend_from_slice(&10u64.to_le_bytes());
+        b.extend_from_slice(&0.75f64.to_le_bytes());
+        for w in words {
+            b.extend_from_slice(&(w.len() as u16).to_le_bytes());
+            b.extend_from_slice(w.as_bytes());
+        }
+        for &u in uni {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        b.extend_from_slice(&(ctxs.len() as u32).to_le_bytes());
+        for &(cid, _, _) in ctxs {
+            b.extend_from_slice(&cid.to_le_bytes());
+        }
+        for &(_, tot, _) in ctxs {
+            b.extend_from_slice(&tot.to_le_bytes());
+        }
+        let mut off = 0u32;
+        for &(_, _, es) in ctxs {
+            b.extend_from_slice(&off.to_le_bytes());
+            off += es.len() as u32;
+        }
+        b.extend_from_slice(&off.to_le_bytes());
+        b.extend_from_slice(&off.to_le_bytes()); // e
+        for &(_, _, es) in ctxs {
+            for &(w, _) in es {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for &(_, _, es) in ctxs {
+            for &(_, k) in es {
+                b.extend_from_slice(&k.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn plain_ctx_seen_chunk_parity_and_lock_reduction() {
+        if std::env::var_os("SHANJIE_SEEN_CHUNK_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "lm::tests::plain_ctx_seen_chunk_parity_and_lock_reduction",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("SHANJIE_SEEN_CHUNK_CHILD", "1")
+                .output()
+                .expect("spawn isolated seen chunk child");
+            assert!(
+                out.status.success(),
+                "isolated seen chunk child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        assert!(std::mem::size_of::<SeenIter<'_>>() <= 4096, "SeenIter exceeds 4 KiB stack budget");
+
+        let lens = [0usize, 1, 63, 64, 65, 1023, 1024, 1025, 10_500];
+        let max_len = *lens.iter().max().unwrap();
+        let mut word_strs = Vec::with_capacity(max_len + 2);
+        word_strs.push("<s>".to_string());
+        word_strs.push("</s>".to_string());
+        for i in 0..max_len {
+            // Fixed-width ASCII sorted strictly ascending.
+            word_strs.push(format!("w{i:05}"));
+        }
+        let words: Vec<&str> = word_strs.iter().map(String::as_str).collect();
+        let uni: Vec<u64> = (0..words.len()).map(|i| if i < 2 { 0 } else { (i as u64 % 300) + 1 }).collect();
+
+        // Build rows covering empty, boundary lengths, sparse/continuous >=255 overflows (>256 total),
+        // and a 10,500-entry long row. Include zero counts for V1 (valid in V1) and only >=1 for V2.
+        let mut v1_rows: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut v2_rows: Vec<Vec<(u32, u32)>> = Vec::new();
+        let mut v1_ctxs: Vec<(u32, u64, &[ (u32, u32) ])> = Vec::new();
+        let mut v2_ctxs: Vec<(u32, u64, &[ (u32, u32) ])> = Vec::new();
+        for (ri, &len) in lens.iter().enumerate() {
+            let mut r1 = Vec::with_capacity(len);
+            let mut r2 = Vec::with_capacity(len);
+            for j in 0..len {
+                let w = (j + 2) as u32;
+                let k2 = if len == 10_500 {
+                    // Dense overflow: every 10th edge >= 255 => 1050 overflow edges (> 4 * SEEN_OV_CHUNK).
+                    if j % 10 == 0 { 255 + (j as u32) } else { (j % 254 + 1) as u32 }
+                } else if len >= 1023 && j % 3 == 0 {
+                    // Continuous/frequent overflow (> 256 overflows on 1023/1024/1025 rows).
+                    255 + (j as u32)
+                } else if j % 5 == 0 {
+                    // Sparse overflow
+                    300 + (ri as u32)
+                } else {
+                    (j % 254 + 1) as u32
+                };
+                // Inject k == 0 in V1 every 17th entry (except when len == 1) to verify skipping.
+                let k1 = if len > 1 && j % 17 == 5 { 0 } else { k2 };
+                r1.push((w, k1));
+                r2.push((w, k2));
+            }
+            v1_rows.push(r1);
+            v2_rows.push(r2);
+        }
+        // Assign distinct context ids: 0, 2, 3, ..., lens.len() + 1 (ensure len=0 is included).
+        for (ri, r) in v1_rows.iter().enumerate() {
+            let cid = if ri == 0 { 0 } else { (ri + 1) as u32 };
+            let tot: u64 = r.iter().map(|&(_, k)| k as u64).sum::<u64>().max(1);
+            v1_ctxs.push((cid, tot, r.as_slice()));
+        }
+        for (ri, r) in v2_rows.iter().enumerate() {
+            let cid = if ri == 0 { 0 } else { (ri + 1) as u32 };
+            let tot: u64 = r.iter().map(|&(_, k)| k as u64).sum::<u64>().max(1);
+            v2_ctxs.push((cid, tot, r.as_slice()));
+        }
+
+        let v1_bytes = build_v1_bytes_for_seen(&words, &uni, &v1_ctxs);
+        let v2_bytes = lm_v2_bytes(&words, &uni, &v2_ctxs);
+
+        let dir = std::env::temp_dir().join(format!("shanjie-seen-chunk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("v1.sjlm");
+        let p2 = dir.join("v2.sjlm");
+        std::fs::write(&p1, &v1_bytes).unwrap();
+        std::fs::write(&p2, &v2_bytes).unwrap();
+
+        let lm1_mem = Lm::parse(&v1_bytes).unwrap();
+        let lm1_disk = Lm::load_opts_mode(&p1, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let lm1_spd = Lm::load_opts_mode(&p1, false, false, &[], AssetMode::SpeedFirst).unwrap();
+        let lm2_mem = Lm::parse(&v2_bytes).unwrap();
+        let lm2_disk = Lm::load_opts_mode(&p2, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let lm2_spd = Lm::load_opts_mode(&p2, false, false, &[], AssetMode::SpeedFirst).unwrap();
+
+        // Confirm unaligned start offsets & cross-4 KiB page straddle on the 10,500-entry row.
+        if let LmLayout::V1 { nxt_off, cnt_off, .. } = lm1_disk.layout {
+            assert_ne!(nxt_off >> 12, (nxt_off + 10_500 * 4) >> 12);
+            assert_ne!(cnt_off >> 12, (cnt_off + 10_500 * 4) >> 12);
+        }
+        if let LmLayout::V2 { edges_off, cnt_ov_idx_off, .. } = lm2_disk.layout {
+            assert_ne!(edges_off % 4, 0, "expected unaligned edges_off={edges_off}");
+            assert_ne!(edges_off >> 12, (edges_off + 10_500 * 4) >> 12);
+            assert_ne!(cnt_ov_idx_off >> 12, (cnt_ov_idx_off + 1000 * 4) >> 12);
+        }
+
+        // Exact parity for every row length across Mem, MemoryFirst, SpeedFirst.
+        for (ri, &len) in lens.iter().enumerate() {
+            let cid = if ri == 0 { 0 } else { (ri + 1) as u32 };
+            let want1: Vec<(u32, u32)> = v1_rows[ri].iter().copied().filter(|&(_, k)| k != 0).collect();
+            let got1_mem: Vec<(u32, u32)> = lm1_mem.plain_ctx(lm1_mem.ctx_of(Some(cid))).seen().collect();
+            let got1_disk: Vec<(u32, u32)> = lm1_disk.plain_ctx(lm1_disk.ctx_of(Some(cid))).seen().collect();
+            let got1_spd: Vec<(u32, u32)> = lm1_spd.plain_ctx(lm1_spd.ctx_of(Some(cid))).seen().collect();
+            assert_eq!(got1_mem, want1, "V1 mem mismatch len={len}");
+            assert_eq!(got1_disk, want1, "V1 disk mismatch len={len}");
+            assert_eq!(got1_spd, want1, "V1 speed mismatch len={len}");
+
+            let want2 = v2_rows[ri].clone();
+            let got2_mem: Vec<(u32, u32)> = lm2_mem.plain_ctx(lm2_mem.ctx_of(Some(cid))).seen().collect();
+            let got2_disk: Vec<(u32, u32)> = lm2_disk.plain_ctx(lm2_disk.ctx_of(Some(cid))).seen().collect();
+            let got2_spd: Vec<(u32, u32)> = lm2_spd.plain_ctx(lm2_spd.ctx_of(Some(cid))).seen().collect();
+            assert_eq!(got2_mem, want2, "V2 mem mismatch len={len}");
+            assert_eq!(got2_disk, want2, "V2 disk mismatch len={len}");
+            assert_eq!(got2_spd, want2, "V2 speed mismatch len={len}");
+        }
+
+        // Measure BlockCache lock calls on the 10,500-entry row (last context).
+        let long_cid = (lens.len()) as u32;
+        let long_c1 = lm1_disk.ctx_of(Some(long_cid));
+        let long_c2 = lm2_disk.ctx_of(Some(long_cid));
+        assert_eq!(long_c1.hi - long_c1.lo, 10_500);
+        assert_eq!(long_c2.hi - long_c2.lo, 10_500);
+
+        let (h0, m0) = crate::block_cache::stats();
+        let cnt1 = lm1_disk.plain_ctx(long_c1).seen().count();
+        let (h1, m1) = crate::block_cache::stats();
+        let v1_locks = (h1 - h0) + (m1 - m0);
+        assert_eq!(cnt1, v1_rows.last().unwrap().iter().filter(|&&(_, k)| k != 0).count());
+        // Old 64-entry V1 baseline: ceil(10500/64) * 2 = 330 read_exact_at calls (>= 330 locks).
+        let v1_old_baseline = (((10_500usize + 63) / 64) * 2) as u64;
+        println!("seen_chunk V1 10500: locks={v1_locks} vs old_baseline={v1_old_baseline} ({:.1}% drop)",
+            (1.0 - v1_locks as f64 / v1_old_baseline as f64) * 100.0);
+        assert!(
+            v1_locks * 5 <= v1_old_baseline,
+            "V1 seen() lock calls must drop >= 80%: got {v1_locks} vs old baseline {v1_old_baseline}"
+        );
+
+        let (h2, m2) = crate::block_cache::stats();
+        let cnt2 = lm2_disk.plain_ctx(long_c2).seen().count();
+        let (h3, m3) = crate::block_cache::stats();
+        let v2_locks = (h3 - h2) + (m3 - m2);
+        assert_eq!(cnt2, 10_500);
+        // Old 64-entry V2 baseline: ceil(10500/64) = 165 edge reads + 2 * 1050 ov reads = 2,265 locks.
+        let v2_old_baseline = (((10_500usize + 63) / 64) + 2 * 1050) as u64;
+        println!("seen_chunk V2 10500: locks={v2_locks} vs old_baseline={v2_old_baseline} ({:.1}% drop)",
+            (1.0 - v2_locks as f64 / v2_old_baseline as f64) * 100.0);
+        assert!(
+            v2_locks * 5 <= v2_old_baseline,
+            "V2 seen() lock calls must drop >= 80%: got {v2_locks} vs old baseline {v2_old_baseline}"
+        );
+
+        // SpeedFirst mapped path performs 0 BlockCache locks.
+        let (hs0, ms0) = crate::block_cache::stats();
+        let _ = lm1_spd.plain_ctx(lm1_spd.ctx_of(Some(long_cid))).seen().count();
+        let _ = lm2_spd.plain_ctx(lm2_spd.ctx_of(Some(long_cid))).seen().count();
+        let (hs1, ms1) = crate::block_cache::stats();
+        assert_eq!((hs1 - hs0) + (ms1 - ms0), 0, "SpeedFirst seen() must do 0 BlockCache locks");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vocab_fence_v1_v2_superlong_and_lock_budget() {
+        if std::env::var_os("SHANJIE_VOCAB_FENCE_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "lm::tests::vocab_fence_v1_v2_superlong_and_lock_budget",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("SHANJIE_VOCAB_FENCE_CHILD", "1")
+                .output()
+                .expect("spawn isolated vocab fence child");
+            assert!(
+                out.status.success(),
+                "isolated vocab fence child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        // Build vocab containing sentinels, >1500 short words (so voff spans >= 2 4 KiB pages),
+        // a page-tail straddling word, and a >4 KiB super-long word spanning empty pages.
+        let mut word_strs = Vec::new();
+        word_strs.push("<s>".to_string());
+        word_strs.push("</s>".to_string());
+        for i in 0..1200 {
+            word_strs.push(format!("a{i:04}_pad"));
+        }
+        // Super-long word (> 9 KiB) between 'a...' and 'z...' so it spans > 2 empty 4 KiB pages.
+        let super_long = "m".repeat(9500);
+        word_strs.push(super_long.clone());
+        for i in 0..400 {
+            word_strs.push(format!("z{i:04}_pad"));
+        }
+        let words: Vec<&str> = word_strs.iter().map(String::as_str).collect();
+        let uni: Vec<u64> = (0..words.len()).map(|i| if i < 2 { 0 } else { 1 }).collect();
+        let v1_bytes = build_v1_bytes_for_seen(&words, &uni, &[(0, 1, &[(2, 1)])]);
+        let v2_bytes = lm_v2_bytes(&words, &uni, &[(0, 1, &[(2, 1)])]);
+
+        let dir = std::env::temp_dir().join(format!("shanjie-vocab-fence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("v1.sjlm");
+        let p2 = dir.join("v2.sjlm");
+        std::fs::write(&p1, &v1_bytes).unwrap();
+        std::fs::write(&p2, &v2_bytes).unwrap();
+
+        let lm1 = Lm::load_opts_mode(&p1, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let lm1_spd = Lm::load_opts_mode(&p1, false, false, &[], AssetMode::SpeedFirst).unwrap();
+        let lm1_mem = Lm::parse(&v1_bytes).unwrap();
+        let lm2 = Lm::load_opts_mode(&p2, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let lm2_spd = Lm::load_opts_mode(&p2, false, false, &[], AssetMode::SpeedFirst).unwrap();
+        let lm2_mem = Lm::parse(&v2_bytes).unwrap();
+
+        assert!(lm1.own_fence_heap_bytes() > 0);
+        assert!(lm2.own_fence_heap_bytes() > 0);
+        assert_eq!(lm1_spd.own_fence_heap_bytes(), 0);
+        assert_eq!(lm1_mem.own_fence_heap_bytes(), 0);
+        assert_eq!(lm2_spd.own_fence_heap_bytes(), 0);
+        assert_eq!(lm2_mem.own_fence_heap_bytes(), 0);
+
+        // Full parity across all words + sentinels + misses.
+        for (i, w) in words.iter().enumerate() {
+            assert_eq!(lm1.word_id(w), Some(i as u32), "V1 word_id({i})");
+            assert_eq!(lm2.word_id(w), Some(i as u32), "V2 word_id({i})");
+        }
+        for miss in ["", "0000", "a0500_pae", "mmmm", &"m".repeat(9501), "zzzz"] {
+            assert_eq!(lm1.word_id(miss), None, "V1 miss {miss:?}");
+            assert_eq!(lm2.word_id(miss), None, "V2 miss {miss:?}");
+        }
+
+        // Lock-budget assertions on V2 (voff in BlockFile!).
+        let LmLayout::V2 { voff_off, vocab_off, vocab_bytes, vocab_fence, .. } = &lm2.layout else {
+            panic!("expected V2");
+        };
+        let vf = vocab_fence.as_ref().unwrap();
+        let v_end = vocab_off + vocab_bytes;
+
+        let mut checked_1p = 0usize;
+        let mut checked_2p = 0usize;
+        let mut checked_straddle = 0usize;
+        for (i, w) in words.iter().enumerate().skip(2) {
+            let (s, len) = lm2.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, i);
+            let e = s + len;
+            let p_s = s >> 12;
+            let p_e = (e.saturating_sub(1)) >> 12;
+            let is_straddle = p_s != p_e && e <= v_end;
+            let narrowed = vf.narrow(2, lm2.v, w.as_bytes());
+            if narrowed.is_ok() {
+                // Fence hit -> 0 locks!
+                let (h0, m0) = crate::block_cache::stats();
+                assert_eq!(lm2.word_id(w), Some(i as u32));
+                let (h1, m1) = crate::block_cache::stats();
+                assert_eq!((h1 - h0) + (m1 - m0), 0);
+                continue;
+            }
+            let Err((lo, hi, _)) = narrowed else { unreachable!() };
+            let vp0 = (voff_off + 4 * lo) >> 12;
+            let vp1 = (voff_off + 4 * (hi + 1) - 1) >> 12;
+
+            let (h0, m0) = crate::block_cache::stats();
+            assert_eq!(lm2.word_id(w), Some(i as u32));
+            let (h1, m1) = crate::block_cache::stats();
+            let locks = (h1 - h0) + (m1 - m0);
+
+            if is_straddle {
+                assert!(locks <= 4, "straddle word {i} locks={locks} > 4");
+                checked_straddle += 1;
+            } else if vp0 == vp1 {
+                assert!(locks <= 2, "single-page voff word {i} ({w:?}) s={s} e={e} p_s={p_s} lo={lo} hi={hi} locks={locks} > 2");
+                checked_1p += 1;
+            } else if vp1 == vp0 + 1 {
+                assert!(locks <= 3, "two-page voff word {i} ({w:?}) s={s} e={e} p_s={p_s} voff_off={voff_off} lo={lo} hi={hi} vp0={vp0} vp1={vp1} locks={locks} > 3");
+                checked_2p += 1;
+            }
+        }
+        // Also check super-long word lookup directly: <= 4 locks (actually 0 or 3-4).
+        let (h0, m0) = crate::block_cache::stats();
+        assert_eq!(lm2.word_id(&super_long), Some(1202));
+        let (h1, m1) = crate::block_cache::stats();
+        assert!((h1 - h0) + (m1 - m0) <= 4);
+
+        println!("vocab_fence V2 lock checks: 1p={checked_1p}, 2p={checked_2p}, straddle={checked_straddle}");
+        assert!(checked_1p > 0, "expected >= 1 single-page voff word tested");
+        assert!(checked_straddle > 0, "expected >= 1 straddling word tested");
+
+        // Also test a word cluster whose voff explicitly straddles a 4 KiB page boundary (1024-entry mark).
+        let mut big_words = vec!["<s>".to_string(), "</s>".to_string()];
+        // Put 2500 tiny 2-byte words ("a000".."a2499" -> 4 bytes each => 1024 words = 4096 B, spanning voff page boundary!).
+        for i in 0..1050 {
+            big_words.push(format!("{i:04}"));
+        }
+        let bw: Vec<&str> = big_words.iter().map(String::as_str).collect();
+        let bu: Vec<u64> = (0..bw.len()).map(|i| if i < 2 { 0 } else { 1 }).collect();
+        let b2 = lm_v2_bytes(&bw, &bu, &[(0, 1, &[(2, 1)])]);
+        let pb2 = dir.join("v2_2pvoff.sjlm");
+        std::fs::write(&pb2, &b2).unwrap();
+        let lmb2 = Lm::load_opts_mode(&pb2, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        if let LmLayout::V2 { voff_off, vocab_off, vocab_bytes, vocab_fence, .. } = &lmb2.layout {
+            let vf = vocab_fence.as_ref().unwrap();
+            let mut seen_2p = 0usize;
+            for (i, w) in bw.iter().enumerate().skip(2) {
+                if let Err((lo, hi, _)) = vf.narrow(2, lmb2.v, w.as_bytes()) {
+                    let vp0 = (voff_off + 4 * lo) >> 12;
+                    let vp1 = (voff_off + 4 * (hi + 1) - 1) >> 12;
+                    let (s, len) = lmb2.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, i);
+                    let is_straddle = (s >> 12) != ((s + len - 1) >> 12);
+                    if vp1 == vp0 + 1 && !is_straddle {
+                        let (h0, m0) = crate::block_cache::stats();
+                        assert_eq!(lmb2.word_id(w), Some(i as u32));
+                        let (h1, m1) = crate::block_cache::stats();
+                        assert!((h1 - h0) + (m1 - m0) <= 3, "2p voff word {i} locks={}", (h1 - h0) + (m1 - m0));
+                        seen_2p += 1;
+                    }
+                }
+            }
+            println!("vocab_fence V2 explicit 2p voff words checked: {seen_2p}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shipped_assets_fence_heap_budget_and_lookup_drop() {
+        let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data");
+        let lm_path = data_dir.join("lm/bigram.sjlm");
+        if !lm_path.exists() {
+            println!("skipping shipped_assets_fence_heap_budget_and_lookup_drop: no data/lm/bigram.sjlm");
+            return;
+        }
+        if std::env::var_os("SHANJIE_FENCE_BUDGET_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "lm::tests::shipped_assets_fence_heap_budget_and_lookup_drop",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("SHANJIE_FENCE_BUDGET_CHILD", "1")
+                .output()
+                .expect("spawn isolated fence budget child");
+            assert!(
+                out.status.success(),
+                "isolated fence budget child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        // Load bigram + both trigram tables + colloquial LM in MemoryFirst and SpeedFirst.
+        let lm_mem = Lm::load_opts_mode(&lm_path, true, true, &[Profile::Chat, Profile::Formal], AssetMode::MemoryFirst).unwrap();
+        let lm_spd = Lm::load_opts_mode(&lm_path, true, true, &[Profile::Chat, Profile::Formal], AssetMode::SpeedFirst).unwrap();
+        let colloq_path = data_dir.join("lm/colloquial.sjlm");
+        let colloq_mem = Lm::load_opts_mode(&colloq_path, false, false, &[], AssetMode::MemoryFirst).unwrap();
+        let colloq_spd = Lm::load_opts_mode(&colloq_path, false, false, &[], AssetMode::SpeedFirst).unwrap();
+
+        // Build lexicon-core.sjlx & predidx-core.sjpi in temp dir to measure ALL shipped assets.
+        let tmp = std::env::temp_dir().join(format!("shanjie-fence-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let lex_dir = data_dir.join("lexicon");
+        let sjlx_bytes = crate::lexbin::build_image(&lex_dir).expect("lexbin build_image");
+        let sjlx_path = tmp.join(crate::engine::LEXICON_BIN_FILE);
+        std::fs::write(&sjlx_path, &sjlx_bytes).unwrap();
+        let core_mem = std::sync::Arc::new(
+            crate::lexbin::open(&sjlx_path, &lex_dir, true, crate::tone3::neutral_delta(), false, AssetMode::MemoryFirst).unwrap(),
+        );
+        let core_spd = std::sync::Arc::new(
+            crate::lexbin::open(&sjlx_path, &lex_dir, true, crate::tone3::neutral_delta(), false, AssetMode::SpeedFirst).unwrap(),
+        );
+        let digits_mem = crate::digits::DigitTable::of_core(core_mem.clone()).expect("digits mem");
+        let digits_spd = crate::digits::DigitTable::of_core(core_spd.clone()).expect("digits spd");
+        let digits_txt = crate::digits::DigitTable::parse(&std::fs::read_to_string(lex_dir.join("digits.tsv")).unwrap()).expect("digits txt");
+        assert!(digits_mem.same_as(&digits_txt).is_ok());
+
+        let base_mem = std::sync::Arc::new(Lexicon::over(core_mem.clone()));
+        let demote_text = std::fs::read_to_string(lex_dir.join("demote.tsv")).unwrap();
+        let demote = Demote::parse(&demote_text);
+        let capped_built = crate::engine::capped_core_streamed(&base_mem, &lex_dir, &lm_mem, demote.as_ref()).expect("capped_core_streamed");
+        let sjpi_bytes = crate::predidx::encode(
+            &capped_built,
+            &capped_built.index_core(base_mem.clone(), &lm_mem),
+            &crate::predidx::Bind::of(&base_mem, &lm_mem),
+            "test-fence",
+        );
+        let sjpi_path = tmp.join("predidx-core.sjpi");
+        std::fs::write(&sjpi_path, &sjpi_bytes).unwrap();
+        let capped_mem = crate::predidx::open_mode(&sjpi_path, base_mem.clone(), &lm_mem, demote.as_ref(), AssetMode::MemoryFirst).unwrap();
+        let capped_spd = crate::predidx::open_mode(&sjpi_path, std::sync::Arc::new(Lexicon::over(core_spd.clone())), &lm_spd, demote.as_ref(), AssetMode::SpeedFirst).unwrap();
+
+        let b_lm = lm_mem.own_fence_heap_bytes();
+        let b_tri = lm_mem.fence_heap_bytes() - b_lm;
+        let b_colloq = colloq_mem.fence_heap_bytes();
+        let b_digits = digits_mem.fence_heap_bytes();
+        let b_predidx = capped_mem.prefix_fence_heap_bytes();
+        let total = b_lm + b_tri + b_colloq + b_digits + b_predidx;
+        println!(
+            "shipped fence heap bytes: bigram={b_lm} tri={b_tri} colloq={b_colloq} digits={b_digits} predidx={b_predidx} TOTAL={total} ({:.3} MiB)",
+            total as f64 / 1_048_576.0
+        );
+        assert!(b_predidx > 0, "expected non-zero predidx prefix fence bytes in MemoryFirst");
+        assert!(total > 0 && total <= 681_574, "total fence heap {total} exceeds 0.65 MiB (681574 B) budget");
+
+        // SpeedFirst and memory-built tables MUST allocate 0 fence bytes.
+        let spd_total = lm_spd.fence_heap_bytes()
+            + colloq_spd.fence_heap_bytes()
+            + digits_spd.fence_heap_bytes()
+            + capped_spd.prefix_fence_heap_bytes();
+        assert_eq!(spd_total, 0, "SpeedFirst must allocate 0 fence bytes, got {spd_total}");
+        assert_eq!(digits_txt.fence_heap_bytes(), 0, "DigitTable::parse must allocate 0 fence bytes");
+
+        // Verify significant BlockCache lock reduction (>= 30%) comparing fenced vs unfenced lookups
+        // in this isolated single-threaded child after purge_all().
+        let probes = [
+            "今天", "天氣", "真的", "很好", "我們", "一起", "去", "台大", "附近", "吃飯",
+            "程式", "設計", "電腦", "系統", "時間", "問題", "因為", "所以", "可以", "沒有",
+            "台灣", "台北", "新聞", "工作", "生活", "學習", "朋友", "喜歡", "希望", "知道",
+        ];
+        // Collect word ids for valid bigram/trigram probes.
+        let wids: Vec<u32> = probes.iter().filter_map(|w| lm_mem.word_id(w)).collect();
+        assert!(wids.len() >= 20);
+
+        // Unfenced baseline vs Fenced: hoist ctx_of out so we measure word_id + overflow + ctx_id + edge lookups cleanly
+        // across both V1 (`SJLM0001`) and V2 (`SJLM0002`) shipped models!
+        let ctxs: Vec<Ctx> = wids.iter().map(|&id| lm_mem.ctx_of(Some(id))).collect();
+        let measure_arm = |fenced: bool| -> (u64, u64, u64, u64) {
+            crate::block_cache::purge_all();
+            let (h0, m0) = crate::block_cache::stats();
+            for w in &probes {
+                if fenced {
+                    let _ = lm_mem.word_id(w);
+                } else {
+                    let wb = w.as_bytes();
+                    let (mut lo, mut hi) = (2usize, lm_mem.v);
+                    match &lm_mem.layout {
+                        LmLayout::V1 { voff, .. } => {
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2;
+                                let (v0, v1) = voff.get_pair(mid);
+                                let s = v0 as usize + 2;
+                                let l = v1 as usize - s;
+                                match lm_mem.raw.cmp_bytes_at(s, l, wb) {
+                                    std::cmp::Ordering::Less => lo = mid + 1,
+                                    std::cmp::Ordering::Greater => hi = mid,
+                                    std::cmp::Ordering::Equal => break,
+                                }
+                            }
+                        }
+                        LmLayout::V2 { voff_off, vocab_off, vocab_bytes, .. } => {
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2;
+                                let (s, l) = lm_mem.v2_word_span(*voff_off, *vocab_off, *vocab_bytes, mid);
+                                match lm_mem.raw.cmp_bytes_at(s, l, wb) {
+                                    std::cmp::Ordering::Less => lo = mid + 1,
+                                    std::cmp::Ordering::Greater => hi = mid,
+                                    std::cmp::Ordering::Equal => break,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (h1, m1) = crate::block_cache::stats();
+            let l_word = (h1 - h0) + (m1 - m0);
+            for &id in &wids {
+                match &lm_mem.layout {
+                    LmLayout::V1 { ctx_id_off, ctx_id_fence, .. } => {
+                        if fenced {
+                            let _ = lm_mem.raw.binary_search_u32_fenced(*ctx_id_off, lm_mem.c, id, ctx_id_fence.as_ref());
+                        } else {
+                            let _ = lm_mem.raw.binary_search_u32_le(*ctx_id_off, lm_mem.c, id);
+                        }
+                    }
+                    LmLayout::V2 { tot_ov_idx_off, n_ov_tot, tot_ov_fence, hi_idx_off, n_hi_back, hi_idx_fence, .. } => {
+                        if fenced {
+                            let _ = lm_mem.raw.binary_search_u32_fenced(*tot_ov_idx_off, *n_ov_tot, id, tot_ov_fence.as_ref());
+                            let _ = lm_mem.raw.binary_search_u32_fenced(*hi_idx_off, *n_hi_back, id, hi_idx_fence.as_ref());
+                        } else {
+                            let _ = lm_mem.raw.binary_search_u32_le(*tot_ov_idx_off, *n_ov_tot, id);
+                            let _ = lm_mem.raw.binary_search_u32_le(*hi_idx_off, *n_hi_back, id);
+                        }
+                    }
+                }
+            }
+            let (h2, m2) = crate::block_cache::stats();
+            let l_ov = (h2 - h1) + (m2 - m1);
+            for ctx in &ctxs {
+                if ctx.lo < ctx.hi {
+                    match &lm_mem.layout {
+                        LmLayout::V1 { nxt_off, nxt_fence, .. } => {
+                            for &id2 in &wids {
+                                if fenced {
+                                    let _ = lm_mem.raw.binary_search_u32_subrange_fenced(*nxt_off, ctx.lo, ctx.hi, id2, nxt_fence.as_ref());
+                                } else {
+                                    let _ = lm_mem.raw.binary_search_u32_le(*nxt_off + 4 * ctx.lo, ctx.hi - ctx.lo, id2);
+                                }
+                            }
+                        }
+                        LmLayout::V2 { edges_off, edges_fence, .. } => {
+                            for &id2 in &wids {
+                                if fenced {
+                                    let _ = lm_mem.raw.binary_search_u32_low24_subrange_fenced(*edges_off, ctx.lo, ctx.hi, id2, edges_fence.as_ref());
+                                } else {
+                                    let _ = lm_mem.raw.binary_search_u32_low24_le(*edges_off + 4 * ctx.lo, ctx.hi - ctx.lo, id2);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (h3, m3) = crate::block_cache::stats();
+            let l_edge = (h3 - h2) + (m3 - m2);
+            (l_word, l_ov, l_edge, l_word + l_ov + l_edge)
+        };
+        let (uw, uo, ue, unfenced_locks) = measure_arm(false);
+        let (fw, fo, fe, fenced_locks) = measure_arm(true);
+        println!("shipped lookup locks breakdown:");
+        println!("  unfenced: word={uw} ov={uo} edge={ue} total={unfenced_locks}");
+        println!("  fenced:   word={fw} ov={fo} edge={fe} total={fenced_locks}");
+        let drop_pct = (1.0 - fenced_locks as f64 / unfenced_locks as f64) * 100.0;
+        println!("shipped lookup locks: fenced={fenced_locks} vs unfenced={unfenced_locks} ({drop_pct:.1}% drop)");
+        assert!(
+            fenced_locks * 10 <= unfenced_locks * 7,
+            "fenced locks ({fenced_locks}) must drop >= 30% vs unfenced ({unfenced_locks})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
