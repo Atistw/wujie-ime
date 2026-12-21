@@ -1,6 +1,6 @@
 ﻿#Requires -Version 7
 <#
-Static security & packaging gate for the custom Win32 installer `bopomola-<ver>-x64-setup.exe` / `bopomola-<ver>-arm64-setup.exe` (WIN-W11 S1, S2, S8, S9, S11).
+Static security & packaging gate for the custom Win32 installer `wujie-ime-v<ver>-windows-x64-setup.exe` / `wujie-ime-v<ver>-windows-arm64-setup.exe` (WIN-W11 S1, S2, S8, S9, S11).
 
   check-setup.ps1 -Setup <file.exe> -Msi <file.msi> [-Arch x64|arm64] [-ExpectedVersion <M.m.p>] [-Work <dir>]
 
@@ -11,7 +11,7 @@ Checks:
                  network DLLs, imm32, msi, uxtheme, dwmapi, bcrypt, bcryptprimitives, shell32, ole32, oleaut32, userenv.
   [Headers]      machine 8664 for -Arch x64 (default) or AA64 for -Arch arm64, Windows GUI subsystem, /DYNAMICBASE (ASLR), /HIGHENTROPYVA, /NXCOMPAT (DEP).
   [Exports]      SjMarkReleaseIds present; SjMarkTiming, SjMarkUpdateTest, SjMarkTestFail all absent.
-  [VersionInfo]  ProductName == '善解輸入法'; ProductVersion, FileVersion, and numeric versions match ExpectedVersion.
+  [VersionInfo]  ProductName == '嘸界輸入法（Wujie IME）'; ProductVersion, FileVersion, and numeric versions match ExpectedVersion.
   [Manifest]     RT_MANIFEST ID 1 exact XML: asInvoker, uiAccess="false", Common-Controls 6.0.0.0, PerMonitorV2, Win10/11 supportedOS.
   [EmbeddedMsi]  RT_RCDATA ID 101 present, 0 < size <= 256 MiB, OLE2 magic D0-CF-11-E0-A1-B1-1A-E1, SHA-256 == SHA-256(-Msi), and that MSI's SummaryInformation
                  Template platform (x64 / Arm64) equals -Arch.
@@ -150,8 +150,8 @@ $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($Setup)
 $numFile = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
 $numProd = "$($vi.ProductMajorPart).$($vi.ProductMinorPart).$($vi.ProductBuildPart)"
 Write-Host "  ProductName='$($vi.ProductName)' ProductVersion='$($vi.ProductVersion)' FileVersion='$($vi.FileVersion)' NumFile=$numFile NumProd=$numProd"
-if ($vi.ProductName -cne '善解輸入法') {
-    Fail 'VersionInfo' "ProductName is '$($vi.ProductName)', expected '善解輸入法'"
+if ($vi.ProductName -cne '嘸界輸入法（Wujie IME）') {
+    Fail 'VersionInfo' "ProductName is '$($vi.ProductName)', expected '嘸界輸入法（Wujie IME）'"
 }
 $wantVer = if ($ExpectedVersion) { $ExpectedVersion } else { $vi.ProductVersion }
 if ($wantVer -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {

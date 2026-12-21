@@ -146,7 +146,7 @@ $expectedDirs = [Collections.Specialized.OrderedDictionary]::new([StringComparer
 $expectedDirs.Add('TARGETDIR',            @{ Parent = $null;                  Name = 'SourceDir'; ExactName = $true })
 $expectedDirs.Add('ProgramFiles64Folder', @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false })
 $expectedDirs.Add('ProgramMenuFolder',    @{ Parent = 'TARGETDIR';            Name = '.';         ExactName = $false })
-$expectedDirs.Add('InstallDir',           @{ Parent = 'ProgramFiles64Folder'; Name = 'Shanjie';   ExactName = $true })
+$expectedDirs.Add('InstallDir',           @{ Parent = 'ProgramFiles64Folder'; Name = 'wujie-ime'; ExactName = $true })
 $expectedDirs.Add('DataDir',              @{ Parent = 'InstallDir';           Name = 'data';      ExactName = $true })
 $expectedDirs.Add('LexiconDir',           @{ Parent = 'DataDir';              Name = 'lexicon';   ExactName = $true })
 $expectedDirs.Add('PacksDir',             @{ Parent = 'DataDir';              Name = 'packs';     ExactName = $true })
@@ -623,7 +623,7 @@ $productNode = @(Nodes '/w:Wix/w:Product')
 $msiProductName = if ($productNode.Count -eq 1) { Attr $productNode[0] 'Name' } else { '' }
 $msiVersion = if ($productNode.Count -eq 1) { Attr $productNode[0] 'Version' } else { '' }
 Write-Host "MSI Product: Name='$msiProductName' Version='$msiVersion'"
-if ($msiProductName -cne '善解輸入法') { Fail 'Product' "MSI Product/@Name is '$msiProductName', expected '善解輸入法'" }
+if ($msiProductName -cne '嘸界輸入法（Wujie IME）') { Fail 'Product' "MSI Product/@Name is '$msiProductName', expected '嘸界輸入法（Wujie IME）'" }
 
 $forbiddenNetDlls = @(
     'winhttp.dll', 'wininet.dll', 'ws2_32.dll', 'wsock32.dll', 'dnsapi.dll', 'urlmon.dll',
@@ -1628,7 +1628,7 @@ else {
     if ($caImports -match '(?i)delay load') { Fail 'Binary' 'installer-ca.dll has delay-loaded imports' }
     Check-NetworkDlls 'Binary' 'installer-ca.dll' $deps $caImports $false
     $exports = Invoke-Dumpbin '/exports' $caPath
-    foreach ($e in 'AskKeep', 'KillHost', 'InstallTipLayout', 'DeleteSettings', 'DeleteMemory') { if (-not ($exports -match "\s$e(\s|$)")) { Fail 'Binary' "installer-ca.dll does not export $e" } }
+    foreach ($e in 'AskKeep', 'KillHost', 'InstallTipLayout', 'DeleteSettings', 'DeleteMemory', 'MigrateShellInstall') { if (-not ($exports -match "\s$e(\s|$)")) { Fail 'Binary' "installer-ca.dll does not export $e" } }
     if ($exports -match '\sSjMarkTiming(\s|$)') { Fail 'Binary' 'installer-ca.dll exports SjMarkTiming (a timing build)' }
     if ($exports -match '\sSjMarkUpdateTest(\s|$)') { Fail 'Binary' 'installer-ca.dll exports SjMarkUpdateTest (an update-test build)' }
     if ($exports -match '\sSjMarkTestFail(\s|$)') { Fail 'Binary' 'installer-ca.dll exports SjMarkTestFail (a test-fail build)' }
@@ -1656,6 +1656,8 @@ $expectedCa = [ordered]@{
     InstallTipLayout   = @{ BinaryKey = 'InstallerCa'; DllEntry = 'InstallTipLayout'; Execute = 'deferred'; Impersonate = 'yes'; TerminalServerAware = 'yes'; Return = 'ignore' }
     DeleteSettings     = @{ BinaryKey = 'InstallerCa'; DllEntry = 'DeleteSettings'; Execute = 'deferred'; Impersonate = 'yes'; TerminalServerAware = 'yes'; Return = 'ignore' }
     DeleteMemory       = @{ BinaryKey = 'InstallerCa'; DllEntry = 'DeleteMemory'; Execute = 'deferred'; Impersonate = 'yes'; TerminalServerAware = 'yes'; Return = 'ignore' }
+    SetMigrateShellInstall = @{ Property = 'MigrateShellInstall'; Value = '[InstallDir]' }
+    MigrateShellInstall = @{ BinaryKey = 'InstallerCa'; DllEntry = 'MigrateShellInstall'; Execute = 'deferred'; Impersonate = 'no'; Return = 'ignore' }
     StartHost          = @{ Directory = $installId; ExeCommand = '"[#FHost]" --resident --logon'; Return = 'asyncNoWait' }
     UnregisterRollback32 = @{ Directory = $installId; ExeCommand = "$regsvr32 /s `"[#FTipDll32]`""; Execute = 'rollback'; Impersonate = 'no'; Return = 'ignore' }
     Unregister32         = @{ Directory = $installId; ExeCommand = "$regsvr32 /s /u `"[#FTipDll32]`""; Execute = 'deferred'; Impersonate = 'no'; Return = 'ignore' }
@@ -1704,8 +1706,10 @@ $expectedConditions = [ordered]@{
     SetKEEPMEMORY      = 'KEEPMEMORY<>"0"'
     UnregisterRollback = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
     Unregister         = 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE'
-    SetKillHost        = 'REMOVE="ALL" OR REINSTALL<>""'
-    KillHost           = 'REMOVE="ALL" OR REINSTALL<>""'
+    SetKillHost        = 'REMOVE="ALL" OR REINSTALL<>"" OR NOT Installed'
+    KillHost           = 'REMOVE="ALL" OR REINSTALL<>"" OR NOT Installed'
+    SetMigrateShellInstall = 'NOT Installed'
+    MigrateShellInstall    = 'NOT Installed'
     RegisterRollback   = 'NOT Installed AND NOT WIX_UPGRADE_DETECTED'
     Register           = 'NOT REMOVE="ALL"'
     InstallTipLayout   = 'NOT Installed AND NOT WIX_UPGRADE_DETECTED'
@@ -1729,6 +1733,7 @@ $unregisterChain = @('UnregisterRollback32', 'Unregister32', 'UnregisterRollback
 $registerChain = @('InstallFiles', 'RegisterRollback', 'Register', 'RegisterRollback32', 'Register32', 'InstallTipLayout')
 foreach ($chain in @(
         @('InstallValidate', 'AskKeep', 'SetKEEPSETTINGS', 'SetKEEPMEMORY'),
+        @('MigrateShellInstall', 'InstallFiles'),
         $unregisterChain,
         $registerChain,
         @('DeleteSettings', 'DeleteMemory', 'InstallFinalize'))) {
@@ -1809,7 +1814,7 @@ foreach ($c in Nodes '//w:Control') {
     }
 }
 # The exit page's sentence: shown by WiX's OptionalText control only when NOT Installed (the whole condition, as shanjie.wxs gets it from WiX).
-$finishText = '善解輸入法已經裝好。首次安裝可直接切輸入法使用；若為升級，請重開已開啟的程式或登出再登入。'
+$finishText = '嘸界輸入法已經裝好。首次安裝可直接切輸入法使用；若為升級，請重開已開啟的程式或登出再登入。'
 $optional = @(Nodes "//w:Dialog[@Id='ExitDialog']/w:Control[@Id='OptionalText']")
 if ($optional.Count -ne 1) { Fail 'Dialogs' 'ExitDialog has no OptionalText control' }
 elseif (-not (@(Nodes "w:Condition[@Action='show']" $optional[0]) | Where-Object { $_.InnerText.Trim() -ceq 'WIXUI_EXITDIALOGOPTIONALTEXT AND NOT Installed' })) { Fail 'Dialogs' 'ExitDialog/OptionalText is not shown only when NOT Installed' }
@@ -1888,7 +1893,7 @@ if ($shortcuts.Count -ne 1) {
     }
     if ((Attr $sc 'Id') -cne 'StartMenuSettings') { Fail 'Shortcut' "Id is '$(Attr $sc 'Id')', expected 'StartMenuSettings'" }
     if ((Attr $sc 'Directory') -cne 'ProgramMenuFolder') { Fail 'Shortcut' "Directory is '$(Attr $sc 'Directory')', expected 'ProgramMenuFolder'" }
-    if ((Attr $sc 'Name') -cne '善解輸入法設定') { Fail 'Shortcut' "Name is '$(Attr $sc 'Name')', expected '善解輸入法設定'" }
+    if ((Attr $sc 'Name') -cne '嘸界輸入法設定') { Fail 'Shortcut' "Name is '$(Attr $sc 'Name')', expected '嘸界輸入法設定'" }
     $sn = Attr $sc 'ShortName'
     if ($null -ne $sn -and $sn -cnotmatch '^[A-Za-z0-9_~-]{1,8}(\.[A-Za-z0-9_~-]{1,3})?$') {
         Fail 'Shortcut' "ShortName '$sn' does not match 8.3 pattern"
@@ -1909,12 +1914,12 @@ foreach ($t in 'Class', 'Extension', 'RemoveFile', 'RemoveFolder', 'CreateFolder
 }
 
 # ---- registry: the Run value + the 8 64-bit ARP rows (WIN-W11 S4) ----
-$arpKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Shanjie'
+$arpKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WujieIME'
 $expectedReg = [ordered]@{
-    "HKLM|Software\Microsoft\Windows\CurrentVersion\Run|Shanjie" = @{ Type = 'string'; Value = "`"[$installId]shanjie-host.exe`" --resident --logon" }
-    "HKLM|$arpKey|DisplayName"                                   = @{ Type = 'string'; Value = '善解輸入法' }
+    "HKLM|Software\Microsoft\Windows\CurrentVersion\Run|WujieIME" = @{ Type = 'string'; Value = "`"[$installId]shanjie-host.exe`" --resident --logon" }
+    "HKLM|$arpKey|DisplayName"                                   = @{ Type = 'string'; Value = '嘸界輸入法（Wujie IME）' }
     "HKLM|$arpKey|DisplayVersion"                                = @{ Type = 'string'; Value = $msiVersion }
-    "HKLM|$arpKey|Publisher"                                     = @{ Type = 'string'; Value = '善解輸入法' }
+    "HKLM|$arpKey|Publisher"                                     = @{ Type = 'string'; Value = 'Wujie IME (Atistw)' }
     "HKLM|$arpKey|UninstallString"                               = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --uninstall" }
     "HKLM|$arpKey|ModifyPath"                                    = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --modify" }
     "HKLM|$arpKey|QuietUninstallString"                          = @{ Type = 'string'; Value = "`"[$installId]shanjie-maintain.exe`" --uninstall --quiet" }

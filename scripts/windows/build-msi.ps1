@@ -37,7 +37,7 @@ in this script.
   build-msi.ps1 setup -Msi <file.msi> -Out <file.exe> [-Arch x64|arm64] [-CargoTargetDir <dir>] [-TestFail]
       Builds shanjie-setup.exe (--features release-ids; `-TestFail` adds `test-fail`, for VM Variant-T rollback testing only and strictly
       rejected by check-setup.ps1 and release.yml) with SHANJIE_EMBED_MSI pointing at -Msi, and writes the resulting executable to -Out
-      (bopomola-<version>-x64-setup.exe, or bopomola-<version>-arm64-setup.exe for `-Arch arm64`, which builds with
+      (wujie-ime-v<version>-windows-x64-setup.exe, or wujie-ime-v<version>-windows-arm64-setup.exe for `-Arch arm64`, which builds with
       `--target aarch64-pc-windows-msvc`). The platform in the MSI's SummaryInformation Template must equal -Arch, or the stage fails
       before cargo runs.
 
@@ -436,6 +436,28 @@ function Get-MsiPlatform([string]$Path) {
     }
 }
 
+# Reads ProductName/ProductVersion from an MSI by decompiling it with dark.exe. The setup stage
+# derives the PE's identity from the embedded MSI itself, never from a possibly stale
+# SHANJIE_PRODUCT_NAME env var. (COM OpenView on the Product table failed on this MSI, so dark it is.)
+function Get-MsiProductInfo([string]$Path) {
+    if (-not $env:WIX) { throw 'WIX is not set' }
+    $dark = Join-Path $env:WIX 'bin\dark.exe'
+    if (-not (Test-Path $dark)) { throw 'dark.exe not found' }
+    $out = Join-Path ([IO.Path]::GetTempPath()) ("wujie-productinfo-{0}.wxs" -f [Guid]::NewGuid().ToString('N'))
+    try {
+        & $dark -nologo -o $out $Path | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "dark.exe decompile of $Path exited with $LASTEXITCODE" }
+        $line = Get-Content -LiteralPath $out -Encoding UTF8 | Where-Object { $_ -match '^\s*<Product ' } | Select-Object -First 1
+        if (-not $line) { throw "input MSI $Path has no Product element" }
+        if ($line -notmatch 'Name="([^"]*)"') { throw "input MSI $Path Product element has no Name" }
+        $name = $Matches[1]
+        if ($line -notmatch 'Version="([^"]*)"') { throw "input MSI $Path Product element has no Version" }
+        return @{ Name = $name; Version = $Matches[1] }
+    } finally {
+        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if ($Stage -eq 'setup') {
     if (-not $Msi) { throw '-Msi is required for the setup stage' }
     $msiPath = (Resolve-Path $Msi).Path
@@ -444,6 +466,13 @@ if ($Stage -eq 'setup') {
     if ($gotPlatform -ine $wantPlatform) {
         throw "input MSI $msiPath is built for '$gotPlatform' but -Arch $Arch needs '$wantPlatform'"
     }
+    $productInfo = Get-MsiProductInfo $msiPath
+    $version = Get-ValidatedVersion
+    if ($productInfo.Version -cne $version) {
+        throw "input MSI $msiPath has ProductVersion $($productInfo.Version) but SHANJIE_VERSION is $version"
+    }
+    # Derive the PE's product name from the embedded MSI (overrides any stale env value).
+    $env:SHANJIE_PRODUCT_NAME = $productInfo.Name
     $msiItem = Get-Item -LiteralPath $msiPath
     if ($msiItem.Length -le 0 -or $msiItem.Length -gt 268435456) {
         throw "embedded MSI size $($msiItem.Length) is out of range (1..268435456)"
@@ -455,7 +484,6 @@ if ($Stage -eq 'setup') {
     if ($read -ne 8 -or ([BitConverter]::ToString($magic) -cne [BitConverter]::ToString($wantMagic))) {
         throw "input MSI $msiPath does not begin with OLE2 magic D0-CF-11-E0-A1-B1-1A-E1"
     }
-    $version = Get-ValidatedVersion
     $setupOut = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
     New-Item -ItemType Directory -Force ([IO.Path]::GetDirectoryName($setupOut)) | Out-Null
     $work = "$setupOut.work"

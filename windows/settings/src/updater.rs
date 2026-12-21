@@ -93,8 +93,8 @@ pub enum WinInstallerKind {
 pub fn release_asset_name(arch: WinArch, kind: WinInstallerKind, ver: (u16, u16, u16)) -> String {
     let arch_s = arch.as_str();
     match kind {
-        WinInstallerKind::Msi => format!("bopomola-{}.{}.{}-{arch_s}.msi", ver.0, ver.1, ver.2),
-        WinInstallerKind::SetupExe => format!("bopomola-{}.{}.{}-{arch_s}-setup.exe", ver.0, ver.1, ver.2),
+        WinInstallerKind::Msi => format!("wujie-ime-v{}.{}.{}-windows-{arch_s}.msi", ver.0, ver.1, ver.2),
+        WinInstallerKind::SetupExe => format!("wujie-ime-v{}.{}.{}-windows-{arch_s}-setup.exe", ver.0, ver.1, ver.2),
     }
 }
 
@@ -477,8 +477,8 @@ pub fn validated_open_update_version(release_ids: bool, timing: bool, current: (
 /// Formats fixed local zh-TW notification strings interpolating ONLY numeric `(major, minor, patch)` (W9-05).
 pub fn notification_text(ver: (u16, u16, u16)) -> (&'static str, String) {
     (
-        "善解輸入法有新版本",
-        format!("已推出善解輸入法 {}.{}.{}，按一下前往下載頁面。", ver.0, ver.1, ver.2),
+        "嘸界輸入法有新版本",
+        format!("已推出嘸界輸入法 {}.{}.{}，按一下前往下載頁面。", ver.0, ver.1, ver.2),
     )
 }
 
@@ -903,7 +903,7 @@ mod win_impl {
                 Anonymous: NOTIFYICONDATAW_0 { uVersion: NOTIFYICON_VERSION_4 },
                 ..Default::default()
             };
-            copy_wide_trunc(&mut nid.szTip, "善解輸入法");
+            copy_wide_trunc(&mut nid.szTip, "嘸界輸入法");
             copy_wide_trunc(&mut nid.szInfoTitle, title);
             copy_wide_trunc(&mut nid.szInfo, &body);
 
@@ -1310,23 +1310,23 @@ mod tests {
         let x64_msi = release_asset_name(WinArch::X64, WinInstallerKind::Msi, ver);
         let x64_setup = release_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver);
 
-        assert_eq!(x64_msi, "bopomola-1.0.0-x64.msi");
-        assert_eq!(x64_setup, "bopomola-1.0.0-x64-setup.exe");
+        assert_eq!(x64_msi, "wujie-ime-v1.0.0-windows-x64.msi");
+        assert_eq!(x64_setup, "wujie-ime-v1.0.0-windows-x64-setup.exe");
 
         assert_eq!(
             release_checksum_asset_name(WinArch::X64, WinInstallerKind::Msi, ver),
-            "bopomola-1.0.0-x64.msi.sha256"
+            "wujie-ime-v1.0.0-windows-x64.msi.sha256"
         );
         assert_eq!(
             release_checksum_asset_name(WinArch::X64, WinInstallerKind::SetupExe, ver),
-            "bopomola-1.0.0-x64-setup.exe.sha256"
+            "wujie-ime-v1.0.0-windows-x64-setup.exe.sha256"
         );
 
         // ARM64 ships the MSI and the self-made setup.exe too (windows-tip.md §8).
         let arm64_msi = release_asset_name(WinArch::Arm64, WinInstallerKind::Msi, ver);
         let arm64_setup = release_asset_name(WinArch::Arm64, WinInstallerKind::SetupExe, ver);
-        assert_eq!(arm64_msi, "bopomola-1.0.0-arm64.msi");
-        assert_eq!(arm64_setup, "bopomola-1.0.0-arm64-setup.exe");
+        assert_eq!(arm64_msi, "wujie-ime-v1.0.0-windows-arm64.msi");
+        assert_eq!(arm64_setup, "wujie-ime-v1.0.0-windows-arm64-setup.exe");
 
         for name in [&x64_msi, &x64_setup, &arm64_msi, &arm64_setup] {
             assert!(!name.contains(' '), "asset name must not contain spaces: {name}");
@@ -1345,10 +1345,10 @@ mod tests {
 
         let publish = workflow_job(&release_yml, "publish");
         for line in [
-            "      WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi",
-            "      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe",
-            "      WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi",
-            "      WIN_ARM64_SETUP: bopomola-${{ needs.build.outputs.version }}-arm64-setup.exe",
+            "      WIN_X64_MSI: wujie-ime-v${{ needs.build.outputs.version }}-windows-x64.msi",
+            "      WIN_X64_SETUP: wujie-ime-v${{ needs.build.outputs.version }}-windows-x64-setup.exe",
+            "      WIN_ARM64_MSI: wujie-ime-v${{ needs.build.outputs.version }}-windows-arm64.msi",
+            "      WIN_ARM64_SETUP: wujie-ime-v${{ needs.build.outputs.version }}-windows-arm64-setup.exe",
         ] {
             assert!(publish.lines().any(|l| l == line), "job publish must have the env line `{}`", line.trim());
         }
@@ -1372,11 +1372,11 @@ mod tests {
             .expect("job build-windows must list the release files in a literal $wantReleaseFiles");
         for name in ["x64.msi", "x64-setup.exe", "arm64.msi", "arm64-setup.exe"] {
             for suffix in ["", ".sha256"] {
-                let item = format!(r#""bopomola-$v-{name}{suffix}""#);
+                let item = format!(r#""wujie-ime-v$v-windows-{name}{suffix}""#);
                 assert!(want_line.contains(&item), "$wantReleaseFiles must list {item}");
             }
         }
-        assert_eq!(want_line.matches(r#""bopomola-$v-"#).count(), 8, "$wantReleaseFiles must list exactly 8 names");
+        assert_eq!(want_line.matches(r#""wujie-ime-v$v-"#).count(), 8, "$wantReleaseFiles must list exactly 8 names");
         assert!(
             build_windows.contains("$actualReleaseFiles.Count -ne 8"),
             "job build-windows must require exactly 8 release files"

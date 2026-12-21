@@ -42,10 +42,10 @@ fn main() {
                 version_str: &ver_str,
                 is_dll: false,
                 product_name: &product_name,
-                file_description: "善解輸入法維護程式",
+                file_description: "嘸界輸入法維護程式",
                 internal_name: "shanjie-maintain.exe",
                 original_filename: "shanjie-maintain.exe",
-                company_name: "善解輸入法",
+                company_name: "Wujie IME (Atistw)",
             },
             include_bytes!("../assets/shanjie.ico"),
         );

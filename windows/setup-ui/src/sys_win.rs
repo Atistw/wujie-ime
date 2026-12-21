@@ -626,7 +626,7 @@ pub fn launch_host_if_medium_user(facts: &TokenFacts) -> bool {
     let Some(sys32) = system32_dir() else {
         return false;
     };
-    let host_exe = format!(r"{pf64}\Shanjie\shanjie-host.exe");
+    let host_exe = format!(r"{pf64}\wujie-ime\shanjie-host.exe");
     let host_exe_w = wide_nul(&host_exe);
     // Verify the target exists as a regular non-reparse file before invoking CreateProcessW.
     // SAFETY: reads file attributes of a NUL-terminated path.

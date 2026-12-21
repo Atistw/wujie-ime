@@ -44,10 +44,10 @@ TITLE_FONT_LICENSE_URL = "https://openfontlicense.org"
 MAX_OUTPUT_BYTES = 81_920
 MAX_NUM_GLYPHS = 64
 
-# Exact 45 codepoints rendered by `fonts.title` across all 9 `Page` variants
+# Exact 46 codepoints rendered by `fonts.title` across all 9 `Page` variants
 # in `windows/setup-ui/src/headings.rs`:
-# 12 ASCII (`0-9`, `.`, ` `), 1 checkmark (`✓`), 32 Traditional Chinese characters.
-TARGET_TEXT = " .0123456789\u2713了作修個入善在好安完已復成操新更有未本正沒法版理的管經裝解輸這除"
+# 12 ASCII (`0-9`, `.`, ` `), 1 checkmark (`✓`), 33 Traditional Chinese characters.
+TARGET_TEXT = " .0123456789\u2713了作修個入嘸在好安完已復成操新更有未本正沒法版理界的管經裝解輸這除"
 TARGET_CODEPOINTS = tuple(sorted({ord(c) for c in TARGET_TEXT}))
 
 ALLOWED_TTF_TABLES = frozenset(
