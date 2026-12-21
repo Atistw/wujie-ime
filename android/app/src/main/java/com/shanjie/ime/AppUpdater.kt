@@ -65,8 +65,9 @@ object AppUpdater {
     const val GITHUB_REPO = "wujie-ime"
     // List endpoint (newest first), not /releases/latest: the latest release may be
     // a desktop-only one with no APK, and Android updates must fall back to the
-    // newest release that actually ships an APK.
-    const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=10"
+    // newest release that actually ships an APK. per_page=100 (the API maximum)
+    // keeps a single request enough for the realistic release history.
+    const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=100"
     const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
     const val PREF_AUTO_CHECK_UPDATE = "auto_check_update_enabled"
     const val PREF_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
@@ -184,16 +185,14 @@ object AppUpdater {
             when (code) {
                 200 -> {
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val releases = parseReleasesJson(body)
-                    // Newest first: prefer the newest APK-bearing release newer than
-                    // the current one; otherwise report the newest APK release (or,
-                    // if none ships an APK, the newest release) as up to date.
-                    val candidate = releases.filter { it.apkDownloadUrl != null }
-                        .firstOrNull { compareVersions(it.versionName, currentVersion) > 0 }
-                        ?: releases.firstOrNull { it.apkDownloadUrl != null }
-                        ?: releases.firstOrNull()
-                        ?: return UpdateCheckResult.Error("無法解析 GitHub 發佈資訊。")
-                    evaluateRelease(currentVersion, candidate)
+                    when (val candidate = selectUpdateCandidate(parseReleasesJson(body), currentVersion)) {
+                        is UpdateCandidate.Available ->
+                            UpdateCheckResult.UpdateAvailable(currentVersion = currentVersion, release = candidate.release)
+                        is UpdateCandidate.UpToDate -> evaluateRelease(currentVersion, candidate.latest)
+                        UpdateCandidate.NoAndroidBuild ->
+                            UpdateCheckResult.Error("尚未發佈 Android 版本（最新發佈中沒有 APK）。")
+                        UpdateCandidate.Empty -> UpdateCheckResult.Error("無法解析 GitHub 發佈資訊。")
+                    }
                 }
                 404 -> UpdateCheckResult.Error("GitHub 尚未發佈正式版本（HTTP 404）。")
                 403 -> UpdateCheckResult.Error("GitHub API 查詢次數暫時受限（HTTP 403），請稍後再試。")
@@ -209,6 +208,36 @@ object AppUpdater {
     fun parseLatestReleaseJson(json: String): ReleaseInfo? {
         val root = MiniJson.parse(json) as? Map<*, *> ?: return null
         return parseReleaseObject(root)
+    }
+
+    sealed class UpdateCandidate {
+        /** Highest-version APK-bearing release newer than [currentVersion]. */
+        data class Available(val release: ReleaseInfo) : UpdateCandidate()
+        /** Nothing newer; [latest] is the highest-version APK-bearing release. */
+        data class UpToDate(val latest: ReleaseInfo) : UpdateCandidate()
+        /** Releases exist, but none ships an APK: never report a desktop release as an Android update. */
+        data object NoAndroidBuild : UpdateCandidate()
+        /** No usable releases at all (empty or unparseable list). */
+        data object Empty : UpdateCandidate()
+    }
+
+    /**
+     * Pick the update candidate from a parsed `releases` list. List order is publication
+     * order, not version order, so selection compares versions: a maintenance release
+     * published after a newer major release must not shadow it.
+     */
+    fun selectUpdateCandidate(releases: List<ReleaseInfo>, currentVersion: String): UpdateCandidate {
+        val apkReleases = releases.filter { it.apkDownloadUrl != null }
+        if (apkReleases.isEmpty()) {
+            return if (releases.isEmpty()) UpdateCandidate.Empty else UpdateCandidate.NoAndroidBuild
+        }
+        val newest = apkReleases.maxWithOrNull(Comparator { a, b -> compareVersions(a.versionName, b.versionName) })
+            ?: return UpdateCandidate.Empty
+        return if (compareVersions(newest.versionName, currentVersion) > 0) {
+            UpdateCandidate.Available(newest)
+        } else {
+            UpdateCandidate.UpToDate(newest)
+        }
     }
 
     /** Parse a `releases` list response, newest first, dropping drafts and prereleases. */

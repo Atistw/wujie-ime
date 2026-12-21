@@ -259,9 +259,7 @@ class AppUpdaterTest {
     }
 
     @Test
-    fun parseReleasesJsonSkipsNoApkDraftAndPrereleaseKeepingOrder() {
-        // Newest first: a desktop-only release (no APK) must not shadow the
-        // newest APK-bearing one; drafts and prereleases are dropped.
+    fun parseReleasesJsonSkipsDraftAndPrereleaseKeepingOrder() {
         val sample = """
             [
               {"tag_name": "v1.0.3", "html_url": "https://example.com/v1.0.3", "assets": []},
@@ -276,10 +274,53 @@ class AppUpdaterTest {
         assertEquals(listOf("1.0.3", "1.0.2"), releases.map { it.versionName })
         assertNull(releases[0].apkDownloadUrl)
         assertNotNull(releases[1].apkDownloadUrl)
-        // The APK-bearing 1.0.2 is the update candidate for a 1.0.0 install.
-        val candidate = releases.filter { it.apkDownloadUrl != null }
-            .firstOrNull { AppUpdater.compareVersions(it.versionName, "1.0.0") > 0 }
-        assertEquals("1.0.2", candidate?.versionName)
+    }
+
+    private fun apkRelease(version: String): ReleaseInfo = ReleaseInfo(
+        tagName = "android-v$version",
+        versionName = version,
+        releaseNotes = "",
+        htmlUrl = "https://example.com/$version",
+        apkName = "wujie-ime-android-$version.apk",
+        apkDownloadUrl = "https://github.com/Atistw/wujie-ime/releases/download/android-v$version/wujie-ime-android-$version.apk",
+        apkSizeBytes = 1L,
+    )
+
+    private fun desktopRelease(version: String): ReleaseInfo = ReleaseInfo(
+        tagName = "v$version",
+        versionName = version,
+        releaseNotes = "",
+        htmlUrl = "https://example.com/v$version",
+        apkName = null,
+        apkDownloadUrl = null,
+        apkSizeBytes = 0L,
+    )
+
+    @Test
+    fun selectUpdateCandidatePicksHighestApkVersionNotFirstInList() {
+        // Publication order is not version order: a 1.9.1 maintenance release
+        // published after 2.0.0 must not shadow it.
+        val releases = listOf(apkRelease("1.9.1"), apkRelease("2.0.0"), desktopRelease("3.0.0"))
+        val candidate = AppUpdater.selectUpdateCandidate(releases, "1.8.0")
+        assertTrue(candidate is AppUpdater.UpdateCandidate.Available)
+        assertEquals("2.0.0", (candidate as AppUpdater.UpdateCandidate.Available).release.versionName)
+    }
+
+    @Test
+    fun selectUpdateCandidateNeverReportsDesktopReleaseAsUpdate() {
+        val releases = listOf(desktopRelease("1.0.3"), apkRelease("1.0.2"))
+        val candidate = AppUpdater.selectUpdateCandidate(releases, "1.0.0")
+        assertTrue(candidate is AppUpdater.UpdateCandidate.Available)
+        assertEquals("1.0.2", (candidate as AppUpdater.UpdateCandidate.Available).release.versionName)
+        assertTrue(AppUpdater.selectUpdateCandidate(listOf(desktopRelease("1.0.3")), "1.0.0") is AppUpdater.UpdateCandidate.NoAndroidBuild)
+    }
+
+    @Test
+    fun selectUpdateCandidateReportsUpToDateWithNewestApkRelease() {
+        val candidate = AppUpdater.selectUpdateCandidate(listOf(desktopRelease("9.9.9"), apkRelease("1.0.2"), apkRelease("1.0.1")), "1.0.2")
+        assertTrue(candidate is AppUpdater.UpdateCandidate.UpToDate)
+        assertEquals("1.0.2", (candidate as AppUpdater.UpdateCandidate.UpToDate).latest.versionName)
+        assertTrue(AppUpdater.selectUpdateCandidate(emptyList(), "1.0.2") is AppUpdater.UpdateCandidate.Empty)
     }
 
     @Test
