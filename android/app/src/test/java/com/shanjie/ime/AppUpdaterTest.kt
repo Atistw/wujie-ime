@@ -189,6 +189,39 @@ class AppUpdaterTest {
     }
 
     @Test
+    fun parseLatestReleaseJsonHandlesAndroidPrefixedTagAsUpdateFrom100() {
+        // Regression: GitHub's latest release is tagged `android-v1.0.2`.
+        // The old leading-`v` strip left `android-v1.0.2`, which compared as
+        // version [0] and told a 1.0.0 install it was already up to date.
+        val sample = """
+            {
+              "tag_name": "android-v1.0.2",
+              "html_url": "https://github.com/Atistw/wujie-ime/releases/tag/android-v1.0.2",
+              "body": "Android 1.0.2",
+              "assets": [
+                {
+                  "name": "wujie-ime-android-1.0.2.apk",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/android-v1.0.2/wujie-ime-android-1.0.2.apk",
+                  "size": 105158883
+                },
+                {
+                  "name": "wujie-ime-android-1.0.2.apk.sha256",
+                  "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/android-v1.0.2/wujie-ime-android-1.0.2.apk.sha256",
+                  "size": 95
+                }
+              ]
+            }
+        """.trimIndent()
+        val info = AppUpdater.parseLatestReleaseJson(sample)
+        assertNotNull(info)
+        assertEquals("1.0.2", info!!.versionName)
+        assertEquals("wujie-ime-android-1.0.2.apk", info.apkName)
+        assertNotNull(info.apkSha256Url)
+        assertTrue(AppUpdater.evaluateRelease("1.0.0", info) is UpdateCheckResult.UpdateAvailable)
+        assertTrue(AppUpdater.evaluateRelease("1.0.2", info) is UpdateCheckResult.UpToDate)
+    }
+
+    @Test
     fun parseLatestReleaseJsonLeavesSha256NullWhenOnlyOtherApkHasOne() {
         val sample = """
             {

@@ -129,6 +129,13 @@ object AppUpdater {
         }
     }
 
+    private fun extractVersionName(tag: String): String {
+        val match = Regex("""(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?""").find(tag)
+            ?: return tag
+        val pre = match.groups[2]?.value?.takeIf { it.isNotBlank() }
+        return if (pre != null) "${match.groups[1]!!.value}-$pre" else match.groups[1]!!.value
+    }
+
     private data class ParsedVersion(val numbers: List<Int>, val preRelease: String?)
 
     private fun parseVersion(raw: String): ParsedVersion {
@@ -193,7 +200,11 @@ object AppUpdater {
         val root = MiniJson.parse(json) as? Map<*, *> ?: return null
         val tagName = (root["tag_name"] as? String)?.trim().orEmpty()
         if (tagName.isEmpty()) return null
-        val versionName = tagName.removePrefix("v").removePrefix("V")
+        // Tags are not always `vX.Y.Z`: the Android release is `android-v1.0.2`.
+        // Stripping a leading `v` leaves `android-v1.0.2`, which parseVersion
+        // reads as version [0] and wrongly reports as up to date. Extract the
+        // dotted number (and any `-prerelease` suffix) wherever it appears.
+        val versionName = extractVersionName(tagName)
         val htmlUrl = (root["html_url"] as? String)?.trim().orEmpty().ifEmpty { RELEASES_PAGE_URL }
         val body = (root["body"] as? String)?.trim().orEmpty()
 
