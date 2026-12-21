@@ -42,11 +42,11 @@ pub fn env_version() -> (String, (u16, u16, u16)) {
     (raw, parsed)
 }
 
-/// Reads `SHANJIE_PRODUCT_NAME` from the build environment (default `"嘸界輸入法"`), appending
-/// `"（開發版）"` for non-release builds when `dev_suffix` is true.
+/// Reads `SHANJIE_PRODUCT_NAME` from the build environment (default `"嘸界輸入法（Wujie IME）"`,
+/// the WiX `Product/@Name`), appending `"（開發版）"` for non-release builds when `dev_suffix` is true.
 #[allow(dead_code)]
 pub fn env_product_name(release: bool) -> String {
-    let base = std::env::var("SHANJIE_PRODUCT_NAME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "嘸界輸入法".to_owned());
+    let base = std::env::var("SHANJIE_PRODUCT_NAME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "嘸界輸入法（Wujie IME）".to_owned());
     assert!(!base.contains('\0'), "SHANJIE_PRODUCT_NAME must not contain NUL");
     if release {
         base

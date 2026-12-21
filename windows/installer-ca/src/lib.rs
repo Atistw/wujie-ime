@@ -317,15 +317,17 @@ pub fn is_shell_artifact(name: &str) -> bool {
 }
 
 /// Whether `path` is a drive-absolute `X:\...` path with at least one component, no NUL, and no empty, `.` or `..` segment.
-/// The only shape `MigrateShellInstall` accepts as its CustomActionData (`[InstallDir]` from WiX).
+/// One trailing separator is accepted: MSI directory values (`[InstallDir]`) always end with `\`. The only shape
+/// `MigrateShellInstall` accepts as its CustomActionData.
 pub fn is_drive_absolute_install_dir(path: &[u16]) -> bool {
     if path.len() < 4 || path.iter().any(|&c| c == 0) || !u8::try_from(path[0]).is_ok_and(|b| b.is_ascii_alphabetic())
         || path[1] != u16::from(b':') || path[2] != u16::from(b'\\')
     {
         return false;
     }
+    let rest = path[3..].strip_suffix(&[u16::from(b'\\')]).unwrap_or(&path[3..]);
     let dot = u16::from(b'.');
-    path[3..].split(|&c| c == u16::from(b'\\')).all(|seg| !seg.is_empty() && seg != [dot] && seg != [dot, dot])
+    !rest.is_empty() && rest.split(|&c| c == u16::from(b'\\')).all(|seg| !seg.is_empty() && seg != [dot] && seg != [dot, dot])
 }
 
 /// Traditional Chinese (Taiwan) language ID (`zh-TW`) for `InstallLayoutOrTip`.
@@ -559,6 +561,9 @@ mod tests {
     #[test]
     fn install_dir_accepts_only_drive_absolute_paths() {
         assert!(is_drive_absolute_install_dir(&w(r"C:\Program Files\wujie-ime")));
+        assert!(is_drive_absolute_install_dir(&w(r"C:\Program Files\wujie-ime\")), "MSI [InstallDir] trailing separator");
+        assert!(!is_drive_absolute_install_dir(&w(r"C:\Program Files\wujie-ime\\")), "double trailing separator");
+        assert!(!is_drive_absolute_install_dir(&w(r"C:\")), "drive root only");
         assert!(!is_drive_absolute_install_dir(&w(r"C:wujie-ime")), "drive-relative");
         assert!(!is_drive_absolute_install_dir(&w(r"wujie-ime")), "no drive");
         assert!(!is_drive_absolute_install_dir(&w(r"\\server\share\wujie-ime")), "UNC");

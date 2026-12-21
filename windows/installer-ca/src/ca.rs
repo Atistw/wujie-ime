@@ -43,8 +43,8 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegGetValueW, RegOpenCurrentUser, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS,
-    KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenCurrentUser, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS,
+    KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ,
     RRF_RT_REG_SZ,
 };
 use windows::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS};
@@ -583,9 +583,11 @@ fn end_if_host(pid: u32, target: &[u16]) -> Option<bool> {
 
 // ---- MigrateShellInstall ----
 
-/// Deferred, system, first MSI install only. Removes a custom-shell (wujie-setup) install's leftovers from the shared InstallDir:
-/// `uninstall.cmd`/`uninstall.ps1`, its `Run\WujieIME` value and its `Uninstall\WujieIME` key, so CRun/CArp recreate them cleanly.
-/// `data\liu` (user-supplied `liu.cin`) and user settings are never touched. CustomActionData is `[InstallDir]` (drive-absolute only).
+/// Deferred, system, first MSI install only. Deletes a custom-shell (wujie-setup) install's `uninstall.cmd`/`uninstall.ps1`
+/// from the shared InstallDir, so the stale shell uninstall scripts cannot later delete the MSI install. The shell's
+/// `Run\WujieIME` value and `Uninstall\WujieIME` key are NOT removed here: CRun and CArp rewrite them during InstallFiles,
+/// and pre-deleting them would break the old install if the install later rolled back. `data\liu` (user-supplied `liu.cin`)
+/// and user settings are never touched. CustomActionData is `[InstallDir]` (drive-absolute only).
 /// Always returns success; each removal is best-effort and reported only as fixed ASCII counts.
 #[no_mangle]
 pub extern "system" fn MigrateShellInstall(h: MSIHANDLE) -> u32 {
@@ -597,7 +599,9 @@ fn migrate_shell_install(h: MSIHANDLE) -> u32 {
         log(h, "MigrateShellInstall: no usable InstallDir, nothing removed");
         return ERROR_SUCCESS.0;
     };
-    let dir = String::from_utf16_lossy(&data);
+    // `[InstallDir]` arrives with a trailing separator; trim it so joining below stays single.
+    let raw_dir = String::from_utf16_lossy(&data);
+    let dir = raw_dir.trim_end_matches('\\');
     let (mut removed, mut missing, mut failed) = (0u32, 0u32, 0u32);
     for name in SHELL_ARTIFACT_FILES {
         if !is_shell_artifact(name) {
@@ -613,60 +617,8 @@ fn migrate_shell_install(h: MSIHANDLE) -> u32 {
             failed += 1;
         }
     }
-    let run_ok = delete_run_value();
-    let arp_ok = delete_arp_key();
-    log(h, &format!("MigrateShellInstall: files removed {removed} missing {missing} failed {failed} run {run_ok} arp {arp_ok}"));
+    log(h, &format!("MigrateShellInstall: files removed {removed} missing {missing} failed {failed}"));
     ERROR_SUCCESS.0
-}
-
-/// Deletes the custom shell's `Run\WujieIME` value (CRun recreates it). `true` when the value is gone afterwards.
-fn delete_run_value() -> bool {
-    let mut key = HKEY::default();
-    // SAFETY: the key name is a static NUL-terminated wide string.
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), None, KEY_SET_VALUE, &mut key) }.is_err() {
-        return true; // no key, nothing to remove
-    }
-    // SAFETY: `key` is open; the value name is static and NUL-terminated.
-    let r = unsafe { RegDeleteValueW(key, w!("WujieIME")) };
-    // SAFETY: `key` is open.
-    let _ = unsafe { RegCloseKey(key) };
-    r.is_ok() || unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND
-}
-
-/// Deletes the custom shell's `Uninstall\WujieIME` key (CArp recreates it). `true` when the key is gone afterwards.
-fn delete_arp_key() -> bool {
-    let mut parent = HKEY::default();
-    // SAFETY: the key name is a static NUL-terminated wide string.
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"), None, KEY_WRITE | KEY_ENUMERATE_SUB_KEYS, &mut parent) }.is_err() {
-        return true; // no Uninstall key, nothing to remove
-    }
-    let ok = delete_key_tree(parent, w!("WujieIME"));
-    // SAFETY: `parent` is open.
-    let _ = unsafe { RegCloseKey(parent) };
-    ok
-}
-
-/// Recursively deletes `parent\subkey` (children first, then the key itself). `true` when the key is gone afterwards.
-fn delete_key_tree(parent: HKEY, subkey: PCWSTR) -> bool {
-    let mut child = HKEY::default();
-    // SAFETY: `subkey` is NUL-terminated (built by `w!` or `wide`).
-    if unsafe { RegOpenKeyExW(parent, subkey, None, KEY_WRITE | KEY_ENUMERATE_SUB_KEYS, &mut child) }.is_err() {
-        return true; // no such key, nothing to remove
-    }
-    loop {
-        let mut buf = [0u16; 256];
-        let mut n = buf.len() as u32;
-        // SAFETY: `child` is open; `buf` holds `n` units.
-        if unsafe { RegEnumKeyExW(child, 0, Some(PWSTR(buf.as_mut_ptr())), &mut n, None, None, None, None) }.is_err() {
-            break; // ERROR_NO_MORE_ITEMS: every child is handled
-        }
-        let name = wide(&String::from_utf16_lossy(&buf[..n as usize]));
-        delete_key_tree(child, PCWSTR(name.as_ptr()));
-    }
-    // SAFETY: `child` is open.
-    let _ = unsafe { RegCloseKey(child) };
-    // SAFETY: `parent` is open (or HKEY_LOCAL_MACHINE); `subkey` is NUL-terminated.
-    unsafe { RegDeleteKeyW(parent, subkey) }.is_ok() || unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND
 }
 
 // ---- DeleteSettings ----

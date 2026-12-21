@@ -202,9 +202,10 @@
     <!-- As the user who uninstalls: %LOCALAPPDATA%\WujieIME\learning and host.lock, only when KEEPMEMORY is 0. -->
     <CustomAction Id="DeleteMemory" BinaryKey="InstallerCa" DllEntry="DeleteMemory" Execute="deferred" Impersonate="yes" TerminalServerAware="yes" Return="ignore" />
 
-    <!-- First MSI install over a custom-shell (wujie-setup) install: remove the shell's uninstall.cmd/uninstall.ps1, its Run\WujieIME value and its
-         Uninstall\WujieIME key so CRun/CArp recreate them cleanly. data\liu (user-supplied liu.cin) and user settings are never touched.
-         CustomActionData is [InstallDir]. -->
+    <!-- First MSI install over a custom-shell (wujie-setup) install: delete the shell's uninstall.cmd/uninstall.ps1 so they cannot later
+         remove this install. The shell's Run\WujieIME value and Uninstall\WujieIME key are left for CRun/CArp to rewrite during
+         InstallFiles (pre-deleting them would break the old install if this install rolled back). data\liu (user-supplied liu.cin)
+         and user settings are never touched. CustomActionData is [InstallDir]. -->
     <CustomAction Id="MigrateShellInstall" BinaryKey="InstallerCa" DllEntry="MigrateShellInstall" Execute="deferred" Impersonate="no" Return="ignore" />
 
     <!-- Started by the exit dialog's Finish button only (as the user who ran the UI); not in any sequence. -->
