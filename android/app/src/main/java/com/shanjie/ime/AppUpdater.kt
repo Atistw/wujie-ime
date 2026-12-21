@@ -134,7 +134,10 @@ object AppUpdater {
     }
 
     private fun extractVersionName(tag: String): String {
-        val match = Regex("""(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?""").find(tag)
+        // Prefer a `v`-prefixed version (`v1.0.1`, `android-v1.0.2`): a bare number
+        // elsewhere in the tag (e.g. `build-2026-...`) must not win over it.
+        val match = Regex("""v(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?""").find(tag)
+            ?: Regex("""(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?""").find(tag)
             ?: return tag
         val pre = match.groups[2]?.value?.takeIf { it.isNotBlank() }
         return if (pre != null) "${match.groups[1]!!.value}-$pre" else match.groups[1]!!.value
@@ -185,13 +188,15 @@ object AppUpdater {
             when (code) {
                 200 -> {
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    when (val candidate = selectUpdateCandidate(parseReleasesJson(body), currentVersion)) {
+                    val releases = parseReleasesJson(body)
+                        ?: return UpdateCheckResult.Error("無法解析 GitHub 發佈資訊。")
+                    when (val candidate = selectUpdateCandidate(releases, currentVersion)) {
                         is UpdateCandidate.Available ->
                             UpdateCheckResult.UpdateAvailable(currentVersion = currentVersion, release = candidate.release)
                         is UpdateCandidate.UpToDate -> evaluateRelease(currentVersion, candidate.latest)
                         UpdateCandidate.NoAndroidBuild ->
                             UpdateCheckResult.Error("尚未發佈 Android 版本（最新發佈中沒有 APK）。")
-                        UpdateCandidate.Empty -> UpdateCheckResult.Error("無法解析 GitHub 發佈資訊。")
+                        UpdateCandidate.Empty -> UpdateCheckResult.Error("尚未發佈任何版本（GitHub 發佈清單為空）。")
                     }
                 }
                 404 -> UpdateCheckResult.Error("GitHub 尚未發佈正式版本（HTTP 404）。")
@@ -240,9 +245,13 @@ object AppUpdater {
         }
     }
 
-    /** Parse a `releases` list response, newest first, dropping drafts and prereleases. */
-    fun parseReleasesJson(json: String): List<ReleaseInfo> {
-        val arr = MiniJson.parse(json) as? List<*> ?: return emptyList()
+    /**
+     * Parse a `releases` list response, newest first, dropping drafts and prereleases.
+     * Returns null when the document is not a JSON array at all (unparseable or wrong
+     * shape), so a valid empty list stays distinguishable from a parse failure.
+     */
+    fun parseReleasesJson(json: String): List<ReleaseInfo>? {
+        val arr = MiniJson.parse(json) as? List<*> ?: return null
         return arr.mapNotNull { (it as? Map<*, *>)?.let { parseReleaseObject(it) } }
     }
 
@@ -264,7 +273,9 @@ object AppUpdater {
             val obj = item as? Map<*, *> ?: return@mapNotNull null
             val name = (obj["name"] as? String)?.trim().orEmpty()
             val url = (obj["browser_download_url"] as? String)?.trim().orEmpty()
-            if (name.isEmpty() || url.isEmpty()) return@mapNotNull null
+            // Untrusted hosts never enter the candidate set: an untrusted APK
+            // must not shadow a lower but downloadable one in version selection.
+            if (name.isEmpty() || !isTrustedDownloadUrl(url)) return@mapNotNull null
             RawAsset(name = name, url = url, size = (obj["size"] as? Number)?.toLong() ?: 0L)
         }.orEmpty()
 
@@ -537,7 +548,7 @@ object AppUpdater {
                     'f' -> if (s.startsWith("false", i)) { i += 5; false } else null
                     'n' -> if (s.startsWith("null", i)) { i += 4; null } else null
                     '-', in '0'..'9' -> parseNumber()
-                    else -> null
+                    else -> throw ParseFailure()
                 }
             }
 
