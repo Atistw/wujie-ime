@@ -5,6 +5,7 @@ import java.io.IOException
 import java.io.InputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
@@ -33,6 +34,27 @@ class DataAssetExtractorTest {
         assertEquals("changed", File(target, lexiconPath).readText())
         assertEquals("new-model", File(target, modelPath).readText())
         assertEquals("2", File(target, "bundle.version").readText())
+    }
+
+    @Test fun bundleVersionChangesWithEveryVersionCode() {
+        assertEquals("and-002-v1+vc10101", DataAssetExtractor.bundleVersionFor("and-002-v1", 10101))
+        assertNotEquals(
+            DataAssetExtractor.bundleVersionFor("and-002-v1", 10100),
+            DataAssetExtractor.bundleVersionFor("and-002-v1", 10101),
+        )
+        assertEquals("and-002-v1+vc${BuildConfig.VERSION_CODE}", ShanjieImeService.BUNDLE_VERSION)
+        assertThrows(IllegalArgumentException::class.java) { DataAssetExtractor.bundleVersionFor("", 1) }
+        assertThrows(IllegalArgumentException::class.java) { DataAssetExtractor.bundleVersionFor("and-002-v1", 0) }
+    }
+
+    @Test fun upgradeFromFixedMarkerReextracts() {
+        // 1.1.0 and earlier wrote the fixed marker "and-002-v1": an update must not keep that old data.
+        val target = File(folder.root, "data")
+        DataAssetExtractor.ensureExtracted(target, "and-002-v1", MemoryAssets(lexiconPath to "old"))
+        val current = DataAssetExtractor.bundleVersionFor("and-002-v1", 10101)
+        assertEquals(ExtractResult.Extracted, DataAssetExtractor.ensureExtracted(target, current, MemoryAssets(lexiconPath to "new")))
+        assertEquals("new", File(target, lexiconPath).readText())
+        assertEquals(current, File(target, "bundle.version").readText())
     }
 
     @Test fun upgradesAcrossFileAndDirectoryChangesWithoutPruningUnrelatedAssets() {

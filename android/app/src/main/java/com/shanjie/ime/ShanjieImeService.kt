@@ -30,7 +30,8 @@ class ShanjieImeService : InputMethodService(), ImeHost {
         private const val TAG = "ShanjieIme"
         private const val CORNER_DP = 28f
         private const val FLOAT_BUILD = "F7-1220"
-        const val BUNDLE_VERSION = "and-002-v1"
+        /** 解壓標記＝格式代號加 App 版號：每次升版都重解內建詞庫與模型（沿用舊版資料配新引擎會讓語言模型載入失敗）。 */
+        val BUNDLE_VERSION: String = DataAssetExtractor.bundleVersionFor("and-002-v1", BuildConfig.VERSION_CODE)
         const val ACTION_OPEN_IMPORT_SETTINGS = "io.github.atistw.wujie.ime.ACTION_IMPORT_LIU"
         const val PREFS_NAME = "shanjie_ime_prefs"
         private const val PREF_SIMPLIFIED = "simplified_output"

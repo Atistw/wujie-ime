@@ -34,6 +34,16 @@ enum class ExtractResult { Extracted, AlreadyUpToDate }
 object DataAssetExtractor {
     private const val VERSION_FILE = "bundle.version"
 
+    /**
+     * 解壓標記：[schema]（資料格式代號）加 App 的 versionCode。
+     * 標記只看這個字串，所以綁 versionCode 才能保證每次升版都重解，不靠人記得改字串。
+     */
+    fun bundleVersionFor(schema: String, versionCode: Int): String {
+        require(schema.isNotBlank()) { "Missing bundle schema" }
+        require(versionCode > 0) { "Invalid versionCode: $versionCode" }
+        return "$schema+vc$versionCode"
+    }
+
     /** Use a dedicated app-private directory, separate from the user's table store. */
     @Synchronized
     fun ensureExtracted(targetDir: File, bundleVersion: String, source: AssetSource): ExtractResult {
