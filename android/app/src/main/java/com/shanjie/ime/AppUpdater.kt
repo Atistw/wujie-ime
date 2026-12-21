@@ -11,6 +11,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 
 data class ReleaseInfo(
     val tagName: String,
@@ -20,6 +21,9 @@ data class ReleaseInfo(
     val apkName: String?,
     val apkDownloadUrl: String?,
     val apkSizeBytes: Long,
+    // URL of the `<apkName>.sha256` release asset, when the release publishes one.
+    // When present, downloadApk verifies the APK against it and fails closed on mismatch.
+    val apkSha256Url: String? = null,
 )
 
 sealed class UpdateCheckResult {
@@ -68,6 +72,14 @@ object AppUpdater {
 
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 20_000
+
+    private val TRUSTED_DOWNLOAD_HOSTS = setOf(
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "media.githubusercontent.com",
+        "codeload.github.com",
+    )
 
     fun getCurrentVersionName(context: Context): String {
         return runCatching {
@@ -146,6 +158,9 @@ object AppUpdater {
         currentVersion: String,
         apiUrl: String = LATEST_RELEASE_API,
     ): UpdateCheckResult {
+        if (!isTrustedDownloadUrl(apiUrl)) {
+            return UpdateCheckResult.Error("更新檢查網址不受信任，拒絕連線。")
+        }
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
@@ -182,25 +197,34 @@ object AppUpdater {
         val htmlUrl = (root["html_url"] as? String)?.trim().orEmpty().ifEmpty { RELEASES_PAGE_URL }
         val body = (root["body"] as? String)?.trim().orEmpty()
 
-        data class ApkAsset(val name: String, val url: String, val size: Long, val priority: Int)
-        val assets = (root["assets"] as? List<*>)?.mapNotNull { item ->
+        data class RawAsset(val name: String, val url: String, val size: Long)
+        val allAssets = (root["assets"] as? List<*>)?.mapNotNull { item ->
             val obj = item as? Map<*, *> ?: return@mapNotNull null
             val name = (obj["name"] as? String)?.trim().orEmpty()
             val url = (obj["browser_download_url"] as? String)?.trim().orEmpty()
-            val size = (obj["size"] as? Number)?.toLong() ?: 0L
-            if (!name.lowercase().endsWith(".apk") || url.isEmpty()) return@mapNotNull null
-            val lower = name.lowercase()
-            val priority = when {
-                lower.contains("wujie") && lower.contains("release") -> 0
-                lower.contains("wujie") && !lower.contains("debug") -> 1
-                lower.contains("wujie") -> 2
-                !lower.contains("debug") -> 3
-                else -> 4
-            }
-            ApkAsset(name = name, url = url, size = size, priority = priority)
-        }.orEmpty().sortedBy { it.priority }
+            if (name.isEmpty() || url.isEmpty()) return@mapNotNull null
+            RawAsset(name = name, url = url, size = (obj["size"] as? Number)?.toLong() ?: 0L)
+        }.orEmpty()
 
-        val bestApk = assets.firstOrNull()
+        val apkAssets = allAssets.filter { it.name.lowercase().endsWith(".apk") }
+            .map { asset ->
+                val lower = asset.name.lowercase()
+                val priority = when {
+                    lower.contains("wujie") && lower.contains("release") -> 0
+                    lower.contains("wujie") && !lower.contains("debug") -> 1
+                    lower.contains("wujie") -> 2
+                    !lower.contains("debug") -> 3
+                    else -> 4
+                }
+                asset to priority
+            }.sortedBy { it.second }
+
+        val bestApk = apkAssets.firstOrNull()?.first
+        // Only the checksum asset that belongs to the chosen APK counts; a
+        // `.sha256` for a different build must not be mistaken for its proof.
+        val sha256Asset = bestApk?.let { apk ->
+            allAssets.firstOrNull { it.name.lowercase() == apk.name.lowercase() + ".sha256" }
+        }
         return ReleaseInfo(
             tagName = tagName,
             versionName = versionName,
@@ -209,7 +233,70 @@ object AppUpdater {
             apkName = bestApk?.name,
             apkDownloadUrl = bestApk?.url,
             apkSizeBytes = bestApk?.size ?: 0L,
+            apkSha256Url = sha256Asset?.url,
         )
+    }
+
+    /**
+     * Only HTTPS URLs on GitHub's own hosts may be fetched for update checks or
+     * downloads. `browser_download_url` comes from a JSON payload, so never trust
+     * its host implicitly; the OS still verifies the APK signature at install time,
+     * this check guards what gets downloaded and prompted for in the first place.
+     */
+    fun isTrustedDownloadUrl(rawUrl: String): Boolean {
+        return try {
+            val url = URL(rawUrl)
+            url.protocol.equals("https", ignoreCase = true) &&
+                url.host.lowercase() in TRUSTED_DOWNLOAD_HOSTS
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Accepts a bare hex digest or a `sha256sum` line (`<hex>  <filename>`).
+     * Fails closed on malformed input.
+     */
+    fun verifySha256Content(file: File, expected: String): Boolean {
+        val token = expected.trim().split(Regex("\\s+")).firstOrNull()?.lowercase().orEmpty()
+        if (token.length != 64 || token.any { it !in '0'..'9' && it !in 'a'..'f' }) return false
+        return runCatching { sha256Hex(file) == token }.getOrDefault(false)
+    }
+
+    private fun downloadText(url: String): String {
+        if (!isTrustedDownloadUrl(url)) {
+            throw IllegalStateException("下載網址不受信任，拒絕下載。")
+        }
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("User-Agent", "WujieIME-Android")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("下載雜湊檔失敗（HTTP $code)。")
+            // Checksum files are a few hundred bytes; cap the read regardless.
+            val bytes = conn.inputStream.use { it.readNBytes(4096) }
+            return String(bytes, Charsets.UTF_8)
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     fun isValidApkHeader(file: File): Boolean {
@@ -231,6 +318,9 @@ object AppUpdater {
     ): File {
         val url = release.apkDownloadUrl
             ?: throw IllegalStateException("此版本未附帶 Android 安裝檔（.apk）。")
+        if (!isTrustedDownloadUrl(url)) {
+            throw IllegalStateException("下載網址不受信任，拒絕下載。")
+        }
         val safeName = (release.apkName ?: "wujie-ime-${release.versionName}.apk")
             .replace(Regex("[^A-Za-z0-9._-]"), "_")
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
@@ -278,6 +368,18 @@ object AppUpdater {
             if (!isValidApkHeader(tmp)) {
                 tmp.delete()
                 throw IllegalStateException("下載的檔案不是有效的 APK 安裝檔。")
+            }
+            // When the release publishes a `.sha256` for this APK, the download
+            // must match it; a missing or mismatching checksum aborts the update
+            // rather than installing an unverified file. Releases without one
+            // keep the previous behaviour (OS signature check only).
+            val sha256Url = release.apkSha256Url
+            if (sha256Url != null) {
+                val expected = downloadText(sha256Url)
+                if (!verifySha256Content(tmp, expected)) {
+                    tmp.delete()
+                    throw IllegalStateException("下載的安裝檔雜湊不符（SHA-256），已捨棄，請重新下載。")
+                }
             }
             if (target.exists()) target.delete()
             if (!tmp.renameTo(target)) {

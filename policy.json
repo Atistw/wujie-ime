@@ -42,6 +42,12 @@
       "anthropic/claude"
     ]
   },
+  "test_path_rules": [
+    {
+      "prefix": "android/",
+      "test_argv": ["android/gradlew.bat", "-p", "android", ":app:testDebugUnitTest"]
+    }
+  ],
   "test_argv": [
     "cargo",
     "test",
