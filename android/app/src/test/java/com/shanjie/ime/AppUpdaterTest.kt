@@ -324,6 +324,16 @@ class AppUpdaterTest {
     }
 
     @Test
+    fun parseRejectsTruncatedAndTrailingGarbageDocuments() {
+        // A truncated container must reject the whole document, never yield a partial result.
+        assertTrue(AppUpdater.parseReleasesJson("[{\"tag_name\": \"v1.0.0\"").isEmpty())
+        assertTrue(AppUpdater.parseReleasesJson("[{\"tag_name\": \"v1.0.0]").isEmpty()) // unterminated string swallows the bracket
+        assertNull(AppUpdater.parseLatestReleaseJson("{\"tag_name\": \"v1.0.0\""))
+        assertTrue(AppUpdater.parseReleasesJson("[] garbage").isEmpty())
+        assertNull(AppUpdater.parseLatestReleaseJson("{\"tag_name\": \"v1.0.0\"} xyz"))
+    }
+
+    @Test
     fun parseReleasesJsonReturnsEmptyOnNonArray() {
         assertTrue(AppUpdater.parseReleasesJson("{\"message\": \"Not Found\"}").isEmpty())
         assertTrue(AppUpdater.parseReleasesJson("not json").isEmpty())

@@ -501,11 +501,17 @@ object AppUpdater {
      * without AndroidX or Robolectric stubs.
      */
     internal object MiniJson {
+        /** A truncated or malformed container must reject the whole document, never yield a partial result. */
+        private class ParseFailure : Exception()
+
         fun parse(src: String): Any? {
             val parser = Parser(src)
-            val result = parser.parseValue()
-            parser.skipWs()
-            return result
+            return try {
+                val result = parser.parseValue()
+                if (parser.atEnd()) result else null // trailing content after the root value
+            } catch (e: ParseFailure) {
+                null
+            }
         }
 
         private class Parser(private val s: String) {
@@ -513,6 +519,11 @@ object AppUpdater {
 
             fun skipWs() {
                 while (i < s.length && s[i] in " \t\r\n") i++
+            }
+
+            fun atEnd(): Boolean {
+                skipWs()
+                return i >= s.length
             }
 
             fun parseValue(): Any? {
@@ -535,23 +546,21 @@ object AppUpdater {
                 i++ // '{'
                 skipWs()
                 if (i < s.length && s[i] == '}') { i++; return map }
-                while (i < s.length) {
+                while (true) {
                     skipWs()
-                    if (i >= s.length || s[i] != '"') break
+                    if (i >= s.length || s[i] != '"') throw ParseFailure()
                     val key = parseString()
                     skipWs()
-                    if (i < s.length && s[i] == ':') i++ else break
-                    val value = parseValue()
-                    map[key] = value
+                    if (i >= s.length || s[i] != ':') throw ParseFailure()
+                    i++
+                    map[key] = parseValue()
                     skipWs()
-                    if (i < s.length && s[i] == ',') {
-                        i++
-                    } else {
-                        if (i < s.length && s[i] == '}') i++
-                        break
+                    when {
+                        i < s.length && s[i] == ',' -> i++
+                        i < s.length && s[i] == '}' -> { i++; return map }
+                        else -> throw ParseFailure()
                     }
                 }
-                return map
             }
 
             private fun parseArray(): List<Any?> {
@@ -559,25 +568,24 @@ object AppUpdater {
                 i++ // '['
                 skipWs()
                 if (i < s.length && s[i] == ']') { i++; return list }
-                while (i < s.length) {
+                while (true) {
                     list.add(parseValue())
                     skipWs()
-                    if (i < s.length && s[i] == ',') {
-                        i++
-                    } else {
-                        if (i < s.length && s[i] == ']') i++
-                        break
+                    when {
+                        i < s.length && s[i] == ',' -> i++
+                        i < s.length && s[i] == ']' -> { i++; return list }
+                        else -> throw ParseFailure()
                     }
                 }
-                return list
             }
 
             private fun parseString(): String {
                 i++ // '"'
                 val sb = StringBuilder()
+                var closed = false
                 while (i < s.length) {
                     val c = s[i++]
-                    if (c == '"') break
+                    if (c == '"') { closed = true; break }
                     if (c == '\\' && i < s.length) {
                         when (val esc = s[i++]) {
                             '"' -> sb.append('"')
@@ -588,9 +596,10 @@ object AppUpdater {
                             'n' -> sb.append('\n')
                             'r' -> sb.append('\r')
                             't' -> sb.append('\t')
-                            'u' -> if (i + 4 <= s.length) {
-                                val code = s.substring(i, i + 4).toIntOrNull(16)
-                                if (code != null) sb.append(code.toChar())
+                            'u' -> {
+                                if (i + 4 > s.length) throw ParseFailure()
+                                val code = s.substring(i, i + 4).toIntOrNull(16) ?: throw ParseFailure()
+                                sb.append(code.toChar())
                                 i += 4
                             }
                             else -> sb.append(esc)
@@ -599,6 +608,7 @@ object AppUpdater {
                         sb.append(c)
                     }
                 }
+                if (!closed) throw ParseFailure()
                 return sb.toString()
             }
 
