@@ -5041,6 +5041,8 @@ impl TextService_Impl {
         let sel_open = self.sel_open.get();
         let has_pending = client::has_pending_key();
         if (has_comp || sel_open || has_pending) && keys::is_ctrl_a(vk, raw_mods) {
+            // Liu: Ctrl+A settles the composition and the app then selects all, so the recorded tail no longer sits before the caret.
+            self.clear_commit_tail();
             let me = ctx_id(&ctx);
             let tid = self.tid.get();
             let svc = self.to_object();

@@ -876,7 +876,7 @@ mod tests {
 
     #[test]
     fn mutex_name_tracks_build_identity() {
-        let prefix = if cfg!(feature = "release-ids") { "shanjie-" } else { "shanjie-dev-" };
+        let prefix = if cfg!(feature = "release-ids") { "wujie-ime-" } else { "wujie-dev-" };
         let m_gui = mutex_name("S-1-5-21-1-2-3-1001", 2);
         let m_upd = updater_mutex_name("S-1-5-21-1-2-3-1001", 2);
         let m_clr = clear_learning_mutex_name("S-1-5-21-1-2-3-1001", 2);

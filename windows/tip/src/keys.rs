@@ -170,8 +170,9 @@ const HALF_PUNCT_SHIFT: [(char, u8); 21] = [
 
 /// Mode-aware wrapper over [`may_eat`] for `OnTestKeyDown`: in ASCII composing mode (`ascii_mode == true`),
 /// the core never enables `ms_caps_shift_letter`, so any key carrying `MOD_CAPS` passes through under Rule 1.
+/// Liu (`key_scheme == 3`) is exempt, as in [`may_eat`]: its composer still owns Backspace, Space and Esc while Caps Lock is on.
 pub fn may_eat_in_mode(cfg: &ClientConfig, composing: bool, window: bool, full_width: bool, ascii_mode: bool, k: Key) -> bool {
-    if ascii_mode && k.modifiers & MOD_CAPS != 0 {
+    if cfg.key_scheme != 3 && ascii_mode && k.modifiers & MOD_CAPS != 0 {
         return false;
     }
     may_eat(cfg, composing, window, full_width, k)
@@ -576,6 +577,17 @@ mod tests {
 
     fn cfg(key_scheme: u8) -> ClientConfig {
         ClientConfig { key_scheme, ..ClientConfig::default() }
+    }
+
+    #[test]
+    fn liu_composition_keeps_caps_keys_in_ascii_mode() {
+        let caps = Mods { caps: true, ..plain() };
+        for vk in [0x08, 0x20, 0x1B, 0x41] {
+            let k = key(vk, caps);
+            assert!(k.modifiers & MOD_CAPS != 0, "vk {vk:#x} carries Caps");
+            assert!(may_eat_in_mode(&cfg(3), true, false, false, true, k), "Liu composing in ASCII mode eats vk {vk:#x} with Caps");
+            assert!(!may_eat_in_mode(&cfg(1), true, false, false, true, k), "Zhuyin keeps passing vk {vk:#x} with Caps in ASCII mode");
+        }
     }
 
     #[test]
