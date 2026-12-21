@@ -37,7 +37,7 @@ in this script.
   build-msi.ps1 setup -Msi <file.msi> -Out <file.exe> [-Arch x64|arm64] [-CargoTargetDir <dir>] [-TestFail]
       Builds shanjie-setup.exe (--features release-ids; `-TestFail` adds `test-fail`, for VM Variant-T rollback testing only and strictly
       rejected by check-setup.ps1 and release.yml) with SHANJIE_EMBED_MSI pointing at -Msi, and writes the resulting executable to -Out
-      (bopomola-<version>-x64-setup.exe, or bopomola-<version>-arm64-setup.exe for `-Arch arm64`, which builds with
+      (wujie-ime-v<version>-windows-x64-setup.exe, or wujie-ime-v<version>-windows-arm64-setup.exe for `-Arch arm64`, which builds with
       `--target aarch64-pc-windows-msvc`). The platform in the MSI's SummaryInformation Template must equal -Arch, or the stage fails
       before cargo runs.
 

@@ -698,7 +698,7 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
       WIN_VERSION: ${{ needs.build-windows.outputs.version }}
-      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
+      WIN_X64_SETUP: wujie-ime-v${{ needs.build.outputs.version }}-windows-x64-setup.exe
       # The client's PROD_PUBKEY_B64 and the app's SUPublicEDKey (windows/settings/src/updater.rs tests that both match).
       FEED_PUBLIC_KEY: cM3S7qQf78Hi2yH5gwD+nZm5T/6Vw05tD9ZWET3Rcew=
     steps:
@@ -854,7 +854,7 @@ jobs:
       contents: read
     env:
       VERSION: ${{ needs.build.outputs.version }}
-      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
+      WIN_X64_SETUP: wujie-ime-v${{ needs.build.outputs.version }}-windows-x64-setup.exe
       FEED_SHA256: ${{ needs.sign-windows-feed.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -916,10 +916,10 @@ jobs:
       WIN_VERSION: ${{ needs.build-windows.outputs.version }}
       ZIP: bopomola-${{ needs.build.outputs.version }}-macos.zip
       IZIP: bopomola-${{ needs.build.outputs.version }}-macos-installer.zip
-      WIN_X64_MSI: bopomola-${{ needs.build.outputs.version }}-x64.msi
-      WIN_X64_SETUP: bopomola-${{ needs.build.outputs.version }}-x64-setup.exe
-      WIN_ARM64_MSI: bopomola-${{ needs.build.outputs.version }}-arm64.msi
-      WIN_ARM64_SETUP: bopomola-${{ needs.build.outputs.version }}-arm64-setup.exe
+      WIN_X64_MSI: wujie-ime-v${{ needs.build.outputs.version }}-windows-x64.msi
+      WIN_X64_SETUP: wujie-ime-v${{ needs.build.outputs.version }}-windows-x64-setup.exe
+      WIN_ARM64_MSI: wujie-ime-v${{ needs.build.outputs.version }}-windows-arm64.msi
+      WIN_ARM64_SETUP: wujie-ime-v${{ needs.build.outputs.version }}-windows-arm64-setup.exe
     steps:
       - name: Require a release tag
         run: |
@@ -1305,7 +1305,7 @@ jobs:
             throw "error: expected 1 /Wix/Product element in windows/installer/shanjie.wxs, found $($prodNodes.Count)"
           }
           $productName = $prodNodes[0].GetAttribute('Name')
-          $allowedProductNames = @('善解', '善解輸入法')
+          $allowedProductNames = @('嘸界輸入法（Wujie IME）')
           if ($productName -isnot [string] -or $allowedProductNames -cnotcontains $productName) {
             throw "error: windows/installer/shanjie.wxs Product/@Name '$productName' is not in allowlist"
           }
@@ -1323,7 +1323,7 @@ jobs:
           ./scripts/windows/build-msi.ps1 binaries -Out $stageDir
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 binaries exited with $LASTEXITCODE" }
 
-          $msiName = "bopomola-$($env:SHANJIE_VERSION)-x64.msi"
+          $msiName = "wujie-ime-v$($env:SHANJIE_VERSION)-windows-x64.msi"
           $msiStage = Join-Path $stageDir $msiName
           $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 msi -Bin (Join-Path $stageDir 'bin') -WinuiPayload (Join-Path $stageDir 'winui') -Out $msiStage -Variant A
@@ -1333,7 +1333,7 @@ jobs:
           ./scripts/windows/check-msi.ps1 -Msi $msiStage
           if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 exited with $LASTEXITCODE" }
 
-          $setupName = "bopomola-$($env:SHANJIE_VERSION)-x64-setup.exe"
+          $setupName = "wujie-ime-v$($env:SHANJIE_VERSION)-windows-x64-setup.exe"
           $setupStage = Join-Path $stageDir $setupName
           $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 setup -Msi $msiStage -Out $setupStage
@@ -1420,7 +1420,7 @@ jobs:
           ./scripts/windows/build-msi.ps1 binaries -Arch arm64 -Out $stageDir
           if ($LASTEXITCODE -ne 0) { throw "build-msi.ps1 binaries (arm64) exited with $LASTEXITCODE" }
 
-          $msiName = "bopomola-$($env:SHANJIE_VERSION)-arm64.msi"
+          $msiName = "wujie-ime-v$($env:SHANJIE_VERSION)-windows-arm64.msi"
           $msiStage = Join-Path $stageDir $msiName
           $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 msi -Arch arm64 -Bin (Join-Path $stageDir 'bin') -WinuiPayload (Join-Path $stageDir 'winui') -Out $msiStage -Variant A
@@ -1430,7 +1430,7 @@ jobs:
           ./scripts/windows/check-msi.ps1 -Arch arm64 -Msi $msiStage
           if ($LASTEXITCODE -ne 0) { throw "check-msi.ps1 (arm64) exited with $LASTEXITCODE" }
 
-          $setupName = "bopomola-$($env:SHANJIE_VERSION)-arm64-setup.exe"
+          $setupName = "wujie-ime-v$($env:SHANJIE_VERSION)-windows-arm64-setup.exe"
           $setupStage = Join-Path $stageDir $setupName
           $global:LASTEXITCODE = 0
           ./scripts/windows/build-msi.ps1 setup -Arch arm64 -Msi $msiStage -Out $setupStage
@@ -1463,7 +1463,7 @@ jobs:
           }
 
           $v = $env:SHANJIE_VERSION
-          $wantReleaseFiles = @("bopomola-$v-x64.msi", "bopomola-$v-x64.msi.sha256", "bopomola-$v-x64-setup.exe", "bopomola-$v-x64-setup.exe.sha256", "bopomola-$v-arm64.msi", "bopomola-$v-arm64.msi.sha256", "bopomola-$v-arm64-setup.exe", "bopomola-$v-arm64-setup.exe.sha256") | Sort-Object
+          $wantReleaseFiles = @("wujie-ime-v$v-windows-x64.msi", "wujie-ime-v$v-windows-x64.msi.sha256", "wujie-ime-v$v-windows-x64-setup.exe", "wujie-ime-v$v-windows-x64-setup.exe.sha256", "wujie-ime-v$v-windows-arm64.msi", "wujie-ime-v$v-windows-arm64.msi.sha256", "wujie-ime-v$v-windows-arm64-setup.exe", "wujie-ime-v$v-windows-arm64-setup.exe.sha256") | Sort-Object
           $actualReleaseFiles = @(Get-ChildItem -LiteralPath $releaseDir -Recurse | ForEach-Object { $_.Name } | Sort-Object)
           if ($actualReleaseFiles.Count -ne 8 -or ($actualReleaseFiles -join ',') -cne ($wantReleaseFiles -join ',')) {
             throw "error: unexpected build/win/release contents: $($actualReleaseFiles -join ', ')"
@@ -1498,7 +1498,7 @@ jobs:
           )
           $caAllowed = @('msi.dll', 'kernel32.dll', 'user32.dll', 'advapi32.dll', 'imm32.dll', 'ntdll.dll')
           $s1Allowed = @('kernel32.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll', 'ntdll.dll', 'comctl32.dll')
-          $allowedProductNames = @('善解', '善解輸入法')
+          $allowedProductNames = @('嘸界輸入法（Wujie IME）')
           $wantProduct = $env:PRODUCT_NAME
           if ($wantProduct -isnot [string] -or $allowedProductNames -cnotcontains $wantProduct) {
             throw "unexpected PRODUCT_NAME '$wantProduct'"

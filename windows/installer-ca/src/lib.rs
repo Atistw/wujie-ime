@@ -6,9 +6,12 @@
 //! - `KillHost` (deferred, system): ends every process whose image path is the installed `shanjie-host.exe` (its CustomActionData).
 //! - `InstallTipLayout` (deferred, impersonated, first-time install only): verifies the installing user's token and loaded
 //!   `HKEY_USERS\<SID>` hive, then dynamically loads System32 `input.dll` and calls `InstallLayoutOrTip` to add the RELEASE TIP.
-//! - `DeleteSettings` (deferred, impersonated): deletes the uninstalling user's `HKCU\Software\Shanjie` without following registry links.
+//! - `DeleteSettings` (deferred, impersonated): deletes the uninstalling user's `HKCU\Software\WujieIME` without following registry links.
 //! - `DeleteMemory` (deferred, impersonated): resolves `HKLM\...\ProfileList\<user_sid>\ProfileImagePath` (expanding ONLY leading
-//!   `%SystemDrive%`), walks `\??\<profile_root>\AppData\Local\Shanjie\learning` layer-by-layer with `NtOpenFile`
+//!   `%SystemDrive%`), walks `\??\<profile_root>\AppData\Local\WujieIME\learning` layer-by-layer with `NtOpenFile`
+//! - `MigrateShellInstall` (deferred, system, first MSI install only): removes a custom-shell (wujie-setup) install's leftovers from the
+//!   shared InstallDir — `uninstall.cmd`/`uninstall.ps1`, its `Run\WujieIME` value and its `Uninstall\WujieIME` key — so CRun/CArp
+//!   recreate them cleanly. `data\liu` (user-supplied `liu.cin`) and user settings are never touched.
 //!   (`FILE_OPEN_REPARSE_POINT`), verifies `!REPARSE_POINT` and strict `Owner == user_sid`, and handle-relative deletes only the
 //!   4 whitelisted learning/lock files plus empty `learning` & `Shanjie` directories.
 //!
@@ -146,13 +149,13 @@ pub fn build_ask_keep_template() -> Vec<u32> {
     b.push_i16(128); // cy
     b.push_u16(0); // menu (none)
     b.push_u16(0); // window class (default dialog class)
-    b.push_wstr("善解輸入法"); // title
+    b.push_wstr("嘸界輸入法"); // title
     // DS_SETFONT fields: pointsize + typeface
     b.push_u16(9);
     b.push_wstr("Microsoft JhengHei UI");
 
     // 1-2: Static instructions (no links, no edit controls)
-    b.push_item(WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 10, 236, 14, 0xFFFF, ATOM_STATIC, "要解除安裝善解輸入法嗎？");
+    b.push_item(WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 10, 236, 14, 0xFFFF, ATOM_STATIC, "要解除安裝嘸界輸入法嗎？");
     b.push_item(
         WS_CHILD | WS_VISIBLE | SS_LEFT,
         12,
@@ -161,7 +164,7 @@ pub fn build_ask_keep_template() -> Vec<u32> {
         24,
         0xFFFF,
         ATOM_STATIC,
-        "開著的 App 如果還在用善解輸入法，要等那些 App 重新開啟之後，善解輸入法才會完全移除。",
+        "開著的 App 如果還在用嘸界輸入法，要等那些 App 重新開啟之後，嘸界輸入法才會完全移除。",
     );
     // 3-4: Two checkboxes (checked by default in WM_INITDIALOG)
     b.push_item(WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 12, 56, 236, 12, ID_KEEP_SETTINGS, ATOM_BUTTON, "保留設定");
@@ -293,15 +296,36 @@ pub fn expand_profile_image_path(raw: &[u16], sys_win_dir: &[u16]) -> Option<Vec
 }
 
 /// The settings key `DeleteSettings` removes, as the layers it opens one by one under the user's hive: the RELEASE identity's
-/// `Software\Shanjie` (the installer only installs that identity). `None` if the table held an empty layer.
+/// `Software\WujieIME` (the installer only installs that identity). `None` if the table held an empty layer.
 pub fn settings_layers() -> Option<Vec<&'static str>> {
     let v: Vec<&'static str> = RELEASE.settings_key.split('\\').collect();
     (v.len() >= 2 && v.iter().all(|s| !s.is_empty())).then_some(v)
 }
 
-/// The `%LOCALAPPDATA%` subfolder `DeleteMemory` cleans: the RELEASE identity's `Shanjie`.
+/// The `%LOCALAPPDATA%` subfolder `DeleteMemory` cleans: the RELEASE identity's `WujieIME`.
 pub fn memory_timing_dir() -> &'static str {
     RELEASE.timing_dir
+}
+
+/// The files a custom-shell (wujie-setup) install leaves in the shared InstallDir that the MSI does not own.
+/// `MigrateShellInstall` removes exactly these two names; `data\liu` (user-supplied `liu.cin`) is never in this list.
+pub const SHELL_ARTIFACT_FILES: [&str; 2] = ["uninstall.cmd", "uninstall.ps1"];
+
+/// Whether `name` is one of the custom-shell artifact files `MigrateShellInstall` may remove (case-insensitive, exact name only).
+pub fn is_shell_artifact(name: &str) -> bool {
+    SHELL_ARTIFACT_FILES.iter().any(|f| f.eq_ignore_ascii_case(name))
+}
+
+/// Whether `path` is a drive-absolute `X:\...` path with at least one component, no NUL, and no empty, `.` or `..` segment.
+/// The only shape `MigrateShellInstall` accepts as its CustomActionData (`[InstallDir]` from WiX).
+pub fn is_drive_absolute_install_dir(path: &[u16]) -> bool {
+    if path.len() < 4 || path.iter().any(|&c| c == 0) || !u8::try_from(path[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+        || path[1] != u16::from(b':') || path[2] != u16::from(b'\\')
+    {
+        return false;
+    }
+    let dot = u16::from(b'.');
+    path[3..].split(|&c| c == u16::from(b'\\')).all(|seg| !seg.is_empty() && seg != [dot] && seg != [dot, dot])
 }
 
 /// Traditional Chinese (Taiwan) language ID (`zh-TW`) for `InstallLayoutOrTip`.
@@ -391,7 +415,7 @@ mod tests {
         assert_eq!(words[9], 0, "no menu");
         assert_eq!(words[10], 0, "default dialog class");
         let (title, mut pos) = read_wstr(11);
-        assert_eq!(title, "善解輸入法");
+        assert_eq!(title, "嘸界輸入法");
         let pt = words[pos];
         assert_eq!(pt, 9);
         let (font, next_pos) = read_wstr(pos + 1);
@@ -492,9 +516,9 @@ mod tests {
 
     #[test]
     fn the_settings_key_and_memory_dir_are_the_release_identitys() {
-        assert_eq!(settings_layers(), Some(vec!["Software", "Shanjie"]));
-        assert_eq!(RELEASE.settings_key, r"Software\Shanjie");
-        assert_eq!(memory_timing_dir(), "Shanjie");
+        assert_eq!(settings_layers(), Some(vec!["Software", "WujieIME"]));
+        assert_eq!(RELEASE.settings_key, r"Software\WujieIME");
+        assert_eq!(memory_timing_dir(), "WujieIME");
     }
 
     #[test]
@@ -506,8 +530,8 @@ mod tests {
             "{00000001-0002-0003-0004-000000000005}"
         );
         assert_eq!(format_guid_braced(u128::MAX), "{FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF}");
-        assert_eq!(format_guid_braced(RELEASE.clsid), "{CFF5E6BC-DCCE-4B58-8B53-FD7E67C8D182}");
-        assert_eq!(format_guid_braced(RELEASE.profile), "{0D7B85A2-A8B7-44DB-9A6D-92A5534F0FD9}");
+        assert_eq!(format_guid_braced(RELEASE.clsid), "{BA485E39-1322-5BB3-94D8-F5D044A19097}");
+        assert_eq!(format_guid_braced(RELEASE.profile), "{883C245D-20C9-5166-9465-3C49F71FEDF8}");
 
         let custom = format_tip_layout_string(0x0009, 0x0000000a_000b_000c_000d_00000000000e, 0);
         assert_eq!(custom, "0x0009:{0000000A-000B-000C-000D-00000000000E}{00000000-0000-0000-0000-000000000000}");
@@ -516,10 +540,29 @@ mod tests {
         let rel = release_tip_layout_string();
         assert_eq!(
             rel,
-            "0x0404:{CFF5E6BC-DCCE-4B58-8B53-FD7E67C8D182}{0D7B85A2-A8B7-44DB-9A6D-92A5534F0FD9}"
+            "0x0404:{BA485E39-1322-5BB3-94D8-F5D044A19097}{883C245D-20C9-5166-9465-3C49F71FEDF8}"
         );
         assert!(rel.is_ascii());
         assert!(!rel.contains('\0'));
         assert!(!rel[2..].bytes().any(|b| b.is_ascii_lowercase()), "hex digits must be uppercase");
+    }
+
+    #[test]
+    fn shell_artifact_names_are_exact_and_case_insensitive() {
+        assert!(is_shell_artifact("uninstall.cmd"));
+        assert!(is_shell_artifact("UNINSTALL.PS1"));
+        assert!(!is_shell_artifact("liu.cin"));
+        assert!(!is_shell_artifact("uninstall.cmd.bak"));
+        assert!(!is_shell_artifact("install.ps1"));
+    }
+
+    #[test]
+    fn install_dir_accepts_only_drive_absolute_paths() {
+        assert!(is_drive_absolute_install_dir(&w(r"C:\Program Files\wujie-ime")));
+        assert!(!is_drive_absolute_install_dir(&w(r"C:wujie-ime")), "drive-relative");
+        assert!(!is_drive_absolute_install_dir(&w(r"wujie-ime")), "no drive");
+        assert!(!is_drive_absolute_install_dir(&w(r"\\server\share\wujie-ime")), "UNC");
+        assert!(!is_drive_absolute_install_dir(&w(r"C:\Program Files\..\wujie-ime")), "parent segment");
+        assert!(!is_drive_absolute_install_dir(&w("C:\\a\0\\b")), "NUL");
     }
 }

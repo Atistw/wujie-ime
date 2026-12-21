@@ -1,4 +1,4 @@
-//! The five exports and their Windows calls (`AskKeep`, `KillHost`, `InstallTipLayout`, `DeleteSettings`, `DeleteMemory`).
+//! The six exports and their Windows calls (`AskKeep`, `KillHost`, `InstallTipLayout`, `DeleteSettings`, `DeleteMemory`, `MigrateShellInstall`).
 //! Every export runs inside `guarded`: a silent panic hook installed on first entry (not in `DllMain`,
 //! which this DLL does not define), `catch_unwind`, and the export's own failure value. Nothing here prints;
 //! what each action did goes to the MSI log (`log`), in fixed ASCII words and numbers (never paths, usernames, or SIDs).
@@ -8,8 +8,9 @@
 //! `HRESULT` (which asks `oleaut32.dll` for `IErrorInfo`). `SetDefaultDllDirectories` is never called (it would affect the CA
 //! host process); `InstallTipLayout` dynamically loads System32 `input.dll` via `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`.
 use crate::{
-    answer, build_ask_keep_template, expand_profile_image_path, is_host_path, memory_timing_dir, parse_pid, release_tip_layout_string, same_path, settings_layers, token, Answer, CANCEL_BUTTON,
-    ID_KEEP_MEMORY, ID_KEEP_SETTINGS, UNINSTALL_BUTTON,
+    answer, build_ask_keep_template, expand_profile_image_path, is_drive_absolute_install_dir, is_host_path, is_shell_artifact, memory_timing_dir,
+    parse_pid, release_tip_layout_string, same_path, settings_layers, token, Answer, CANCEL_BUTTON, ID_KEEP_MEMORY, ID_KEEP_SETTINGS,
+    SHELL_ARTIFACT_FILES, UNINSTALL_BUTTON,
 };
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -20,14 +21,15 @@ use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::Storage::FileSystem::{NtOpenFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
 use windows::Wdk::System::Registry::NtDeleteKey;
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_INSTALL_USEREXIT, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_ITEMS,
-    ERROR_NO_TOKEN, ERROR_SUCCESS, HANDLE, HINSTANCE, HLOCAL, HMODULE, HWND, LPARAM, NTSTATUS, OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING,
-    WIN32_ERROR, WPARAM,
+    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INSTALL_USEREXIT, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_MORE_DATA, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_ITEMS, ERROR_NO_TOKEN, ERROR_SUCCESS, HANDLE, HINSTANCE, HLOCAL, HMODULE, HWND, LPARAM, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
-    FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle, GetFileType, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE as FILE_DELETE,
+    DeleteFileW, FileDispositionInfo, FileDispositionInfoEx, GetFileInformationByHandle, GetFileType, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    DELETE as FILE_DELETE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, READ_CONTROL, SYNCHRONIZE,
 };
@@ -41,8 +43,9 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenCurrentUser, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, REG_OPTION_OPEN_LINK,
-    REG_SAM_FLAGS, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegGetValueW, RegOpenCurrentUser, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS,
+    KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ,
+    RRF_RT_REG_SZ,
 };
 use windows::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS};
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
@@ -62,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const MANIFEST_RESOURCE: usize = 2;
 /// DELETE (winnt.h): the right `NtDeleteKey` needs on the handle.
 const DELETE: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0001_0000);
-/// How deep `delete_key` goes below `Software\Shanjie` (the program writes one level; a deeper tree is left as it is).
+/// How deep `delete_key` goes below `Software\WujieIME` (the program writes one level; a deeper tree is left as it is).
 const MAX_DEPTH: usize = 32;
 /// How many subkeys one level may have before `delete_key` gives up (it never loops for ever on a key that keeps a child).
 const MAX_CHILDREN: u32 = 4096;
@@ -578,9 +581,97 @@ fn end_if_host(pid: u32, target: &[u16]) -> Option<bool> {
     r
 }
 
+// ---- MigrateShellInstall ----
+
+/// Deferred, system, first MSI install only. Removes a custom-shell (wujie-setup) install's leftovers from the shared InstallDir:
+/// `uninstall.cmd`/`uninstall.ps1`, its `Run\WujieIME` value and its `Uninstall\WujieIME` key, so CRun/CArp recreate them cleanly.
+/// `data\liu` (user-supplied `liu.cin`) and user settings are never touched. CustomActionData is `[InstallDir]` (drive-absolute only).
+/// Always returns success; each removal is best-effort and reported only as fixed ASCII counts.
+#[no_mangle]
+pub extern "system" fn MigrateShellInstall(h: MSIHANDLE) -> u32 {
+    guarded(h, "MigrateShellInstall", ERROR_SUCCESS.0, migrate_shell_install)
+}
+
+fn migrate_shell_install(h: MSIHANDLE) -> u32 {
+    let Some(data) = property(h, w!("CustomActionData")).filter(|p| is_drive_absolute_install_dir(p)) else {
+        log(h, "MigrateShellInstall: no usable InstallDir, nothing removed");
+        return ERROR_SUCCESS.0;
+    };
+    let dir = String::from_utf16_lossy(&data);
+    let (mut removed, mut missing, mut failed) = (0u32, 0u32, 0u32);
+    for name in SHELL_ARTIFACT_FILES {
+        if !is_shell_artifact(name) {
+            continue; // the list is a constant; this keeps the allowlist the only way in
+        }
+        let path = wide(&format!("{dir}\\{name}"));
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        if unsafe { DeleteFileW(PCWSTR(path.as_ptr())) }.is_ok() {
+            removed += 1;
+        } else if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+            missing += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    let run_ok = delete_run_value();
+    let arp_ok = delete_arp_key();
+    log(h, &format!("MigrateShellInstall: files removed {removed} missing {missing} failed {failed} run {run_ok} arp {arp_ok}"));
+    ERROR_SUCCESS.0
+}
+
+/// Deletes the custom shell's `Run\WujieIME` value (CRun recreates it). `true` when the value is gone afterwards.
+fn delete_run_value() -> bool {
+    let mut key = HKEY::default();
+    // SAFETY: the key name is a static NUL-terminated wide string.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"), None, KEY_SET_VALUE, &mut key) }.is_err() {
+        return true; // no key, nothing to remove
+    }
+    // SAFETY: `key` is open; the value name is static and NUL-terminated.
+    let r = unsafe { RegDeleteValueW(key, w!("WujieIME")) };
+    // SAFETY: `key` is open.
+    let _ = unsafe { RegCloseKey(key) };
+    r.is_ok() || unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND
+}
+
+/// Deletes the custom shell's `Uninstall\WujieIME` key (CArp recreates it). `true` when the key is gone afterwards.
+fn delete_arp_key() -> bool {
+    let mut parent = HKEY::default();
+    // SAFETY: the key name is a static NUL-terminated wide string.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall"), None, KEY_WRITE | KEY_ENUMERATE_SUB_KEYS, &mut parent) }.is_err() {
+        return true; // no Uninstall key, nothing to remove
+    }
+    let ok = delete_key_tree(parent, w!("WujieIME"));
+    // SAFETY: `parent` is open.
+    let _ = unsafe { RegCloseKey(parent) };
+    ok
+}
+
+/// Recursively deletes `parent\subkey` (children first, then the key itself). `true` when the key is gone afterwards.
+fn delete_key_tree(parent: HKEY, subkey: PCWSTR) -> bool {
+    let mut child = HKEY::default();
+    // SAFETY: `subkey` is NUL-terminated (built by `w!` or `wide`).
+    if unsafe { RegOpenKeyExW(parent, subkey, None, KEY_WRITE | KEY_ENUMERATE_SUB_KEYS, &mut child) }.is_err() {
+        return true; // no such key, nothing to remove
+    }
+    loop {
+        let mut buf = [0u16; 256];
+        let mut n = buf.len() as u32;
+        // SAFETY: `child` is open; `buf` holds `n` units.
+        if unsafe { RegEnumKeyExW(child, 0, Some(PWSTR(buf.as_mut_ptr())), &mut n, None, None, None, None) }.is_err() {
+            break; // ERROR_NO_MORE_ITEMS: every child is handled
+        }
+        let name = wide(&String::from_utf16_lossy(&buf[..n as usize]));
+        delete_key_tree(child, PCWSTR(name.as_ptr()));
+    }
+    // SAFETY: `child` is open.
+    let _ = unsafe { RegCloseKey(child) };
+    // SAFETY: `parent` is open (or HKEY_LOCAL_MACHINE); `subkey` is NUL-terminated.
+    unsafe { RegDeleteKeyW(parent, subkey) }.is_ok() || unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND
+}
+
 // ---- DeleteSettings ----
 
-/// Deferred, impersonated. Deletes `HKCU\Software\Shanjie` of the user the action runs as (`RegOpenCurrentUser`), every layer opened with
+/// Deferred, impersonated. Deletes `HKCU\Software\WujieIME` of the user the action runs as (`RegOpenCurrentUser`), every layer opened with
 /// REG_OPTION_OPEN_LINK so a link is deleted as itself and never followed; enumeration and deletion go through the opened handles
 /// (`NtDeleteKey`), never a name looked up again. Does nothing for SYSTEM, LocalService or NetworkService. Always returns success.
 #[no_mangle]
@@ -755,9 +846,9 @@ impl Drop for OwnedHandle {
 /// Deferred, impersonated, `TerminalServerAware="yes"`, `Return="ignore"`, scheduled `DeleteSettings > DeleteMemory > InstallFinalize`
 /// when `REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND KEEPMEMORY="0"`.
 /// Zero `shell32`/`ole32` imports: resolves `HKLM\...\ProfileList\<user_sid>\ProfileImagePath`, expands ONLY leading
-/// `%SystemDrive%` via `GetSystemWindowsDirectoryW`, walks `\??\<profile_root>\AppData\Local\Shanjie\learning`
+/// `%SystemDrive%` via `GetSystemWindowsDirectoryW`, walks `\??\<profile_root>\AppData\Local\WujieIME\learning`
 /// layer-by-layer with `NtOpenFile` (`FILE_OPEN_REPARSE_POINT`), verifies `!REPARSE_POINT` on every layer and strict
-/// `Owner == user_sid` (`TokenUser` ONLY) on `Shanjie`, `learning`, and the 4 whitelisted files, then handle-relative deletes them.
+/// `Owner == user_sid` (`TokenUser` ONLY) on `WujieIME`, `learning`, and the 4 whitelisted files, then handle-relative deletes them.
 /// MSI log contains ONLY fixed ASCII status codes (zero paths, zero usernames, zero SIDs).
 #[no_mangle]
 pub extern "system" fn DeleteMemory(h: MSIHANDLE) -> u32 {
@@ -975,7 +1066,7 @@ fn open_user_shanjie_dir(user_sid: &[u8]) -> Result<OwnedHandle, &'static str> {
     if !verify_dir(local_h.0, None) {
         return Err("rejected-local");
     }
-    // Layer 4: `Shanjie` (pinned: `DELETE`, no `FILE_SHARE_DELETE`; strict `Owner == user_sid`)
+    // Layer 4: `WujieIME` (pinned: `DELETE`, no `FILE_SHARE_DELETE`; strict `Owner == user_sid`)
     let pin_access = (FILE_DELETE | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE).0;
     let pin_share = (FILE_SHARE_READ | FILE_SHARE_WRITE).0;
     let shanjie_w: Vec<u16> = memory_timing_dir().encode_utf16().collect();
@@ -1033,10 +1124,10 @@ fn delete_memory(h: MSIHANDLE) -> u32 {
         }
     }
 
-    // Whitelisted file 4: `Shanjie\host.lock` (handle-relative to pinned `shanjie_h`).
+    // Whitelisted file 4: `WujieIME\host.lock` (handle-relative to pinned `shanjie_h`).
     count(delete_file_rel(shanjie_h.0, "host.lock", &user_sid));
 
-    // Try removing empty `Shanjie` via its pinned handle (only if `learning` did not fail unexpectedly).
+    // Try removing empty `WujieIME` via its pinned handle (only if `learning` did not fail unexpectedly).
     if learning_ok {
         let _ = mark_delete(shanjie_h.0);
     }

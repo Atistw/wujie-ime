@@ -20,10 +20,10 @@ pub mod sys_win;
 pub mod ui;
 
 /// Shared Windows Installer UpgradeCode from `windows/installer/shanjie.wxs` (S5).
-pub const UPGRADE_CODE: &str = "{FB841E3C-8E3D-4303-8BC3-80CF831BF022}";
+pub const UPGRADE_CODE: &str = "{7571377D-F4CA-4B3D-845B-3DC6EC0FC8E0}";
 
 /// Unified official product name across PE VERSIONINFO, MSI, ARP, and UI (S8).
-pub const PRODUCT_NAME: &str = "善解輸入法";
+pub const PRODUCT_NAME: &str = "嘸界輸入法（Wujie IME）";
 
 /// Distinguishes `bopomola-setup.exe` (embeds MSI) from `shanjie-maintain.exe` (installed by MSI, no embedded MSI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
