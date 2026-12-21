@@ -63,7 +63,10 @@ object UpdateStatusBus {
 object AppUpdater {
     const val GITHUB_OWNER = "Atistw"
     const val GITHUB_REPO = "wujie-ime"
-    const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+    // List endpoint (newest first), not /releases/latest: the latest release may be
+    // a desktop-only one with no APK, and Android updates must fall back to the
+    // newest release that actually ships an APK.
+    const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases?per_page=10"
     const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
     const val PREF_AUTO_CHECK_UPDATE = "auto_check_update_enabled"
     const val PREF_LAST_UPDATE_CHECK_MS = "last_update_check_ms"
@@ -181,9 +184,16 @@ object AppUpdater {
             when (code) {
                 200 -> {
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    val release = parseLatestReleaseJson(body)
+                    val releases = parseReleasesJson(body)
+                    // Newest first: prefer the newest APK-bearing release newer than
+                    // the current one; otherwise report the newest APK release (or,
+                    // if none ships an APK, the newest release) as up to date.
+                    val candidate = releases.filter { it.apkDownloadUrl != null }
+                        .firstOrNull { compareVersions(it.versionName, currentVersion) > 0 }
+                        ?: releases.firstOrNull { it.apkDownloadUrl != null }
+                        ?: releases.firstOrNull()
                         ?: return UpdateCheckResult.Error("無法解析 GitHub 發佈資訊。")
-                    evaluateRelease(currentVersion, release)
+                    evaluateRelease(currentVersion, candidate)
                 }
                 404 -> UpdateCheckResult.Error("GitHub 尚未發佈正式版本（HTTP 404）。")
                 403 -> UpdateCheckResult.Error("GitHub API 查詢次數暫時受限（HTTP 403），請稍後再試。")
@@ -198,6 +208,18 @@ object AppUpdater {
 
     fun parseLatestReleaseJson(json: String): ReleaseInfo? {
         val root = MiniJson.parse(json) as? Map<*, *> ?: return null
+        return parseReleaseObject(root)
+    }
+
+    /** Parse a `releases` list response, newest first, dropping drafts and prereleases. */
+    fun parseReleasesJson(json: String): List<ReleaseInfo> {
+        val arr = MiniJson.parse(json) as? List<*> ?: return emptyList()
+        return arr.mapNotNull { (it as? Map<*, *>)?.let { parseReleaseObject(it) } }
+    }
+
+    private fun parseReleaseObject(root: Map<*, *>): ReleaseInfo? {
+        // `releases/latest` never returns drafts or prereleases; mirror that here.
+        if (root["draft"] == true || root["prerelease"] == true) return null
         val tagName = (root["tag_name"] as? String)?.trim().orEmpty()
         if (tagName.isEmpty()) return null
         // Tags are not always `vX.Y.Z`: the Android release is `android-v1.0.2`.

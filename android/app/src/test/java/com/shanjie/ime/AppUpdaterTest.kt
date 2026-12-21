@@ -259,6 +259,37 @@ class AppUpdaterTest {
     }
 
     @Test
+    fun parseReleasesJsonSkipsNoApkDraftAndPrereleaseKeepingOrder() {
+        // Newest first: a desktop-only release (no APK) must not shadow the
+        // newest APK-bearing one; drafts and prereleases are dropped.
+        val sample = """
+            [
+              {"tag_name": "v1.0.3", "html_url": "https://example.com/v1.0.3", "assets": []},
+              {"tag_name": "v9.9.9", "html_url": "https://example.com/v9.9.9", "draft": true, "assets": []},
+              {"tag_name": "v9.9.8", "html_url": "https://example.com/v9.9.8", "prerelease": true, "assets": []},
+              {"tag_name": "android-v1.0.2", "html_url": "https://example.com/android-v1.0.2", "assets": [
+                {"name": "wujie-ime-android-1.0.2.apk", "browser_download_url": "https://github.com/Atistw/wujie-ime/releases/download/android-v1.0.2/wujie-ime-android-1.0.2.apk", "size": 1}
+              ]}
+            ]
+        """.trimIndent()
+        val releases = AppUpdater.parseReleasesJson(sample)
+        assertEquals(listOf("1.0.3", "1.0.2"), releases.map { it.versionName })
+        assertNull(releases[0].apkDownloadUrl)
+        assertNotNull(releases[1].apkDownloadUrl)
+        // The APK-bearing 1.0.2 is the update candidate for a 1.0.0 install.
+        val candidate = releases.filter { it.apkDownloadUrl != null }
+            .firstOrNull { AppUpdater.compareVersions(it.versionName, "1.0.0") > 0 }
+        assertEquals("1.0.2", candidate?.versionName)
+    }
+
+    @Test
+    fun parseReleasesJsonReturnsEmptyOnNonArray() {
+        assertTrue(AppUpdater.parseReleasesJson("{\"message\": \"Not Found\"}").isEmpty())
+        assertTrue(AppUpdater.parseReleasesJson("not json").isEmpty())
+        assertTrue(AppUpdater.parseReleasesJson("[]").isEmpty())
+    }
+
+    @Test
     fun verifySha256ContentAcceptsBareDigestAndSha256sumLine() {
         val file: File = tmpFolder.newFile("payload.apk")
         val content = byteArrayOf(0x50, 0x4B, 0x03, 0x04, 1, 2, 3, 4)
