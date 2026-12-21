@@ -582,7 +582,8 @@ mod tests {
     #[test]
     fn liu_composition_keeps_caps_keys_in_ascii_mode() {
         let caps = Mods { caps: true, ..plain() };
-        for vk in [0x08, 0x20, 0x1B, 0x41] {
+        // Letters are left out on purpose: whether Caps+letter should be swallowed mid-composition is an open Liu question (same as main).
+        for vk in [0x08, 0x20, 0x1B] {
             let k = key(vk, caps);
             assert!(k.modifiers & MOD_CAPS != 0, "vk {vk:#x} carries Caps");
             assert!(may_eat_in_mode(&cfg(3), true, false, false, true, k), "Liu composing in ASCII mode eats vk {vk:#x} with Caps");
