@@ -5,6 +5,11 @@
 //!                [--learn-file FILE] [--learn-guard on|off] [--correct] [--colloquial FILE | --no-colloquial] [--no-reading-decode] [--rowstats FILE] [--keys FILE]
 //!                [--firsts FILE] [--packs LIST] [--rerank-level conservative|standard|aggressive] [--sinit-stretches FILE]
 //!                [--no-recur] [--no-pool-recur] [--no-tone3] [--no-word-boost | --word-boost V] [--key-times FILE] [--pred [--pred-async-now | --pred-async-drop]] [--lexicon-bin FILE [--predidx-bin FILE]] [--lmidx-bin FILE]
+//!                [--asset-mode memory|speed]
+//!
+//! `--asset-mode memory|speed` (measurement only, default memory; docs/spec/c-abi.md §5.6) builds the engine in that load mode (`Engine::new_with_mode`):
+//! with `speed` every large bundled file the engine reads is mapped whole for the run. The output is the same in both modes; every run prints
+//! `asset_mode: memory` or `asset_mode: speed` on stderr. Do not rewrite data/lm or data/lexicon in place while a speed run is going (docs/spec/models.md §2.2).
 //!
 //! `--lexicon-bin FILE` (measurement only, docs/spec/lexicon-binary.md §5) maps the always-on lexicon from that `.sjlx` (its source files' SHA-256 held against
 //! the checkout's data/lexicon, the folder the replay always reads) instead of building it from the text; the output is unchanged. Every run prints
@@ -30,6 +35,9 @@
 //! row instead of computing it in the call. `now` takes the job after every key and every `apply_rerank`, runs and applies it before anything is recorded (the background thread is always in
 //! time); `drop` takes it and never applies it (never in time: only the catch-ups of the keys that read the row remain). Both must leave `--rowstats` byte for byte as `--pred` alone has
 //! it; the tag reads `+pred+async:now` or `+pred+async:drop` so a run is never taken for another.
+//! `--pred-model` (needs one of the two) also turns on `Engine::set_pred_model`, as the macOS shell does with its `predictionModel` preference: with `now` the rows are ordered by the small model
+//! (docs/spec/prediction.md §3.3 step 8), so `--rowstats` differs in order from `--pred` alone; with `drop` the jobs never run and only the key path is
+//! timed. The tag adds `+predmodel`.
 //!
 //! The engine is the App's: with the small model on, `data/lm/colloquial.sjlm` is loaded when the file exists (`Shell.build()` always loads it
 //! after the small model), `--colloquial FILE` loads that table instead and `--no-colloquial` leaves it out. Loaded, the models line and the
@@ -54,8 +62,8 @@
 //! Third-tone and colloquial sandhi (docs/spec/decoder.md §6.6) are on, as in the App, and the tag ends `+t3c` after the reading marks; `--no-tone3` (evaluation only,
 //! `Engine::set_tone3(false)`) turns it off and leaves the mark out.
 use cli::common::{dev_rows, format_rowstats, load_lenient, read_rows, root};
-use cli::replay::{build_engine_packs, format_key_times, format_keys, format_sinit_stretches, replay_row, sinit_line, summary_line, Cfg, PredAsync, Rerank, RowIn};
-use core::engine::{PACK_ACG, PACK_ASTRO, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
+use cli::replay::{build_engine_mode, format_key_times, format_keys, format_sinit_stretches, replay_row, sinit_line, summary_line, Cfg, PredAsync, Rerank, RowIn};
+use core::engine::{PACK_ACG, PACK_ACGMEME, PACK_ASTRO, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
 use core::eval::sha256_hex;
 use core::learn_store::{Opened, FILE};
 use core::lm::Profile;
@@ -103,11 +111,13 @@ fn run() -> Result<(), String> {
     // docs/spec/decoder.md §4.8: `--no-word-boost` and `--word-boost V` (both evaluation only).
     let (mut word_boost, mut word_boost_value) = (true, None::<f64>);
     let mut pred = false;
+    let mut pred_model = false;
     let (mut learn_file, mut guard) = (None::<String>, true);
     let (mut colloquial, mut no_colloquial, mut reading_decode) = (None::<String>, false, true);
     let (mut packs_mask, mut packs_given) = (cli::replay::PACKS, false);
     let mut level = None::<RerankLevel>;
-    let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin, mut engauto_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    let mut asset_mode = core::engine::AssetMode::MemoryFirst;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or_else(|| "missing option value".to_string());
@@ -155,10 +165,13 @@ fn run() -> Result<(), String> {
                 }
                 cfg.pred_async = if a == "--pred-async-now" { PredAsync::Now } else { PredAsync::Drop };
             }
+            "--pred-model" => pred_model = true,
             "--key-times" => key_times = Some(val()?),
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
+            "--engauto-bin" => engauto_bin = Some(PathBuf::from(val()?)),
+            "--asset-mode" => asset_mode = cli::replay::parse_asset_mode(&val()?)?,
             "--rerank-level" => {
                 level = Some(match val()?.as_str() {
                     "conservative" => RerankLevel::Conservative,
@@ -188,7 +201,8 @@ fn run() -> Result<(), String> {
                         "medical" => Ok(PACK_MEDICAL),
                         "legal" => Ok(PACK_LEGAL),
                         "astro" => Ok(PACK_ASTRO),
-                        _ => Err("--packs is a comma list of acg, it, quotes, meme, beauty, medical, legal, astro, or none"),
+                        "acgmeme" => Ok(PACK_ACGMEME),
+                        _ => Err("--packs is a comma list of acg, it, quotes, meme, beauty, medical, legal, astro, acgmeme, or none"),
                     })
                     .try_fold(0, |m, b| b.map(|b| m | b))?
             }
@@ -200,6 +214,9 @@ fn run() -> Result<(), String> {
     }
     if cfg.pred_async != PredAsync::Off && !pred {
         return Err("--pred-async-now and --pred-async-drop need --pred".into());
+    }
+    if pred_model && cfg.pred_async == PredAsync::Off {
+        return Err("--pred-model needs --pred-async-now or --pred-async-drop".into());
     }
     let profile = match profile_name.as_str() {
         "chat" => Profile::Chat,
@@ -260,7 +277,7 @@ fn run() -> Result<(), String> {
         co8.as_ref().map_or(String::new(), |h| format!(" colloquial.sjlm:{h}"))
     );
     let packs = format!(
-        "{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}",
         if packs_mask & PACK_ACG != 0 { "+acg" } else { "" },
         if packs_mask & PACK_QUOTES != 0 { "+quotes" } else { "" },
         if packs_mask & PACK_IT != 0 { "+it" } else { "" },
@@ -268,7 +285,8 @@ fn run() -> Result<(), String> {
         if packs_mask & PACK_BEAUTY != 0 { "+beauty" } else { "" },
         if packs_mask & PACK_MEDICAL != 0 { "+medical" } else { "" },
         if packs_mask & PACK_LEGAL != 0 { "+legal" } else { "" },
-        if packs_mask & PACK_ASTRO != 0 { "+astro" } else { "" }
+        if packs_mask & PACK_ASTRO != 0 { "+astro" } else { "" },
+        if packs_mask & PACK_ACGMEME != 0 { "+acgmeme" } else { "" }
     );
     if lexicon_bin.as_deref().is_some_and(|p| !p.is_file()) {
         return Err("--lexicon-bin: file not found".into());
@@ -282,13 +300,18 @@ fn run() -> Result<(), String> {
     if lmidx_bin.as_deref().is_some_and(|p| !p.is_file()) {
         return Err("--lmidx-bin: file not found".into());
     }
+    if engauto_bin.as_deref().is_some_and(|p| !p.is_file()) {
+        return Err("--engauto-bin: file not found".into());
+    }
     core::engine::set_lexicon_bin(lexicon_bin.clone());
     core::engine::set_predidx_bin(predidx_bin);
     core::engine::set_lmidx_bin(lmidx_bin);
+    core::engine::set_engauto_bin(engauto_bin);
     // The engine's error carries no reason; on a failure the lexicon is loaded once more on its own to name it (`bad lexicon-core.sjlx (Hash)`,
     // a stale or other source file), as shanjie-eval does.
     let lex_dir = root.join("data/lexicon");
-    let mut e = build_engine_packs(&root, &lm_path, tl.then_some(tl_path.as_path()), colloquial.as_deref(), profile, learn, false, packs_mask).map_err(|err| {
+    eprintln!("asset_mode: {}", cli::replay::asset_mode_name(asset_mode));
+    let mut e = build_engine_mode(&root, &lm_path, tl.then_some(tl_path.as_path()), colloquial.as_deref(), profile, learn, false, packs_mask, asset_mode).map_err(|err| {
         match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
             Err(why) => format!("{err}: {}", cli::common::fmt_load_error(why, &lex_dir, None, None, lexicon_bin.as_deref())),
             Ok(_) => err,
@@ -298,6 +321,7 @@ fn run() -> Result<(), String> {
     eprintln!("predidx: source={}", e.predidx_source());
     eprintln!("capped: source={}", e.capped_source());
     eprintln!("digits: source={}", e.digits_source());
+    eprintln!("english_auto: source={}", e.english_auto_source());
     eprintln!("lmidx: source={}", e.lmidx_source());
     e.set_learn_guard(guard);
     e.set_reading_decode(reading_decode);
@@ -311,10 +335,13 @@ fn run() -> Result<(), String> {
     if pred {
         e.set_prediction(true).map_err(|_| "set_prediction failed")?;
         e.set_pred_async(cfg.pred_async != PredAsync::Off);
+        e.set_pred_model(pred_model);
     }
     let pred_tag = match (pred, cfg.pred_async) {
         (false, _) => "+nopred",
         (true, PredAsync::Off) => "+pred",
+        (true, PredAsync::Now) if pred_model => "+pred+async:now+predmodel",
+        (true, PredAsync::Drop) if pred_model => "+pred+async:drop+predmodel",
         (true, PredAsync::Now) => "+pred+async:now",
         (true, PredAsync::Drop) => "+pred+async:drop",
     };

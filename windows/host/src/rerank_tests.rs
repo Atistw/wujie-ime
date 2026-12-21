@@ -159,12 +159,13 @@ fn the_owner_gets_the_rerank_by_asking_and_the_same_snapshot_until_it_confirms()
     s.end(&[a]);
 }
 
-/// LINUX-C8 review F2 and F-A: only key scheme 2 with punctuation layout 2 lists libchewing's rows and skips the Windows punctuation
-/// table, which goes in only when an engine is built; moving into or out of that pair needs a rebuild, anything else stays in place.
-/// The Linux reloader takes this decision (the Windows registry clamps `KeyScheme` and `PunctLayout` to 1).
+/// LINUX-C8 review F2 and F-A: key scheme 2 with punctuation layout 2 (or layout 3 on Zhuyin layouts) lists libchewing's rows and skips the Windows punctuation
+/// table, which goes in only when an engine is built; moving into or out of that condition needs a rebuild, anything else stays in place.
+/// The Linux reloader takes this decision.
 #[test]
 fn key_scheme_crossing_2_needs_a_rebuild_and_0_1_does_not() {
     let with = |ks: u8, pl: u8| Settings { key_scheme: ks, punct_layout: pl, ..Settings::default() };
+    let with_layout = |ks: u8, l: u8, pl: u8| Settings { key_scheme: ks, layout: l, punct_layout: pl, ..Settings::default() };
     let (zero, one, two, two_mcb) = (with(0, 2), with(1, 2), with(2, 2), with(2, 1));
     check(engine::chewing_lists(&two) && !engine::chewing_lists(&two_mcb) && !engine::chewing_lists(&zero), "only (2, 2) lists libchewing's rows");
     check(engine::affects_rebuild(&two, &zero) && engine::affects_rebuild(&one, &two), "into or out of 2 rebuilds");
@@ -173,6 +174,18 @@ fn key_scheme_crossing_2_needs_a_rebuild_and_0_1_does_not() {
     let mut horiz = two.clone();
     horiz.candidate_vertical = !two.candidate_vertical;
     check(!engine::affects_rebuild(&two, &horiz), "an in-place setting under 2 does not rebuild");
+
+    // Layout 3 on Zhuyin under key_scheme 2 falls back to Chewing lists; on Flypy/Pinyin (or key_scheme 0) it does not.
+    let zh_3 = with_layout(2, 0, 3);
+    let zh_0 = with_layout(2, 0, 0);
+    let flypy_3 = with_layout(2, 2, 3);
+    let mac_3 = with_layout(0, 0, 3);
+    check(engine::chewing_lists(&zh_3), "(scheme=2, layout=0, punct=3) falls back to Chewing lists");
+    check(engine::affects_rebuild(&zh_0, &zh_3), "PunctLayout 0 <-> 3 under key_scheme=2 on Zhuyin rebuilds");
+    check(!engine::affects_rebuild(&two, &zh_3), "PunctLayout 2 <-> 3 under key_scheme=2 on Zhuyin stays in place");
+    check(!engine::chewing_lists(&flypy_3) && !engine::chewing_lists(&mac_3), "Flypy/Pinyin or key_scheme=0 with punct=3 never uses Chewing lists");
+    let clamped_pinyin_3 = with_layout(2, 4, 3);
+    check(!engine::chewing_lists(&clamped_pinyin_3), "out-of-range layout clamps to 3 (Pinyin) and never uses Chewing lists");
 }
 
 #[test]
@@ -483,7 +496,14 @@ fn the_warm_up_frees_the_job_its_keys_leave() {
     let core = Direct::with(0, true);
     // SAFETY: a live engine of this test, used on this thread only.
     check(unsafe { engine::warm_with(core.0, &engine::WARM_KEYS) }, "the warm-up resets");
-    check(s.takes() == 1 && s.frees() == 1, "the warm-up's job was handed out and freed");
+    // The shipped warm-up keys are confident no-ops for the shipped model, so the core may make no job for them (docs/spec/semantic-rerank.md §6.1).
+    check(s.takes() == s.frees() && s.takes() <= 1, "the warm-up's job, if any, was handed out and freed");
+    check(core.settle().is_none(), "no job is left in the engine");
+    // Keys that do leave a job (SENTENCE: a rerank is pending after its last key): the warm-up takes it and frees it, unrun.
+    let before = s.takes();
+    // SAFETY: as above.
+    check(unsafe { engine::warm_with(core.0, &parse_keys(SENTENCE)) }, "the warm-up resets");
+    check(s.takes() == before + 1 && s.frees() == s.takes(), "the job the keys left was handed out and freed");
     check(core.settle().is_none(), "no job is left in the engine");
     let o = core.key(kind(ENTER));
     check(o.commit.is_empty() && o.preedit.is_empty(), "nothing is composed or committed after the warm-up");
@@ -656,10 +676,10 @@ fn hot_reload_key_scheme_rerank_packs_and_rebuild_failure() {
     s.end(&[a]);
 }
 
-/// WIN-W6 §3.1 + WIN-PACKS-MED-LEGAL + PACK-ASTRO: full 8-pack mask (`0xFF`, default `29` = ACG | IT | Meme | Beauty, Quotes/Medical/Legal/Astro off) across cold start and
-/// `ShanjieShared` hot-switch (off vs on for `meme`, `beauty`, `quotes`, `medical`, `legal`, `astro`, including mid-composition without breaking composition).
+/// WIN-W6 §3.1 + WIN-PACKS-MED-LEGAL + PACK-ASTRO + MEME9-S3: full 9-pack mask (`0x1FF`, default `29` = ACG | IT | Meme | Beauty, Quotes/Medical/Legal/Astro/Acgmeme off) across cold start and
+/// `ShanjieShared` hot-switch (off vs on for `meme`, `beauty`, `quotes`, `medical`, `legal`, `astro`, `acgmeme`, including mid-composition without breaking composition).
 #[test]
-fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
+fn all_nine_packs_default_mask_29_and_hot_switch_via_shared() {
     // Representative unique words from data/packs/{acg,it,meme,beauty,quotes}-add.tsv:
     const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // ㄌㄨㄛˊ-ㄒㄩㄢˊ-ㄕㄡˇ-ㄌㄧˇ-ㄐㄧㄢˋ -> 螺旋手裡劍
     const IT_KEYS: &str = "u / 6 a j 4 1 l 3 c j 4 f u 4"; // ㄧㄥˊ-ㄇㄨˋ-ㄅㄠˇ-ㄏㄨˋ-ㄑㄧˋ -> 螢幕保護器
@@ -734,7 +754,7 @@ fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
     let (p, c) = type_and_commit(BEAUTY_KEYS);
     check(p != w("眉彩膏") && c != w("眉彩膏"), "beauty off no longer decodes beauty word");
 
-    // 5. Mid-composition hot-switch to all 8 packs ON (mask 0xFF = 255):
+    // 5. Mid-composition hot-switch to all 9 packs ON (mask 0x1FF = 511):
     //    must NOT break the active composition, and takes effect immediately once idle.
     let mid = type_keys(a, QUOTES_PREFIX_KEYS);
     check(!mid.preedit.is_empty(), "active composition before hot-switch");
@@ -743,33 +763,34 @@ fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
     all_on.pack_medical = true;
     all_on.pack_legal = true;
     all_on.pack_astro = true;
-    check(engine::active_packs_mask(&all_on) == engine::PACK_ALL && engine::PACK_ALL == 0xFF, "all 8 packs mask is 0xFF (255)");
-    let eng_255 = engine::rebuild_from_shared(&shared, root, &all_on).need("rebuild mask 255");
+    all_on.pack_acgmeme = true;
+    check(engine::active_packs_mask(&all_on) == engine::PACK_ALL && engine::PACK_ALL == 0x1FF, "all 9 packs mask is 0x1FF (511)");
+    let eng_511 = engine::rebuild_from_shared(&shared, root, &all_on).need("rebuild mask 511");
     let gen_before = probe::eng_gen();
-    engine::install_rebuilt(eng_255, &all_on);
-    check(probe::has_pending_eng() && probe::eng_gen() == gen_before, "mask 255 engine parked during composition");
-    check(engine::client_config().loaded_packs_mask == 5, "live_packs_mask stays 5 while mask 255 is parked");
+    engine::install_rebuilt(eng_511, &all_on);
+    check(probe::has_pending_eng() && probe::eng_gen() == gen_before, "mask 511 engine parked during composition");
+    check(engine::client_config().loaded_packs_mask == 5, "live_packs_mask stays 5 while mask 511 is parked");
 
     let tail = type_keys(a, QUOTES_TAIL_KEYS);
     check(!tail.took_over && tail.preedit.len() == 3 && tail.preedit != w("馬冬梅"), "active composition stays unbroken on old engine");
     let committed = key(a, kind(ENTER));
     check(!committed.commit.is_empty() && committed.commit != w("馬冬梅") && committed.preedit.is_empty(), "Enter commits old composition cleanly");
-    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before + 1, "mask 255 promoted immediately at idle boundary");
-    check(engine::client_config().loaded_packs_mask == 0xFF, "live_packs_mask updates to 0xFF (255) on promotion");
+    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before + 1, "mask 511 promoted immediately at idle boundary");
+    check(engine::client_config().loaded_packs_mask == 0x1FF, "live_packs_mask updates to 0x1FF (511, bit 256 included) on promotion");
 
-    // Immediately verify decoded packs and live_packs_mask == 255!
+    // Immediately verify decoded packs and live_packs_mask == 511!
     let (p, c) = type_and_commit(QUOTES_KEYS);
     check(p == w("馬冬梅") && c == w("馬冬梅"), "quotes on decodes quotes word immediately after idle boundary");
     let (p, c) = type_and_commit(MEME_KEYS);
-    check(p == w("可以色色") && c == w("可以色色"), "mask 255 decodes meme word");
+    check(p == w("可以色色") && c == w("可以色色"), "mask 511 decodes meme word");
     let (p, c) = type_and_commit(BEAUTY_KEYS);
-    check(p == w("眉彩膏") && c == w("眉彩膏"), "mask 255 decodes beauty word");
+    check(p == w("眉彩膏") && c == w("眉彩膏"), "mask 511 decodes beauty word");
     let (p, c) = type_and_commit(ACG_KEYS);
-    check(p == w("螺旋手裡劍") && c == w("螺旋手裡劍"), "mask 255 decodes ACG word");
+    check(p == w("螺旋手裡劍") && c == w("螺旋手裡劍"), "mask 511 decodes ACG word");
     let (p, c) = type_and_commit(IT_KEYS);
-    check(p == w("螢幕保護器") && c == w("螢幕保護器"), "mask 255 decodes IT word");
+    check(p == w("螢幕保護器") && c == w("螢幕保護器"), "mask 511 decodes IT word");
 
-    // 6. Mid-composition hot-switch quotes, medical, legal, and astro back OFF (mask 29):
+    // 6. Mid-composition hot-switch quotes, medical, legal, astro, and acgmeme back OFF (mask 29):
     //    in-flight quotes composition finishes as 馬冬梅, then mask 29 takes effect on next composition.
     let mid2 = type_keys(a, QUOTES_PREFIX_KEYS);
     check(!mid2.preedit.is_empty(), "active composition before switching quotes/medical/legal/astro off");
@@ -777,10 +798,10 @@ fn all_five_packs_default_mask_29_and_hot_switch_via_shared() {
     let gen_before2 = probe::eng_gen();
     engine::install_rebuilt(eng_29, &cfg);
     check(probe::has_pending_eng() && probe::eng_gen() == gen_before2, "mask 29 engine parked during composition");
-    check(engine::client_config().loaded_packs_mask == 0xFF, "live_packs_mask stays 0xFF while mask 29 is parked");
+    check(engine::client_config().loaded_packs_mask == 0x1FF, "live_packs_mask stays 0x1FF while mask 29 is parked");
 
     let tail2 = type_keys(a, QUOTES_TAIL_KEYS);
-    check(!tail2.took_over && tail2.preedit == w("馬冬梅"), "in-flight composition completes on mask 255 without disruption");
+    check(!tail2.took_over && tail2.preedit == w("馬冬梅"), "in-flight composition completes on mask 511 without disruption");
     let committed2 = key(a, kind(ENTER));
     check(committed2.commit == w("馬冬梅") && committed2.preedit.is_empty(), "Enter commits in-flight 馬冬梅");
     check(!probe::has_pending_eng() && probe::eng_gen() == gen_before2 + 1, "mask 29 promoted immediately after commit");
@@ -1029,7 +1050,7 @@ fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
     idle();
     pred_idle();
 
-    // 3. Trigger 3 (`pick`): invokes both `rerank_take` and `pred_take`, and clears the passive row.
+    // 3. Trigger 3 (`pick`): invokes both `rerank_take` and `pred_take`, and schedules the async continuation row (`PRED-CHAIN-2`).
     let o_ni = type_keys(a, "s u 3");
     let _ = if o_ni.pred_pending { wait_pred_snapshot(a, 0).1 } else { o_ni };
     let rr_before_pick = probe::RERANK_TAKE_CALLS.load(Ordering::SeqCst);
@@ -1043,9 +1064,14 @@ fn async_prediction_triggers_poll_order_zero_cand_and_no_change() {
     check(
         probe::RERANK_TAKE_CALLS.load(Ordering::SeqCst) > rr_before_pick
             && probe::PRED_TAKE_CALLS.load(Ordering::SeqCst) > t_before_pick
-            && !picked.pred_pending
+            && picked.pred_pending
             && picked.candidates.is_empty(),
-        "engine::pick invokes rerank_take + pred_take and clears passive row",
+        "engine::pick invokes rerank_take + pred_take and schedules async continuation row",
+    );
+    let (_, chain_snap) = wait_pred_snapshot(a, 0);
+    check(
+        !chain_snap.candidates.is_empty() && chain_snap.candidate_selected == -1 && !chain_snap.pred_pending,
+        "async continuation pred_apply delivers passive next-word row",
     );
     engine::release(a);
     idle();
@@ -2850,4 +2876,1102 @@ fn shuangpin_custom_scheme_survives_parking_and_promotion_and_fails_closed() {
     type_sentence(a);
     finished(a);
     s.end(&[a]);
+}
+
+/// WIN-PARITY-1: `space_behavior == 1` waits for in-flight rerank on end-of-composition plain Space
+/// (including after `poll` RR apply and after `pick`), and NEVER waits on 1st-tone unfinished Space,
+/// mid-sentence cursor Space, open-window Space, `space_behavior ∈ {0, 2}`, or `layout ∈ {2, 3}`.
+#[test]
+fn space_behavior_1_rerank_wait_and_gating_invariants() {
+    use crate::testkit::{DOWN, ESC, SPACE};
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let mut sb1 = Settings::default();
+    sb1.key_scheme = 0;
+    sb1.layout = 0;
+    sb1.rerank = true;
+    sb1.prediction = false;
+    sb1.space_behavior = 1;
+    engine::apply_settings_in_place(&sb1);
+
+    // 1. End-of-composition plain Space under `GATE` increments `ENTER_WAITS` and commits shown text + ' '.
+    let a = owner(401);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(a);
+        check(probe::space_commits_ready(), "space_commits_ready true at end of sentence");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let sp = key(a, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits + 1, "space_behavior==1 end Space waits in catch_up");
+        let mut want = texts().0.clone();
+        want.push(b' ' as u16);
+        check(sp.commit == want && sp.preedit.is_empty() && !probe::space_commits_ready(), "Space commits shown text + trailing space and clears space_commits_ready");
+        drop(gate);
+    }
+    engine::release(a);
+
+    // 2. After `poll` RR apply (`snapshot`), `space_commits_ready` stays true and Space commits reranked text + ' ' without extra wait.
+    let b = owner(402);
+    type_sentence(b);
+    finished(b);
+    let (_, snap_out) = snapshot(b, 0);
+    check(snap_out.preedit == texts().1, "snapshot has reranked text");
+    check(probe::space_commits_ready(), "poll RR apply updates space_commits_ready to true");
+    let waits_before_poll_space = probe::ENTER_WAITS.load(Ordering::SeqCst);
+    let sp_after_poll = key(b, kind(SPACE));
+    check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits_before_poll_space, "finished RR needs no wait");
+    let mut want_rr = texts().1.clone();
+    want_rr.push(b' ' as u16);
+    check(sp_after_poll.commit == want_rr && sp_after_poll.preedit.is_empty(), "Space after poll RR apply commits reranked text + trailing space");
+    engine::release(b);
+
+    // 3. After `pick` (window closed, cursor at end) with rerank still in flight behind `GATE`:
+    //    `pick_with_auth` refreshes `space_commits_ready = true`, so Space waits (`ENTER_WAITS` + 1) and commits with space.
+    let c = owner(403);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(c);
+        let opened = key(c, kind(DOWN));
+        check(opened.candidate_selected >= 0 && !probe::space_commits_ready(), "open window clears space_commits_ready");
+        let picked = match engine::pick(c, 0) {
+            Answer::Out(o) => o,
+            _ => fail("pick failed"),
+        };
+        check(picked.candidate_selected == -1 && !picked.preedit.is_empty(), "pick closes window");
+        check(probe::space_commits_ready(), "pick at end of composition sets space_commits_ready=true");
+        check(probe::in_flight(c), "rerank job still in flight behind GATE after pick");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let sp_after_pick = key(c, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits + 1, "Space after pick waits for in-flight rerank");
+        check(sp_after_pick.preedit.is_empty() && sp_after_pick.commit.ends_with(&[b' ' as u16]), "Space after pick commits with trailing space");
+        drop(gate);
+    }
+    engine::release(c);
+
+    // 4. Negative cases under `space_behavior == 1` + `GATE`: NONE of these may increment `ENTER_WAITS`.
+    // (a) 1st-tone unfinished syllable Space (`v u` -> `ㄒㄧ`, `unfinished_span_utf16_len > 0`):
+    let d = owner(404);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(d);
+        let unf = type_keys(d, "v u");
+        check(unf.unfinished_span_utf16_len > 0 && !probe::space_commits_ready(), "unfinished syllable clears space_commits_ready");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let tone1 = key(d, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, "1st-tone Space must NOT wait");
+        check(!tone1.preedit.is_empty() && tone1.commit.is_empty(), "1st-tone Space completes syllable instead of committing");
+        drop(gate);
+    }
+    engine::release(d);
+
+    // (b) Mid-sentence cursor Space (`left` moves cursor away from end):
+    let e = owner(405);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(e);
+        let moved = key(e, parse_keys("left")[0]);
+        check((moved.cursor_utf16 as usize) < moved.preedit.len() && !probe::space_commits_ready(), "mid-sentence cursor clears space_commits_ready");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let mid_sp = key(e, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, "mid-sentence Space must NOT wait");
+        check(!mid_sp.preedit.is_empty() && mid_sp.commit.is_empty(), "mid-sentence Space inserts space unit without committing");
+        drop(gate);
+    }
+    engine::release(e);
+
+    // (c) Open-window Space (`down` opens window):
+    let f = owner(406);
+    {
+        let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+        type_sentence(f);
+        let win = key(f, kind(DOWN));
+        check(win.candidate_selected >= 0 && !probe::space_commits_ready(), "open window clears space_commits_ready");
+        let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+        let win_sp = key(f, kind(SPACE));
+        check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, "open-window Space must NOT wait");
+        check(!win_sp.preedit.is_empty() || !win_sp.commit.is_empty(), "open-window Space ran");
+        let _ = key(f, kind(ESC));
+        drop(gate);
+    }
+    engine::release(f);
+
+    // (d) `space_behavior ∈ {0, 2}`: end-of-composition Space must NOT wait even though `space_commits_ready == true`.
+    for sb in [0u8, 2u8] {
+        let mut s_cfg = sb1.clone();
+        s_cfg.space_behavior = sb;
+        engine::apply_settings_in_place(&s_cfg);
+        let g = owner(407 + u64::from(sb));
+        {
+            let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+            type_sentence(g);
+            check(probe::space_commits_ready(), "space_commits_ready tracks core state regardless of setting");
+            let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+            let sp = key(g, kind(SPACE));
+            check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, &format!("space_behavior={sb} Space must NOT wait"));
+            if sb == 0 {
+                check(sp.candidate_selected >= 0, "space_behavior=0 Space opens candidate window");
+            } else {
+                check(sp.candidate_selected == -1 && sp.preedit.ends_with(&[b' ' as u16]) && sp.commit.is_empty(), "space_behavior=2 Space inserts space unit");
+            }
+            drop(gate);
+        }
+        engine::release(g);
+    }
+
+    // (e) `layout ∈ {2, 3}` (Flypy / Pinyin) with `space_behavior == 1`: uses `selected_top` rule, NOT `space_commits_ready`.
+    for (layout, keys_str) in [(2u8, "n i h k"), (3u8, "n i h a o")] {
+        let mut l_cfg = sb1.clone();
+        l_cfg.layout = layout;
+        let box_l = engine::rebuild_from_shared(&shared, root, &l_cfg).need("rebuild Flypy/Pinyin");
+        engine::install_rebuilt(box_l, &l_cfg);
+        let h = owner(410 + u64::from(layout));
+        {
+            let gate = probe::GATE.lock().unwrap_or_else(PoisonError::into_inner);
+            let comp = type_keys(h, keys_str);
+            check(comp.candidate_selected == 0, "Flypy/Pinyin starts with candidate bar at top");
+            let moved = key(h, kind(DOWN));
+            check(moved.candidate_selected == 1 && !probe::space_commits_ready(), "Down moves selection off top");
+            let waits = probe::ENTER_WAITS.load(Ordering::SeqCst);
+            let sp = key(h, kind(SPACE));
+            check(probe::ENTER_WAITS.load(Ordering::SeqCst) == waits, &format!("layout={layout} with !selected_top does not wait even when space_behavior=1"));
+            check(!sp.commit.is_empty(), "Space commits selected candidate");
+            drop(gate);
+        }
+        engine::release(h);
+    }
+
+    // Restore layout 0 baseline and finish with a clean rerank job.
+    let base = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(base, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(419);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}
+
+/// WIN-PARITY-1: in-place hot-reload of `CtrlPunct` and `SpaceBehavior` updates both live `g.eng`
+/// and parked `g.pending_eng` without rebuilding (`eng_gen` unchanged), bumps `config_gen`, and survives `promote_pending`.
+#[test]
+fn ctrl_punct_and_space_behavior_hot_reload_and_pending_eng() {
+    use crate::testkit::{ESC, SPACE};
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let mut base = Settings::default();
+    base.key_scheme = 0;
+    base.layout = 0;
+    base.rerank = false;
+    base.prediction = false;
+    base.ctrl_punct = false;
+    base.space_behavior = 0;
+    let gen0 = engine::apply_settings_in_place(&base);
+    let eng_gen0 = probe::eng_gen();
+
+    // 1. Hot-reload `ctrl_punct`: false -> true -> false without rebuild.
+    let mut cp_on = base.clone();
+    cp_on.ctrl_punct = true;
+    check(engine::affects_in_place_setter(&base, &cp_on), "ctrl_punct is an in-place setter");
+    check(!engine::affects_rebuild(&base, &cp_on), "ctrl_punct never triggers rebuild");
+    check(engine::affects_anything(&base, &cp_on), "ctrl_punct affects host");
+    let gen1 = engine::apply_settings_in_place(&cp_on);
+    check(gen1 > gen0 && probe::eng_gen() == eng_gen0 && engine::client_config().ctrl_punct, "ctrl_punct hot-reloads in place");
+
+    let a = owner(420);
+    let comma = key(a, parse_keys("C+,")[0]);
+    check(comma.handled && comma.preedit == w("，") && comma.commit.is_empty(), "ctrl_punct=true: Ctrl+, inserts ， into composition");
+    let bang = key(a, parse_keys("C+S+1")[0]);
+    check(bang.handled && bang.preedit == w("，！") && bang.commit.is_empty(), "ctrl_punct=true: Ctrl+Shift+1 inserts ！ into composition");
+    let _ = key(a, kind(ESC));
+    let dun = key(a, parse_keys("C+\\")[0]);
+    check(dun.handled && dun.preedit == w("、"), "ctrl_punct=true preserves Ctrl+\\ -> 、");
+    let _ = key(a, kind(ESC));
+
+    let gen2 = engine::apply_settings_in_place(&base);
+    check(gen2 > gen1 && probe::eng_gen() == eng_gen0 && !engine::client_config().ctrl_punct, "ctrl_punct=false hot-reloads in place");
+    let comma_off = key(a, parse_keys("C+,")[0]);
+    check(!comma_off.handled && comma_off.commit.is_empty() && comma_off.preedit.is_empty(), "ctrl_punct=false passes Ctrl+, through");
+    let dun_off = key(a, parse_keys("C+\\")[0]);
+    check(dun_off.handled && dun_off.preedit == w("、"), "ctrl_punct=false retains Ctrl+\\ -> 、");
+    let _ = key(a, kind(ESC));
+    engine::release(a);
+
+    // 2. Hot-reload `space_behavior`: 0 -> 1 -> 2 -> 0 without rebuild.
+    let b = owner(421);
+    let _ = type_keys(b, "s u 3");
+    let sp0 = key(b, kind(SPACE));
+    check(sp0.candidate_selected >= 0, "space_behavior=0 opens candidate window");
+    let _ = key(b, kind(ESC));
+    engine::release(b);
+
+    let mut sb1 = base.clone();
+    sb1.space_behavior = 1;
+    check(engine::affects_in_place_setter(&base, &sb1), "space_behavior is an in-place setter");
+    check(!engine::affects_rebuild(&base, &sb1), "space_behavior never triggers rebuild");
+    let gen3 = engine::apply_settings_in_place(&sb1);
+    check(gen3 > gen2 && probe::eng_gen() == eng_gen0 && engine::client_config().space_behavior == 1, "space_behavior=1 hot-reloads in place");
+    let sp1 = type_keys(b, "s u 3 space");
+    check(sp1.commit == w("你 ") && sp1.preedit.is_empty(), "space_behavior=1 commits 你 with trailing space");
+    engine::release(b);
+
+    let mut sb2 = base.clone();
+    sb2.space_behavior = 2;
+    let gen4 = engine::apply_settings_in_place(&sb2);
+    check(gen4 > gen3 && probe::eng_gen() == eng_gen0 && engine::client_config().space_behavior == 2, "space_behavior=2 hot-reloads in place");
+    let sp2 = type_keys(b, "s u 3 space");
+    check(sp2.candidate_selected == -1 && sp2.preedit == w("你 ") && sp2.commit.is_empty(), "space_behavior=2 inserts space unit into preedit");
+    engine::release(b);
+
+    // 3. Parked `pending_eng`: toggle `ctrl_punct=true` and `space_behavior=1` while rebuilt engine is parked behind composition;
+    //    after release promotes `pending_eng`, promoted engine honors both settings.
+    engine::apply_settings_in_place(&base);
+    let _mid = type_keys(b, "s u 3");
+    let mut parked_cfg = base.clone();
+    parked_cfg.pack_quotes = true;
+    let parked_box = engine::rebuild_from_shared(&shared, root, &parked_cfg).need("rebuild for pending_eng");
+    let gen_before_park = probe::eng_gen();
+    engine::install_rebuilt(parked_box, &parked_cfg);
+    check(probe::has_pending_eng() && probe::eng_gen() == gen_before_park, "rebuilt engine parked behind composition");
+
+    let mut toggled = parked_cfg.clone();
+    toggled.ctrl_punct = true;
+    toggled.space_behavior = 1;
+    engine::apply_settings_in_place(&toggled);
+    engine::release(b);
+    check(!probe::has_pending_eng() && probe::eng_gen() == gen_before_park + 1, "pending_eng promoted on release");
+    check(engine::client_config().ctrl_punct && engine::client_config().space_behavior == 1, "client_config reflects toggled settings after promotion");
+
+    let c = owner(422);
+    let promoted_comma = key(c, parse_keys("C+,")[0]);
+    check(promoted_comma.handled && promoted_comma.preedit == w("，"), "promoted pending_eng honors ctrl_punct=true");
+    let _ = key(c, kind(ESC));
+    let promoted_sp = type_keys(c, "s u 3 space");
+    check(promoted_sp.commit == w("你 ") && promoted_sp.preedit.is_empty(), "promoted pending_eng honors space_behavior=1");
+    engine::release(c);
+
+    // Restore baseline with a clean rerank job.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    type_sentence(c);
+    finished(c);
+    s.end(&[c]);
+}
+
+/// WIN-PARITY-1 (F2): host `left_context` path trims trailing horizontal whitespace when
+/// `space_behavior == 1 && layout ∈ {0, 1}`, clears stale context (`NULL`) when whitespace-only,
+/// preserves Key 1's left context on Key 2+ when wire `left_context` is empty, and leaves `layout ∈ {2, 3}` untrimmed.
+#[test]
+fn host_left_context_space_behavior_1_trimming_and_key2_preservation() {
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let chat = ClientPolicy::chat_desktop();
+    // Pad with > left_len trailing horizontal whitespace (total <= 64 chars): untrimmed spaces push
+    // ROW108_LEFT out of TinyLM's `left_full` window (`常常看`), while trimming restores `嚐嚐看`.
+    let spaced_str = format!("{ROW108_LEFT}{} \t\u{3000}", " ".repeat(48));
+    let spaced_left = w(&spaced_str);
+    let spaces_only = w("  \t\u{3000} ");
+
+    // 1. Baseline `space_behavior == 0`: trailing whitespace is NOT trimmed by host.
+    let mut sb0 = Settings::default();
+    sb0.key_scheme = 0;
+    sb0.layout = 0;
+    sb0.rerank = true;
+    sb0.prediction = false;
+    sb0.space_behavior = 0;
+    engine::apply_settings_in_place(&sb0);
+    let a = owner(430);
+    let _ = type_composition_and_commit(a, chat, ROW108_KEYS, &spaced_left);
+    check(probe::LAST_LEFT_CTX_LEN.load(Ordering::SeqCst) == spaced_str.len(), "space_behavior=0 forwards untrimmed UTF-8 byte length");
+
+    // 2. `space_behavior == 1 && layout == 0`: trailing horizontal whitespace trimmed on Key 1 AND preserved on Key 2+ (&[]) -> `嚐嚐看`.
+    let mut sb1 = sb0.clone();
+    sb1.space_behavior = 1;
+    engine::apply_settings_in_place(&sb1);
+    let got_sb1 = type_composition_and_commit(a, chat, ROW108_KEYS, &spaced_left);
+    check(got_sb1 == w(ROW108_WITH_CTX), "space_behavior=1 trims trailing horizontal whitespace and preserves Key 1 context across Key 2+ -> 嚐嚐看");
+    check(probe::LAST_LEFT_CTX_LEN.load(Ordering::SeqCst) == ROW108_LEFT.len(), "space_behavior=1 trims trailing horizontal whitespace to ROW108_LEFT and Key 2+ did not overwrite it");
+
+    // 3. Whitespace-only `left_context` under `space_behavior == 1` trims to empty and clears stale context (`NULL`) -> `常常看`.
+    let got_spaces_only = type_composition_and_commit(a, chat, ROW108_KEYS, &spaces_only);
+    check(got_spaces_only == w(ROW108_NO_CTX), "whitespace-only left_context clears stale context (NULL) -> 常常看");
+    check(probe::LAST_LEFT_CTX_LEN.load(Ordering::SeqCst) == usize::MAX, "whitespace-only left_context called set_left_context(NULL)");
+    engine::release(a);
+
+    // 4. `layout ∈ {2, 3}` (Flypy / Pinyin) with `space_behavior == 1`: host leaves trailing horizontal whitespace untrimmed.
+    for (layout, keys_str) in [(2u8, "n i"), (3u8, "n i")] {
+        let mut l_sb1 = sb1.clone();
+        l_sb1.layout = layout;
+        let l_box = engine::rebuild_from_shared(&shared, root, &l_sb1).need("rebuild Flypy/Pinyin");
+        engine::install_rebuilt(l_box, &l_sb1);
+
+        let b = owner(431 + u64::from(layout));
+        let _ = type_composition_and_commit(b, chat, keys_str, &spaced_left);
+        check(
+            probe::LAST_LEFT_CTX_LEN.load(Ordering::SeqCst) == spaced_str.len(),
+            &format!("layout={layout} with space_behavior=1 leaves trailing horizontal whitespace untrimmed"),
+        );
+        engine::release(b);
+    }
+
+    // Restore layout 0 baseline and end cleanly.
+    let base = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(base, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(439);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}
+
+/// WIN-PARITY-2: OpenCC Simplified Chinese output converts `Out.commit` while keeping `preedit`,
+/// `candidates`, and UTF-16 spans Traditional, preserves active composition on mid-composition toggle,
+/// survives `install_rebuilt` + `promote_pending`, and resets cleanly to `false` on `Settings::default()`.
+#[test]
+fn simplified_output_wire_mid_composition_toggle_and_pending_promotion() {
+    use crate::testkit::{chr, DOWN, ESC};
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    engine::init_data_dir(root);
+    engine::ensure_simplified_loaded();
+
+    let mut base = Settings::default();
+    base.key_scheme = 0;
+    base.layout = 0;
+    base.rerank = false;
+    base.prediction = false;
+    base.simplified_output = false;
+    engine::apply_settings_in_place(&base);
+    check(!engine::simplified_output_enabled() && !engine::client_config().simplified_output, "baseline simplified_output is false");
+
+    let a = owner(440);
+    const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // 螺旋手裡劍
+
+    // 1. Mid-composition toggle OFF -> ON preserves active preedit & candidate window without disturbing composition.
+    let composed = type_keys(a, ACG_KEYS);
+    check(composed.preedit == w("螺旋手裡劍") && composed.commit.is_empty(), "preedit is Traditional 螺旋手裡劍");
+    let opened = key(a, kind(DOWN));
+    check(opened.candidate_selected == 0 && opened.candidates.iter().any(|c| *c == w("劍") || *c == w("螺旋手裡劍")), "candidate window open in Traditional");
+
+    let gen_before = engine::config_gen();
+    let eng_before = probe::eng_gen();
+    let gen_after = engine::update_in_place_field(|st| st.simplified_output = true);
+    check(gen_after > gen_before && engine::simplified_output_enabled() && engine::client_config().simplified_output, "update_in_place_field enables simplified_output");
+    check(probe::eng_gen() == eng_before, "mid-composition toggle never rebuilds engine");
+    check(probe::owner() == Some(a) && probe::window(), "active composition and candidate window remain unbroken");
+
+    // Pick candidate 1 (or Enter) while candidate window was open -> commit is Simplified!
+    let _picked = key(a, chr('1'));
+    let committed_on = key(a, kind(ENTER));
+    check(committed_on.commit == w("螺旋手里剑") && committed_on.preedit.is_empty(), "commit converted to Simplified 螺旋手里剑");
+
+    // 2. While `simplified_output == true`, composition `preedit` and `candidates` still stay Traditional.
+    let mid_on = type_keys(a, ACG_KEYS);
+    check(mid_on.preedit == w("螺旋手裡劍") && mid_on.commit.is_empty(), "preedit stays Traditional while simplified_output=true");
+    let opened_on = key(a, kind(DOWN));
+    check(opened_on.candidate_selected == 0 && !opened_on.candidates.is_empty(), "candidates open while simplified_output=true");
+    for c in &opened_on.candidates {
+        check(*c != w("螺旋手里剑") && *c != w("剑"), "candidate strings stay Traditional");
+    }
+
+    // 3. Park a rebuilt engine (`pack_quotes = true`) behind active composition, toggle `simplified_output` OFF -> ON via apply_settings_in_place,
+    //    finish active composition, verify `promote_pending` preserves `simplified_output = true` and subsequent commit is Simplified.
+    let mut parked_cfg = base.clone();
+    parked_cfg.pack_quotes = true;
+    parked_cfg.simplified_output = false;
+    let parked_box = engine::rebuild_from_shared(&shared, root, &parked_cfg).need("rebuild for pending_eng");
+    engine::install_rebuilt(parked_box, &parked_cfg);
+    check(probe::has_pending_eng(), "rebuilt engine parked behind composition");
+
+    let mut re_on = parked_cfg.clone();
+    re_on.simplified_output = true;
+    engine::apply_settings_in_place(&re_on);
+    check(engine::client_config().simplified_output && engine::simplified_output_enabled(), "client_config updated while pending_eng parked");
+
+    let _ = key(a, kind(ESC));
+    engine::release(a);
+    check(!probe::has_pending_eng(), "pending_eng promoted on release");
+    check(engine::client_config().simplified_output && engine::simplified_output_enabled(), "promoted pending_eng preserves simplified_output=true");
+
+    let b = owner(441);
+    let _ = type_keys(b, ACG_KEYS);
+    let committed_promoted = key(b, kind(ENTER));
+    check(committed_promoted.commit == w("螺旋手里剑"), "promoted engine commits Simplified 螺旋手里剑");
+
+    // 4. HKCU deletion / fallback to `Settings::default()` resets `SIMPLIFIED_OUTPUT` to false.
+    engine::apply_settings_in_place(&Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    check(!engine::simplified_output_enabled() && !engine::client_config().simplified_output, "Settings::default() resets simplified_output to false");
+    let _ = type_keys(b, ACG_KEYS);
+    let committed_off = key(b, kind(ENTER));
+    check(committed_off.commit == w("螺旋手裡劍"), "commit returns to Traditional 螺旋手裡劍 after reset");
+    engine::release(b);
+
+    // Restore baseline with a clean rerank job.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    type_sentence(b);
+    finished(b);
+    s.end(&[b]);
+}
+
+/// WIN-SHIFT-ENTER-1: end-to-end live-engine host tests covering `ShiftEnterCommitOnly` across:
+/// - `KeyScheme = 0` Zhuyin (`layout = 0`) & Shuangpin (`layout = 2`): OFF vs ON, candidate window open, entered prediction
+/// - `KeyScheme = 1` MS Zhuyin: S1 no-op, S2 commit, S3 K23 candidate-window close preserved
+/// - `Layout = 3` Hanyu Pinyin: OFF leaves composition, ON commits picked + raw letters
+/// - Edge cases: idle/empty composition, `took_over`, `Ctrl+Shift+Enter` / `Caps+Shift+Enter`, and in-place hot-reload
+///   without rebuild or clearing active composition (including across parked `pending_eng` promotion).
+#[test]
+fn shift_enter_commit_only_end_to_end_across_layouts_schemes_and_hot_reload() {
+    use crate::testkit::{DOWN, ESC};
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let shift_enter = Key { kind: 3 /* KIND_ENTER */, ch: 0, modifiers: 1 /* MOD_SHIFT */ };
+    let ctrl_shift_enter = Key { kind: 3, ch: 0, modifiers: 3 /* MOD_SHIFT | MOD_CONTROL */ };
+    let caps_shift_enter = Key { kind: 3, ch: 0, modifiers: 17 /* MOD_SHIFT | MOD_CAPS */ };
+
+    // 1. KeyScheme = 0 Zhuyin (`layout = 0`): OFF -> handled=false; ON -> handled=true;
+    //    candidate window open -> selects candidate cleanly; entered prediction -> selects into preedit then commits on second Shift+Enter;
+    //    idle / took_over / Ctrl+Shift+Enter / Caps+Shift+Enter stay unaffected.
+    let mut zy0 = Settings::default();
+    zy0.key_scheme = 0;
+    zy0.layout = 0;
+    zy0.rerank = false;
+    zy0.prediction = true;
+    zy0.shift_enter_commit_only = false;
+    engine::apply_settings_in_place(&zy0);
+
+    let a = owner(450);
+    // Idle empty composition -> unhandled.
+    let idle_off = key(a, shift_enter);
+    check(!idle_off.handled && idle_off.commit.is_empty(), "idle Shift+Enter with setting OFF is unhandled");
+
+    let comp = type_keys(a, "s u 3");
+    check(comp.preedit == w("你"), "composed 你");
+    let off_out = key(a, shift_enter);
+    check(!off_out.handled && off_out.commit == w("你") && off_out.preedit.is_empty(), "KeyScheme=0 OFF commits with handled=false");
+
+    // Hot-reload ON in-place without rebuild or clearing active composition.
+    let comp_mid = type_keys(a, "s u 3");
+    check(comp_mid.preedit == w("你"), "re-composed 你");
+    let eng_before = probe::eng_gen();
+    let cfg_before = engine::config_gen();
+    let mut zy0_on = zy0.clone();
+    zy0_on.shift_enter_commit_only = true;
+    engine::apply_settings_in_place(&zy0_on);
+    check(probe::eng_gen() == eng_before, "ShiftEnterCommitOnly hot-reload never rebuilds engine");
+    check(engine::config_gen() == cfg_before, "ShiftEnterCommitOnly hot-reload does not bump ClientConfig.config_gen");
+    check(probe::owner() == Some(a) && probe::space_commits_ready(), "mid-composition hot-reload preserves active composition");
+
+    let on_out = key(a, shift_enter);
+    check(on_out.handled && on_out.commit == w("你") && on_out.preedit.is_empty(), "KeyScheme=0 ON commits with handled=true");
+    // After commit, composition and prediction are cleared (`g.composing == false`), so idle Shift+Enter passes through.
+    let idle_on = key(a, shift_enter);
+    check(!idle_on.handled && idle_on.commit.is_empty(), "idle Shift+Enter with setting ON passes through");
+
+    // Entered prediction (passive row while composing -> `Tab` enters -> `Shift+Enter` selects into preedit -> second `Shift+Enter` commits with `handled = true`).
+    const TAB: u32 = 13;
+    let o_pred = type_keys(a, "s");
+    let passive = if o_pred.pred_pending { wait_pred_snapshot(a, 0).1 } else { o_pred };
+    check(passive.candidate_selected == -1 && !passive.candidates.is_empty(), "passive prediction row appeared while composing");
+    let pred_entered = key(a, kind(TAB));
+    check(pred_entered.candidate_selected == 0 && !pred_entered.candidates.is_empty(), "Tab entered prediction row");
+    let pred_pick = key(a, shift_enter);
+    check(
+        pred_pick.handled
+            && pred_pick.commit.is_empty()
+            && pred_pick.preedit == pred_entered.candidates[0]
+            && pred_pick.candidate_selected == -1,
+        "entered prediction + Shift+Enter selects prediction into preedit without newline",
+    );
+    let pred_commit = key(a, shift_enter);
+    check(
+        pred_commit.handled
+            && pred_commit.commit == pred_entered.candidates[0]
+            && pred_commit.preedit.is_empty(),
+        "second Shift+Enter commits selected prediction with handled=true",
+    );
+
+    // Candidate window open in KeyScheme = 0: Shift+Enter selects highlighted candidate with handled=true without newline.
+    let mut zy0_nopred = zy0_on.clone();
+    zy0_nopred.prediction = false;
+    engine::apply_settings_in_place(&zy0_nopred);
+    let _ = type_keys(a, "s u 3");
+    let opened0 = key(a, kind(DOWN));
+    check(opened0.candidate_selected == 0 && opened0.candidates.len() >= 2, "candidate window opened in KeyScheme=0");
+    let moved0 = key(a, kind(DOWN));
+    check(moved0.candidate_selected == 1, "moved to second candidate");
+    let picked0 = key(a, shift_enter);
+    check(picked0.handled && picked0.candidate_selected == -1 && picked0.preedit == moved0.candidates[1], "KeyScheme=0 candidate window Shift+Enter selects candidate with handled=true");
+    let _ = key(a, kind(ESC));
+    engine::apply_settings_in_place(&zy0_on);
+
+    // Ctrl+Shift+Enter and Caps+Shift+Enter do NOT trigger `commit_only`.
+    let _ = type_keys(a, "s u 3");
+    let ctrl_out = key(a, ctrl_shift_enter);
+    check(!ctrl_out.handled && ctrl_out.commit.is_empty(), "Ctrl+Shift+Enter remains Rule 1 passthrough in KeyScheme=0");
+    let _ = key(a, kind(ESC));
+    let _ = type_keys(a, "s u 3");
+    let caps_out = key(a, caps_shift_enter);
+    check(!caps_out.handled && caps_out.commit.is_empty(), "Caps+Shift+Enter remains unhandled Rule 1 passthrough");
+    let _ = key(a, kind(ESC));
+
+    // `took_over` resets `e`, forcing `composing_before = false`: other owner sending Shift+Enter gets handled=false.
+    let _ = type_keys(a, "s u 3");
+    let b = owner(451);
+    let took_out = key(b, shift_enter);
+    check(took_out.took_over && !took_out.handled && took_out.commit.is_empty(), "took_over forces composing_before=false");
+    engine::release(b);
+
+    // Parked `pending_eng` promotion preserves in-place `shift_enter_commit_only = true`.
+    let mut zy0_off_park = zy0.clone();
+    zy0_off_park.shift_enter_commit_only = false;
+    engine::apply_settings_in_place(&zy0_off_park);
+    let _ = type_keys(a, "s u 3");
+    let mut parked_cfg = zy0_off_park.clone();
+    parked_cfg.pack_quotes = true;
+    let parked_box = engine::rebuild_from_shared(&shared, root, &parked_cfg).need("rebuild for pending_eng");
+    engine::install_rebuilt(parked_box, &parked_cfg);
+    check(probe::has_pending_eng(), "rebuilt engine parked behind active composition");
+
+    let mut parked_on = parked_cfg.clone();
+    parked_on.shift_enter_commit_only = true;
+    engine::apply_settings_in_place(&parked_on);
+    let commit_and_promote = key(a, shift_enter);
+    check(commit_and_promote.handled && commit_and_promote.commit == w("你"), "mid-composition toggle + Shift+Enter commits with handled=true");
+    check(!probe::has_pending_eng(), "composition end promoted parked pending_eng");
+    let _ = type_keys(a, "s u 3");
+    let post_promote = key(a, shift_enter);
+    check(post_promote.handled && post_promote.commit == w("你"), "promoted engine preserves ShiftEnterCommitOnly=true");
+    engine::release(a);
+
+    // 2. KeyScheme = 1 MS Zhuyin: S1 no-op, S2 commit, S3 K23 candidate-window close preserved with ON.
+    let mut ms1 = Settings::default();
+    ms1.key_scheme = 1;
+    ms1.layout = 0;
+    ms1.rerank = false;
+    ms1.prediction = false;
+    ms1.shift_enter_commit_only = true;
+    engine::apply_settings_in_place(&ms1);
+    let c = owner(452);
+    // S1: unfinished syllable ('s' -> 'ㄋ') -> handled=true, commit empty, preedit stays.
+    let s1 = type_keys(c, "s");
+    check(s1.preedit == w("ㄋ"), "MS S1 preedit ㄋ");
+    let s1_se = key(c, shift_enter);
+    check(s1_se.handled && s1_se.commit.is_empty() && s1_se.preedit == w("ㄋ"), "MS S1 Shift+Enter stays handled no-op");
+    let _ = key(c, kind(ESC));
+    // S2: finished syllable ('s u 3' -> '你') -> handled=true, commits '你'.
+    let _ = type_keys(c, "s u 3");
+    let s2_se = key(c, shift_enter);
+    check(s2_se.handled && s2_se.commit == w("你") && s2_se.preedit.is_empty(), "MS S2 Shift+Enter commits with handled=true");
+    // S3 K23: candidate window open -> closes window without committing.
+    let _ = type_keys(c, "s u 3");
+    let ms_open = key(c, kind(DOWN));
+    check(ms_open.candidate_selected >= 0, "MS candidate window opened");
+    let s3_k23 = key(c, shift_enter);
+    check(s3_k23.handled && s3_k23.commit.is_empty() && s3_k23.candidate_selected == -1 && s3_k23.preedit == w("你"), "MS S3 K23 closes window");
+    let _ = key(c, kind(ESC));
+    engine::release(c);
+
+    // 3. Layout = 2 Shuangpin (`key_scheme = 0`): OFF -> handled=false, ON -> handled=true.
+    let mut sp_off = Settings::default();
+    sp_off.key_scheme = 0;
+    sp_off.layout = 2;
+    sp_off.rerank = false;
+    sp_off.prediction = false;
+    sp_off.shift_enter_commit_only = false;
+    let sp_box = engine::rebuild_from_shared(&shared, root, &sp_off).need("rebuild Shuangpin");
+    engine::install_rebuilt(sp_box, &sp_off);
+    let d = owner(453);
+    let _ = type_keys(d, "n i");
+    let sp_off_se = key(d, shift_enter);
+    check(!sp_off_se.handled && !sp_off_se.commit.is_empty(), "Shuangpin OFF commits with handled=false");
+
+    let mut sp_on = sp_off;
+    sp_on.shift_enter_commit_only = true;
+    engine::apply_settings_in_place(&sp_on);
+    let _ = type_keys(d, "n i");
+    let sp_on_se = key(d, shift_enter);
+    check(sp_on_se.handled && !sp_on_se.commit.is_empty() && sp_on_se.preedit.is_empty(), "Shuangpin ON commits with handled=true");
+    engine::release(d);
+
+    // 4. Layout = 3 Hanyu Pinyin: OFF leaves composition intact; ON commits picked + raw letters.
+    let mut py_off = Settings::default();
+    py_off.key_scheme = 0;
+    py_off.layout = 3;
+    py_off.rerank = false;
+    py_off.prediction = false;
+    py_off.shift_enter_commit_only = false;
+    let py_box = engine::rebuild_from_shared(&shared, root, &py_off).need("rebuild Pinyin");
+    engine::install_rebuilt(py_box, &py_off);
+    let f = owner(454);
+    let _ = type_keys(f, "n i");
+    let py_off_se = key(f, shift_enter);
+    check(py_off_se.handled && py_off_se.commit.is_empty() && py_off_se.preedit == w("ni"), "Pinyin OFF preserves composition");
+
+    let mut py_on = py_off;
+    py_on.shift_enter_commit_only = true;
+    engine::apply_settings_in_place(&py_on);
+    // Remaining `ni` from previous composition commits as raw `ni`.
+    let py_on_raw = key(f, shift_enter);
+    check(py_on_raw.handled && py_on_raw.commit == w("ni") && py_on_raw.preedit.is_empty(), "Pinyin ON commits raw ni");
+    // Picked Chinese + raw trailing pinyin letters (`n i h a o` -> page to `"你"`, pick it -> `你hao`).
+    let mut page = type_keys(f, "n i h a o");
+    let mut ni_idx = None;
+    for _ in 0..5 {
+        if let Some(pos) = page.candidates.iter().position(|c| *c == w("你")) {
+            ni_idx = Some(pos);
+            break;
+        }
+        page = key(f, crate::testkit::chr('='));
+    }
+    let ni_idx = ni_idx.need("Pinyin n i h a o lists 你 in prefix candidates");
+    let picked_py = key(f, crate::testkit::chr((b'1' + ni_idx as u8) as char));
+    check(picked_py.commit.is_empty() && picked_py.preedit == w("你hao"), "Pinyin holds picked 你 + raw hao");
+    let py_on_mixed = key(f, shift_enter);
+    check(py_on_mixed.handled && py_on_mixed.commit == w("你hao") && py_on_mixed.preedit.is_empty(), "Pinyin ON commits picked + raw letters");
+    engine::release(f);
+
+    // Restore baseline with a clean rerank job.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(459);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}
+
+/// `SEC-3B-04`, OPENCC-PIN-1: deterministic interleavings calling `trim_memory(true)` AFTER `ensure_simplified_loaded()`
+/// returns and BEFORE `update_in_place_field`, `apply_settings_in_place_with_payload` and `install_rebuilt_with_payload`
+/// acquire `SHARED`, with the `SimplifiedPin` the settings paths hold there: the trim runs but leaves `SIMPLIFIED` loaded,
+/// and `wire()` converts commits to Simplified.
+#[test]
+fn trim_memory_simplified_toctou_interleaving_all_commit_paths() {
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    engine::init_data_dir(root);
+    let mut base = Settings::default();
+    base.key_scheme = 0;
+    base.layout = 0;
+    base.rerank = false;
+    base.prediction = false;
+    base.simplified_output = false;
+    engine::apply_settings_in_place(&base);
+
+    const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // 螺旋手裡劍
+    let a = owner(460);
+
+    // 1. Interleave `trim_memory(true)` inside `update_in_place_field` AFTER `ensure_simplified_loaded()`
+    //    and BEFORE `SHARED` lock acquisition.
+    check(engine::trim_memory(true), "baseline forced trim runs");
+    check(probe::simplified_is_unloaded(), "SIMPLIFIED unloaded when simplified_output=false");
+    probe::set_before_update_in_place_lock(|| {
+        assert!(probe::simplified_is_loaded(), "ensure_simplified_loaded() ran before hook");
+        assert!(engine::trim_memory(true), "interleaved trim_memory(true) ran before SHARED");
+        assert!(probe::simplified_is_loaded(), "the pinned converter survived the interleaved trim");
+    });
+    engine::update_in_place_field(|st| st.simplified_output = true);
+    check(probe::simplified_is_loaded(), "update_in_place_field committed with SIMPLIFIED loaded");
+    let _ = type_keys(a, ACG_KEYS);
+    let out1 = key(a, kind(ENTER));
+    check(out1.commit == w("螺旋手里剑"), "wire() converts commit after update_in_place_field TOCTOU");
+    // With Simplified output on, a trim leaves the converter whatever the pin says.
+    check(engine::trim_memory(true) && probe::simplified_is_loaded(), "a trim with Simplified on keeps the converter");
+    engine::release(a);
+
+    // 2. Interleave `trim_memory(true)` AFTER `ensure_simplified_loaded()` and BEFORE
+    //    `apply_settings_in_place_with_payload` acquires `SHARED`.
+    engine::apply_settings_in_place(&base);
+    check(engine::trim_memory(true), "forced trim unloads SIMPLIFIED while off");
+    check(probe::simplified_is_unloaded(), "SIMPLIFIED unloaded before apply_settings_in_place");
+    let pin = engine::SimplifiedPin::when(true);
+    engine::ensure_simplified_loaded();
+    check(probe::simplified_is_loaded(), "ensure_simplified_loaded() loaded SIMPLIFIED");
+    check(engine::trim_memory(true), "interleaved trim_memory(true) runs before apply_settings_in_place");
+    check(probe::simplified_is_loaded(), "the pinned converter survived the trim before apply_settings_in_place");
+    let mut on_cfg = base.clone();
+    on_cfg.simplified_output = true;
+    engine::apply_settings_in_place_with_payload(&on_cfg, &engine::ShuangpinPayload::builtin_of(&on_cfg));
+    drop(pin);
+    check(probe::simplified_is_loaded(), "apply_settings_in_place_with_payload committed with SIMPLIFIED loaded");
+    let _ = type_keys(a, ACG_KEYS);
+    let out2 = key(a, kind(ENTER));
+    check(out2.commit == w("螺旋手里剑"), "wire() converts commit after apply_settings_in_place TOCTOU");
+    engine::release(a);
+
+    // 3. Interleave `trim_memory(true)` AFTER `ensure_simplified_loaded()` and BEFORE
+    //    `install_rebuilt_with_payload` acquires `SHARED`.
+    engine::apply_settings_in_place(&base);
+    check(engine::trim_memory(true), "forced trim unloads SIMPLIFIED before install_rebuilt");
+    check(probe::simplified_is_unloaded(), "SIMPLIFIED unloaded before install_rebuilt");
+    let pin = engine::SimplifiedPin::when(true);
+    engine::ensure_simplified_loaded();
+    check(probe::simplified_is_loaded(), "ensure_simplified_loaded() loaded SIMPLIFIED");
+    check(engine::trim_memory(true), "interleaved trim_memory(true) runs before install_rebuilt");
+    check(probe::simplified_is_loaded(), "the pinned converter survived the trim before install_rebuilt");
+    let rebuilt = engine::rebuild_from_shared(&shared, root, &on_cfg).need("rebuild for TOCTOU test");
+    engine::install_rebuilt_with_payload(rebuilt, &on_cfg, &engine::ShuangpinPayload::builtin_of(&on_cfg));
+    drop(pin);
+    check(probe::simplified_is_loaded(), "install_rebuilt_with_payload committed with SIMPLIFIED loaded");
+    let _ = type_keys(a, ACG_KEYS);
+    let out3 = key(a, kind(ENTER));
+    check(out3.commit == w("螺旋手里剑"), "wire() converts commit after install_rebuilt TOCTOU");
+    engine::release(a);
+
+    // 4. Turning Simplified output off is new activity (the idle-trim loops then get a stamp they have not trimmed, and unload
+    //    OpenCC); turning it on is not.
+    const STAMP: u64 = 1_000_000_000;
+    probe::set_last_activity_secs(STAMP);
+    engine::update_in_place_field(|st| st.simplified_output = false);
+    let touched = engine::last_activity_secs();
+    check(touched != STAMP && touched <= engine::now_secs(), "turning Simplified off touched activity");
+    probe::set_last_activity_secs(STAMP);
+    engine::update_in_place_field(|st| st.simplified_output = true);
+    check(engine::last_activity_secs() == STAMP, "turning Simplified on left activity alone");
+
+    // Restore baseline cleanly.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(461);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}
+
+/// One combination of OPENCC-PIN-1 §2 item 1: what the trim did and what the committing key on the second thread saw.
+#[derive(Default)]
+struct PinRun {
+    trim_ran: bool,
+    unloaded_after_trim: bool,
+    key_ok: bool,
+    simplified_on_at_key: bool,
+    commit: Vec<u16>,
+    loads_on_key_thread: u64,
+    reply_ms: u128,
+}
+
+/// OPENCC-PIN-1 §2 items 1–2: a trim lands between turning Simplified output on (preload) and the commit that publishes it,
+/// on both turn-on paths (menu `update_in_place_field`, registry watcher `ReloadDriver::apply_with_payload`) and with both
+/// trims (forced, idle). The settings thread then stops after the commit released `SHARED` (seam (i)), and a second thread
+/// types 螺旋手裡劍 and commits it with Enter. Table reads are slowed by `DELAY_MS`. The committing key's reply must not read
+/// the tables or wait for them, and the text must be Simplified. (A mouse pick commits no text with the host's own
+/// punctuation table, so the committing key is Enter.) Every combination is recorded first and asserted at the end, so a
+/// red run shows all of them.
+#[test]
+fn opencc_pin_a_commit_after_turning_simplified_on_never_reads_the_tables() {
+    use std::sync::{Arc, Mutex};
+    const DELAY_MS: u64 = 600;
+    const ACG_KEYS: &str = "x j i 6 v m 0 6 g . 3 x u 3 r u 0 4"; // 螺旋手裡劍
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+    engine::init_data_dir(root);
+    let mut base = Settings::default();
+    base.key_scheme = 0;
+    base.layout = 0;
+    base.rerank = false;
+    base.prediction = false;
+    base.simplified_output = false;
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let on = Settings { simplified_output: true, ..base.clone() };
+
+    let mut runs: Vec<(&str, PinRun)> = Vec::new();
+    // The registry watcher (`settings_reg`) is compiled on Windows only, so its two combinations run in the Windows CI jobs (and on a Windows machine when run by hand).
+    let mut combos = vec![("menu+forced", false, true), ("menu+idle", false, false)];
+    if cfg!(windows) {
+        combos.extend([("watcher+forced", true, true), ("watcher+idle", true, false)]);
+    }
+    for (ci, (label, watcher, forced)) in combos.into_iter().enumerate() {
+        engine::apply_settings_in_place(&base);
+        engine::ensure_simplified_loaded();
+        check(probe::simplified_is_loaded(), "the converter is loaded before turning Simplified on");
+        let run = Arc::new(Mutex::new(PinRun::default()));
+        let r_trim = Arc::clone(&run);
+        let trim = move || {
+            let ran = engine::trim_memory(forced);
+            let mut r = r_trim.lock().unwrap_or_else(PoisonError::into_inner);
+            r.trim_ran = ran;
+            r.unloaded_after_trim = probe::simplified_is_unloaded();
+        };
+        let r_key = Arc::clone(&run);
+        let typist = move || {
+            let h = std::thread::spawn(move || {
+                let a = owner(470 + ci as u64);
+                let _ = type_keys(a, ACG_KEYS);
+                let loads0 = probe::table_loads_here();
+                let t0 = Instant::now();
+                let ans = engine::key(a, kind(ENTER));
+                let reply_ms = t0.elapsed().as_millis();
+                let loads = probe::table_loads_here() - loads0;
+                let mut r = r_key.lock().unwrap_or_else(PoisonError::into_inner);
+                r.simplified_on_at_key = engine::simplified_output_enabled();
+                r.loads_on_key_thread = loads;
+                r.reply_ms = reply_ms;
+                if let Answer::Out(o) = ans {
+                    r.key_ok = o.ran && !o.core_error;
+                    r.commit = o.commit;
+                }
+                drop(r);
+                engine::release(a);
+            });
+            h.join().unwrap_or_else(|_| fail("the typing thread panicked"));
+        };
+        probe::TABLE_LOAD_DELAY_MS.store(DELAY_MS, Ordering::SeqCst);
+        probe::set_after_commit_unlocked(typist);
+        if watcher {
+            #[cfg(windows)]
+            {
+                probe::set_after_preload_before_commit(trim);
+                let mut driver = crate::settings_reg::ReloadDriver::new(root.to_path_buf(), None, base.clone());
+                driver.apply(on.clone());
+            }
+        } else {
+            probe::set_before_update_in_place_lock(trim);
+            engine::update_in_place_field(|st| st.simplified_output = true);
+        }
+        probe::TABLE_LOAD_DELAY_MS.store(0, Ordering::SeqCst);
+        let r = std::mem::take(&mut *run.lock().unwrap_or_else(PoisonError::into_inner));
+        eprintln!(
+            "OPENCC-PIN-1 {label}: trim_ran={} unloaded_after_trim={} key_ok={} simplified_on_at_key={} commit_nonempty={} \
+             commit={:?} loads_on_key_thread={} reply_ms={}",
+            r.trim_ran,
+            r.unloaded_after_trim,
+            r.key_ok,
+            r.simplified_on_at_key,
+            !r.commit.is_empty(),
+            String::from_utf16_lossy(&r.commit),
+            r.loads_on_key_thread,
+            r.reply_ms
+        );
+        runs.push((label, r));
+    }
+
+    for (label, r) in &runs {
+        // Validity: the trim ran and Enter committed text while Simplified output was on.
+        check(r.trim_ran, &format!("{label}: the trim ran"));
+        check(r.key_ok && r.simplified_on_at_key && !r.commit.is_empty(), &format!("{label}: Enter committed text with Simplified on"));
+        // The fix: the trim leaves the converter, the reply reads no table and the text is Simplified.
+        check(!r.unloaded_after_trim, &format!("{label}: the trim left the converter loaded"));
+        check(r.loads_on_key_thread == 0, &format!("{label}: the committing key's reply read no table"));
+        check(r.reply_ms < u128::from(DELAY_MS), &format!("{label}: the committing key's reply did not wait for a table read"));
+        check(String::from_utf16_lossy(&r.commit) == "螺旋手里剑", &format!("{label}: the committed text is Simplified"));
+    }
+
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(479);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}
+
+/// `SEC-3B-04`, `SEC-3B-06`, `SEC-3B-07`: verifies `trim_memory(false)` guards (`try_lock`,
+/// `owner`, `composing`, `pending_eng`, `RR::is_quiet()`, `PRED::is_quiet()`), monotonic
+/// `LAST_ACTIVITY_SECS` with non-owner `poll()` isolation, and `release()` `pending_eng == None`
+/// non-trim vs `pending_eng == Some` OS trim.
+#[test]
+fn trim_memory_guards_quiet_activity_and_release_os_trim() {
+    let s = session();
+    let root = repo_root();
+    let src = Direct::with(0, true);
+    // SAFETY: live engine exclusive to this thread.
+    let shared = unsafe { engine::share(src.0) }.need("shanjie_engine_share succeeds");
+    drop(src);
+
+    let mut cfg = Settings::default();
+    cfg.key_scheme = 0;
+    cfg.rerank = true;
+    cfg.prediction = true;
+    cfg.simplified_output = false;
+    engine::apply_settings_in_place(&cfg);
+    engine::init_data_dir(root);
+
+    let a = owner(462);
+    let other = owner(463);
+
+    // 1. Completely idle: `trim_memory(false)` runs and returns `true`, unloading SIMPLIFIED when off.
+    engine::ensure_simplified_loaded();
+    check(probe::simplified_is_loaded(), "SIMPLIFIED loaded before idle trim");
+    check(probe::rr_quiet() && probe::pred_quiet(), "RR and PRED are quiet when idle");
+    check(engine::trim_memory(false), "idle trim_memory(false) runs when completely quiet");
+    check(probe::simplified_is_unloaded(), "idle trim unloaded SIMPLIFIED when simplified_output=false");
+
+    // 2. While `SHARED` is held, `trim_memory(false)` returns `false` without blocking (`try_lock`).
+    {
+        let _hold = probe::hold();
+        check(!engine::trim_memory(false), "trim_memory(false) returns false on SHARED WouldBlock");
+    }
+
+    // 3. While `RR` and `PRED` have `done` jobs (`is_idle() == true`, `is_quiet() == false`),
+    //    `trim_memory(false)` skips (`false`).
+    let _ = type_sentence(a);
+    finished(a);
+    wait_for("PRED finished alongside RR", || probe::pred_has_done(a));
+    check(probe::idle() && probe::pred_idle(), "is_idle() stays true while done jobs wait");
+    check(!probe::rr_quiet() && !probe::pred_quiet(), "is_quiet() is false while done jobs wait");
+    check(!engine::trim_memory(false), "trim_memory(false) skips while owner/composing/done jobs active");
+
+    // 3b. After Enter commits, the focused owner stays set but nothing is composing and RR/PRED
+    //     drain: the idle trim must run (the common "typed, then walked away" state).
+    let o = key(a, kind(ENTER));
+    check(o.commit == texts().1 && o.preedit.is_empty(), "Enter commits the reranked text");
+    wait_for("RR and PRED are quiet after the commit", || {
+        let _ = engine::poll(a, 0);
+        probe::rr_quiet() && probe::pred_quiet()
+    });
+    check(probe::owner() == Some(a), "the committing connection still owns the engine");
+    check(engine::trim_memory(false), "trim_memory(false) runs with a focused owner after a commit");
+
+    // 4. Monotonic `LAST_ACTIVITY_SECS`: non-owner `poll()`, `pick()`, `set_ascii()`, `release()`
+    //    MUST NOT overwrite `LAST_ACTIVITY_SECS`, while owner `poll()` DOES update it (`SEC-3B-06`).
+    let t0 = engine::now_secs();
+    let sentinel = t0.saturating_add(999_999);
+    probe::set_last_activity_secs(sentinel);
+    let _ = engine::poll(other, 0);
+    check(engine::last_activity_secs() == sentinel, "non-owner poll() does not touch LAST_ACTIVITY_SECS");
+    let _ = engine::pick(other, 0);
+    check(engine::last_activity_secs() == sentinel, "non-owner pick() does not touch LAST_ACTIVITY_SECS");
+    let _ = engine::set_ascii(other, true);
+    check(engine::last_activity_secs() == sentinel, "non-owner set_ascii() does not touch LAST_ACTIVITY_SECS");
+    engine::release(other);
+    check(engine::last_activity_secs() == sentinel, "non-owner release() does not touch LAST_ACTIVITY_SECS");
+
+    let _ = engine::poll(a, 0);
+    let after_owner_poll = engine::last_activity_secs();
+    check(after_owner_poll != sentinel && after_owner_poll >= t0 && after_owner_poll <= engine::now_secs(), "owner poll() updates monotonic LAST_ACTIVITY_SECS");
+
+    // 5. `release()` with `pending_eng == None` MUST NOT call `trim_os_after_engine_drop(true)` (`SEC-3B-06`, `SEC-3B-07`).
+    let os_trims_before_plain_release = probe::OS_TRIM_AFTER_DROP_CALLS.load(Ordering::SeqCst);
+    check(!probe::has_pending_eng(), "no pending engine before plain release");
+    engine::release(a);
+    idle();
+    pred_idle();
+    check(
+        probe::OS_TRIM_AFTER_DROP_CALLS.load(Ordering::SeqCst) == os_trims_before_plain_release,
+        "release() with pending_eng == None does NOT trigger OS trim",
+    );
+
+    // 6. `release()` with `pending_eng == Some` promotes & drops the displaced engine, triggering OS trim once.
+    let _ = type_keys(a, "s u 3");
+    let mut parked_cfg = cfg.clone();
+    parked_cfg.pack_quotes = true;
+    let parked_box = engine::rebuild_from_shared(&shared, root, &parked_cfg).need("rebuild for parked release test");
+    engine::install_rebuilt(parked_box, &parked_cfg);
+    check(probe::has_pending_eng(), "rebuilt engine parked behind composition");
+    check(!engine::trim_memory(false), "trim_memory(false) skips while pending_eng is parked");
+
+    let os_trims_before_promote = probe::OS_TRIM_AFTER_DROP_CALLS.load(Ordering::SeqCst);
+    engine::release(a);
+    idle();
+    pred_idle();
+    check(!probe::has_pending_eng(), "pending_eng promoted on release");
+    check(
+        probe::OS_TRIM_AFTER_DROP_CALLS.load(Ordering::SeqCst) == os_trims_before_promote + 1,
+        "release() with pending_eng == Some triggers OS trim exactly once after drop",
+    );
+
+    // Restore baseline cleanly.
+    let clean = engine::rebuild_from_shared(&shared, root, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() }).need("rebuild baseline");
+    engine::install_rebuilt(clean, &Settings { key_scheme: 0, rerank: true, prediction: false, ..Settings::default() });
+    restore_test_baseline();
+    let end_owner = owner(464);
+    type_sentence(end_owner);
+    finished(end_owner);
+    s.end(&[end_owner]);
+}
+
+/// MEM-MODE-SWITCH-1 (docs/spec/c-abi.md §5.6): a settings change rebuilds into the load mode it asks for. Same mode as the shared
+/// tables: `new_shared` (the handle is kept). Another mode: a full load in that mode, whose tables then replace the handle, so the
+/// next rebuild stays in it. A rebuild that fails leaves the handle and its mode as they were. `AssetMode` counts as a rebuild setting.
+#[test]
+fn a_mode_change_rebuilds_into_the_new_mode_and_keeps_it() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    quiet();
+    let root = repo_root();
+    let mode_of = |b: &engine::EngineBox| {
+        // SAFETY: test-owned engine, not installed, used on this thread only.
+        unsafe { shanjie_core::ffi::shanjie_engine_asset_mode(b.as_ptr()) }
+    };
+
+    let mut memory = Settings::default();
+    memory.prediction = false;
+    let mut speed = memory.clone();
+    speed.asset_mode = 1;
+    check(engine::affects_rebuild(&memory, &speed), "AssetMode 0 -> 1 triggers a rebuild");
+    check(engine::asset_mode_line(1, 0, "rebuild") == "ASSET-MODE engine=1 setting=0 site=rebuild", "the ASSET-MODE line format");
+    check(engine::affects_anything(&memory, &speed), "AssetMode 0 -> 1 counts as a change");
+
+    let e = engine::load_with_settings(root, &memory).need("load memory-first engine");
+    // SAFETY: `e` is unexposed and used on this thread.
+    check(unsafe { shanjie_core::ffi::shanjie_engine_asset_mode(e) } == 0, "the default settings load memory first");
+    // SAFETY: as above.
+    let mut shared = unsafe { engine::share(e) }.need("share memory-first engine");
+    // SAFETY: test-owned engine, freed once.
+    unsafe { shanjie_core::ffi::shanjie_engine_free(e) };
+    check(shared.asset_mode() == 0, "the handle remembers memory first");
+
+    let same = engine::rebuild_for_settings(&mut shared, root, &memory, &engine::ShuangpinPayload::builtin_of(&memory)).need("same-mode rebuild");
+    check(mode_of(&same) == 0 && shared.asset_mode() == 0, "same mode stays memory first");
+
+    let fast = engine::rebuild_for_settings(&mut shared, root, &speed, &engine::ShuangpinPayload::builtin_of(&speed)).need("rebuild into speed first");
+    check(mode_of(&fast) == 1, "the rebuilt engine is speed first");
+    check(shared.asset_mode() == 1, "the handle now builds speed-first engines");
+    // The next rebuild (a pack change) goes through `new_shared` and keeps speed first.
+    let mut speed_packs = speed.clone();
+    speed_packs.pack_quotes = !speed_packs.pack_quotes;
+    let again = engine::rebuild_for_settings(&mut shared, root, &speed_packs, &engine::ShuangpinPayload::builtin_of(&speed_packs)).need("pack rebuild in speed first");
+    check(mode_of(&again) == 1, "a later rebuild stays speed first");
+
+    // A failed full rebuild (missing data directory) keeps the handle and its mode.
+    let bad = root.join("no-such-dir-for-mem-mode-switch");
+    check(engine::rebuild_for_settings(&mut shared, &bad, &memory, &engine::ShuangpinPayload::builtin_of(&memory)).is_none(), "a rebuild from a missing directory fails");
+    check(shared.asset_mode() == 1, "a failed rebuild keeps the speed-first handle");
+
+    let back = engine::rebuild_for_settings(&mut shared, root, &memory, &engine::ShuangpinPayload::builtin_of(&memory)).need("rebuild back to memory first");
+    check(mode_of(&back) == 0 && shared.asset_mode() == 0, "switching back rebuilds memory first");
+
+    // An out-of-range value loads as memory first, the rule `Settings::from_lookup` applies to the stored value.
+    let mut wild = memory.clone();
+    wild.asset_mode = 7;
+    check(!engine::affects_rebuild(&memory, &wild), "an out-of-range value counts as memory first");
+    let e = engine::load_with_settings(root, &wild).need("load with an out-of-range mode");
+    // SAFETY: test-owned engine, used on this thread, freed once.
+    check(unsafe { shanjie_core::ffi::shanjie_engine_asset_mode(e) } == 0, "a value above 1 loads memory first");
+    // SAFETY: as above.
+    unsafe { shanjie_core::ffi::shanjie_engine_free(e) };
 }

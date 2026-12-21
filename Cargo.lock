@@ -662,6 +662,7 @@ name = "shanjie-host"
 version = "0.0.0"
 dependencies = [
  "core",
+ "libc",
  "shanjie-win-proto",
  "windows",
  "windows-core",
@@ -711,6 +712,7 @@ dependencies = [
 name = "shanjie-tip"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "shanjie-win-proto",
  "windows",
  "windows-core",

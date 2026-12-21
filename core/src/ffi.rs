@@ -5,13 +5,14 @@
 #[cfg(panic = "abort")]
 compile_error!("C ABI requires panic=unwind");
 
-use crate::engine::{Engine, EngineError, Key, KeyKind, Layout, Output, PredJob, PredResult, RerankJob, RerankResult, ResetMode, Shared, PACK_ALL};
+use crate::engine::{AssetMode, Engine, EngineError, Key, KeyKind, Layout, Output, PredJob, PredResult, RerankJob, RerankResult, ResetMode, Shared, PACK_ALL};
 use crate::lm::Profile;
 use crate::tinylm::RerankLevel;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, Once, PoisonError};
 
 pub const SHANJIE_OK: i32 = 0;
@@ -95,10 +96,14 @@ pub struct ShanjiePredJob {
 /// calls may read it. No `Debug`: it holds the data folder's path, which no log may carry.
 pub struct ShanjieShared(Shared);
 
-// Send and Sync from the field types (an `Arc` of the model and tables, a path), never from a new `unsafe impl`: `mmap::Mapped`
-// (persistent read-only maps of `lexicon-core.sjlx` and `tinylm.sjtl`, docs/spec/c-abi.md §5.4) is the only `unsafe impl Send/Sync`
-// beneath them; the 7 block-cached model/index assets (`BlockFile` + `BlockCache`) are safe `Send + Sync` via `Arc<File>`, and the
-// small model's purgeable slabs (Apple) are `Send + Sync` from their `Mutex` of plain integers.
+// Send and Sync from the field types (an `Arc` of the model and tables, a path), never from an `unsafe impl` on
+// `ShanjieShared` or `Engine`. Beneath `ShanjieShared`, `core/src/mmap.rs` holds two `unsafe impl Send + Sync`
+// primitives: `mmap::Mapped` (cross-platform: Unix `mmap` and Windows `MapViewOfFile`, persistent read-only map of
+// `tinylm.sjtl`, docs/spec/c-abi.md §5.4) and `mmap::AnonBuf<T>` (Unix-only `#[cfg(unix)]` exclusively owned
+// `MAP_PRIVATE | MAP_ANON` slice unmapped on `Drop`; non-Unix/Windows uses safe owned `Box<[T]>`, backing Unix
+// `TinyLm::Scratch`, `BlockCache` shard buffers, and `PagedF64`/`PagedU32` tables). The 8 block-cached
+// lexicon/model/index assets (`BlockFile`) share O(1) open fds safely via `Arc<File>`, and the small model's
+// purgeable slabs (Apple) are `Send + Sync` from their `Mutex` of plain integers.
 const _: () = {
     fn send_sync<T: Send + Sync>() {}
     fn send<T: Send>() {}
@@ -278,7 +283,9 @@ pub unsafe extern "C" fn shanjie_engine_new_packs(
             };
             Some((Path::new(p), packs))
         };
-        match Engine::new_with_packs(Path::new(dir), layout, pdir) {
+        // docs/spec/c-abi.md §5.6: the process-wide mode is read once here and kept on the engine.
+        let mode = AssetMode::from_u32(ASSET_MODE.load(Ordering::Relaxed)).unwrap_or_default();
+        match Engine::new_with_mode(Path::new(dir), layout, pdir, mode) {
             Ok(e) => {
                 // SAFETY: `out` checked non-NULL above.
                 unsafe { *out = Box::into_raw(Box::new(ShanjieEngine(e))) };
@@ -288,6 +295,57 @@ pub unsafe extern "C" fn shanjie_engine_new_packs(
             Err(EngineError::Internal) => SHANJIE_ERR_INTERNAL,
         }
     })
+}
+
+/// docs/spec/c-abi.md §5.6: the load mode engines created from now on by `shanjie_engine_new` / `shanjie_engine_new_packs` take. Starts at 0
+/// (`MemoryFirst`), whatever the shell's product default is.
+static ASSET_MODE: AtomicU32 = AtomicU32::new(AssetMode::MemoryFirst as u32);
+
+/// docs/spec/c-abi.md §5.6: sets the process-wide load mode for engines created afterwards (0 memory first, 1 speed first). Any thread.
+/// 0 on success; 2 for another value, and for 1 on iOS (the keyboard extension stays memory first), the value unchanged. Engines that exist
+/// keep their own mode.
+#[no_mangle]
+pub extern "C" fn shanjie_set_asset_mode(mode: u32) -> i32 {
+    guard(|| {
+        let Some(m) = AssetMode::from_u32(mode) else {
+            return SHANJIE_ERR_INVALID;
+        };
+        if cfg!(target_os = "ios") && m != AssetMode::MemoryFirst {
+            return SHANJIE_ERR_INVALID;
+        }
+        ASSET_MODE.store(m as u32, Ordering::Relaxed);
+        SHANJIE_OK
+    })
+}
+
+/// docs/spec/c-abi.md §5.6: the process-wide load mode `shanjie_set_asset_mode` last set (0 at start). Any thread.
+#[no_mangle]
+pub extern "C" fn shanjie_asset_mode() -> u32 {
+    // Cannot panic; `guard` keeps the rule that every export runs under it. A caught panic (code 4) is not a mode, so it reads as 0.
+    match guard(|| ASSET_MODE.load(Ordering::Relaxed) as i32) {
+        1 => 1,
+        _ => 0,
+    }
+}
+
+/// docs/spec/c-abi.md §5.6: the load mode `engine` was created with (0 memory first, 1 speed first); 0 for NULL. Same thread rule as the
+/// other engine calls (§5.2).
+///
+/// # Safety
+/// `engine` is NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_asset_mode(engine: *const ShanjieEngine) -> u32 {
+    let rc = guard(|| {
+        if engine.is_null() {
+            return 0;
+        }
+        // SAFETY: live handle per the caller contract; a shared reference only.
+        unsafe { &(*engine).0 }.asset_mode() as i32
+    });
+    match rc {
+        1 => 1,
+        _ => 0,
+    }
 }
 
 /// docs/spec/c-abi.md §5.4: takes the reusable parts of `engine` (only `Arc`s are copied, no file is read). Call it on the engine's own thread.
@@ -1133,8 +1191,9 @@ pub unsafe extern "C" fn shanjie_engine_page(
     rc
 }
 
-/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §8.1. `layout` 0 (default, Apple Zhuyin's punctuation keys), 1 (McBopomofo's: ten cells differ) or 2 (libchewing's, read
-/// only under key scheme 2). The next key reads it. Returns the snapshot like `set_candidate_vertical` (nothing shown changes); any other value changes nothing and returns 2.
+/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §8.1. `layout` 0 (default, Apple Zhuyin's punctuation keys), 1 (McBopomofo's: ten cells differ), 2 (libchewing's, read
+/// only under key scheme 2) or 3 (Pinyin/Shuangpin's, active under `Layout::Flypy`/`Layout::Pinyin` with `key_scheme != 1`; falls back on Zhuyin layouts to 0 under scheme 0 and 2 under scheme 2).
+/// The next key reads it. Returns the snapshot like `set_candidate_vertical` (nothing shown changes); any other value changes nothing and returns 2.
 ///
 /// # Safety
 /// `engine` is NULL or a live handle; `out` is NULL or valid for one pointer write.
@@ -1165,7 +1224,7 @@ pub unsafe extern "C" fn shanjie_engine_set_punct_layout(
     rc
 }
 
-/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.1.2. `on` 0 (default) or 1: the full-width state, which changes keys only under key scheme 2. The shell sets it before
+/// docs/spec/c-abi.md, docs/spec/keys-and-composition.md §4.1.1, §4.1.2. `on` 0 (default) or 1: the full-width state, which changes keys under key schemes 1 and 2 on Zhuyin layouts (`layout <= 1`). The shell sets it before
 /// every key (the same value again keeps the short-word mark). Returns the snapshot like `set_candidate_vertical` (nothing shown changes); any other value changes nothing and returns 2; 1 when `engine` or `out` is NULL.
 ///
 /// # Safety
@@ -1195,7 +1254,7 @@ pub unsafe extern "C" fn shanjie_engine_set_full_width(engine: *mut ShanjieEngin
     rc
 }
 
-/// docs/spec/keys-and-composition.md §4.1.2: `*on` is the full-width state, 0 or 1 (`Shift+Space` toggles it under key scheme 2). Reads only, so a 4 resets nothing.
+/// docs/spec/keys-and-composition.md §4.1.1, §4.1.2: `*on` is the full-width state, 0 or 1 (`Shift+Space` toggles it under key schemes 1 and 2 on Zhuyin layouts). Reads only, so a 4 resets nothing.
 ///
 /// # Safety
 /// `engine` is NULL or a live handle; `on` is NULL or writable.
@@ -2045,6 +2104,32 @@ pub unsafe extern "C" fn shanjie_engine_set_pred_async(engine: *mut ShanjieEngin
     rc
 }
 
+/// docs/spec/prediction.md §3.3 step 8: with `on` 1 a row planned for a job (`shanjie_engine_set_pred_async` 1) may be ordered by the small model inside
+/// `shanjie_pred_run`; 0 (the default) leaves it as step 7 made it. 2 for any other value, state unchanged. Read when a row is planned, so there is
+/// no output.
+///
+/// # Safety
+/// `engine` is NULL or a live handle.
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_set_pred_model(engine: *mut ShanjieEngine, on: u32) -> i32 {
+    let rc = guard(|| {
+        if engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        if on > 1 {
+            return SHANJIE_ERR_INVALID;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        unsafe { &mut (*engine).0 }.set_pred_model(on == 1);
+        SHANJIE_OK
+    });
+    if rc == SHANJIE_ERR_INTERNAL {
+        // SAFETY: forwarded caller contract.
+        unsafe { discard(engine) };
+    }
+    rc
+}
+
 /// # Safety
 /// `engine` is NULL or a live handle; `job` is NULL or valid for one pointer write.
 #[no_mangle]
@@ -2175,6 +2260,27 @@ pub unsafe extern "C" fn shanjie_engine_pred_catch_ups(engine: *mut ShanjieEngin
     })
 }
 
+/// Release cached working memory and rebuildable caches without disturbing active composition,
+/// user context, candidates, prediction row, learner, pending async jobs, or generation counters
+/// (docs/spec/c-abi.md §4.3, §5.4, SEC-3A-03). Does not call `discard(engine)` on code 4.
+///
+/// # Safety
+/// `engine` is NULL or a live handle owned by the calling thread (docs/spec/c-abi.md §1).
+#[no_mangle]
+pub unsafe extern "C" fn shanjie_engine_trim_memory(engine: *mut ShanjieEngine) -> i32 {
+    guard(|| {
+        if engine.is_null() {
+            return SHANJIE_ERR_NULL;
+        }
+        // SAFETY: live handle, single-threaded use (docs/spec/c-abi.md §1).
+        let e = unsafe { &mut (*engine).0 };
+        e.trim_memory();
+        #[cfg(test)]
+        tests::inject_trim();
+        SHANJIE_OK
+    })
+}
+
 /// # Safety
 /// `output` is NULL or an output from this library not yet freed.
 #[no_mangle]
@@ -2239,6 +2345,15 @@ mod tests {
         }
     }
 
+    /// Injection point in `shanjie_engine_trim_memory`: when armed, panic once with a marker payload.
+    pub(super) fn inject_trim() {
+        if ARMED.with(|a| a.replace(false)) {
+            let msg = format!("injected trim panic: {MARKER}");
+            PAYLOAD.with(|p| *p.borrow_mut() = msg.clone());
+            std::panic::panic_any(msg);
+        }
+    }
+
     fn is_child(name: &str) -> bool {
         std::env::var(CHILD_ENV).is_ok_and(|v| v == name)
     }
@@ -2278,7 +2393,7 @@ mod tests {
         std::fs::write(d.join("variant-order.tsv"), "").unwrap();
         // load_lm reads the reading-decode exemptions too (docs/spec/decoder.md §5): none here.
         std::fs::write(d.join("std-exempt.tsv"), "").unwrap();
-        // load_lexicon_split reads the rerank-protect words too (docs/spec/lexicon-and-packs.md §2.12): none here.
+        // load_lexicon_extra_mode reads the rerank-protect words too (docs/spec/lexicon-and-packs.md §2.12): none here.
         std::fs::write(d.join("rerank-protect.tsv"), "").unwrap();
         d
     }
@@ -2930,7 +3045,7 @@ mod tests {
         std::fs::write(dir.join("chewing-symbols.dat"), "※\n括號=（）\n").unwrap();
         let e = new_engine(&dir, 0);
         let mut o: *mut ShanjieOutput = ptr::null_mut();
-        for (scheme, layout) in [(2u32, 2u32), (1, 1), (0, 0), (2, 2)] {
+        for (scheme, layout) in [(2u32, 2u32), (1, 1), (0, 3), (0, 0), (2, 2)] {
             let (mut a, mut b) = (ptr::null_mut(), ptr::null_mut());
             assert!(unsafe { shanjie_engine_set_key_scheme(e, scheme, &mut a) } == 0 && !a.is_null());
             assert!(unsafe { shanjie_engine_set_punct_layout(e, layout, &mut b) } == 0 && !b.is_null());
@@ -2940,6 +3055,8 @@ mod tests {
         for bad in [3u32, u32::MAX] {
             let mut a: *mut ShanjieOutput = sentinel();
             assert!(unsafe { shanjie_engine_set_key_scheme(e, bad, &mut a) } == 2 && a.is_null());
+        }
+        for bad in [4u32, u32::MAX] {
             let mut a: *mut ShanjieOutput = sentinel();
             assert!(unsafe { shanjie_engine_set_punct_layout(e, bad, &mut a) } == 2 && a.is_null());
         }
@@ -4681,17 +4798,17 @@ mod tests {
         assert!(call(sh, 0, ptr::null(), 1) == (1, ptr::null_mut()), "packs_dir NULL with a mask");
         assert!(unsafe { shanjie_engine_new_shared(sh, 0, pk.as_ptr(), 1, ptr::null_mut()) } == 1, "out NULL");
         assert!(call(sh, 4, pk.as_ptr(), 1) == (2, ptr::null_mut()), "layout 4");
-        assert!(call(sh, 0, pk.as_ptr(), 256) == (2, ptr::null_mut()), "an unknown mask bit (the first one above the astro pack's 128)");
-        assert!(call(sh, 0, pk.as_ptr(), PACK_ALL | 256) == (2, ptr::null_mut()), "an unknown mask bit beside the known ones");
+        assert!(call(sh, 0, pk.as_ptr(), 512) == (2, ptr::null_mut()), "an unknown mask bit (the first one above the acgmeme pack's 256)");
+        assert!(call(sh, 0, pk.as_ptr(), PACK_ALL | 512) == (2, ptr::null_mut()), "an unknown mask bit beside the known ones");
         let bad_utf8 = CString::new(vec![0xffu8, 0xfe]).unwrap();
         assert!(call(sh, 0, bad_utf8.as_ptr(), 1) == (2, ptr::null_mut()), "packs_dir not UTF-8");
         // Mask 0 ignores packs_dir, even NULL.
         let (rc, e0) = call(sh, 0, ptr::null(), 0);
         assert!(rc == 0 && !e0.is_null() && types_nihao(e0), "mask 0, no packs_dir");
         unsafe { shanjie_engine_free(e0) };
-        // The medical, legal and astro bits (32, 64, 128) are known and accepted with the shipped packs folder.
-        let (rc, e2) = call(sh, 0, pk.as_ptr(), 32 | 64 | 128);
-        assert!(rc == 0 && types_nihao(e2), "the medical, legal and astro bits are accepted");
+        // The medical, legal, astro and acgmeme bits (32, 64, 128, 256) are known and accepted with the shipped packs folder.
+        let (rc, e2) = call(sh, 0, pk.as_ptr(), 32 | 64 | 128 | 256);
+        assert!(rc == 0 && types_nihao(e2), "the medical, legal, astro and acgmeme bits are accepted");
         unsafe { shanjie_engine_free(e2) };
         // A pack file that exists but is broken is 3; a missing one contributes nothing.
         let bad_packs = std::env::temp_dir().join(format!("shanjie-ffi-share-{}-badpack", std::process::id()));
@@ -5246,5 +5363,103 @@ mod tests {
         unsafe { shanjie_output_free(back) };
         unsafe { shanjie_engine_free(e) };
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// SEC-3A-03: `shanjie_engine_trim_memory` returns 1 on NULL, 0 on valid engine, and on panic
+    /// returns 4 silently (R2) WITHOUT calling `discard(engine)` (composition stays intact).
+    #[test]
+    fn child_trim_memory_ffi_null_valid_and_panic_preserves_composition() {
+        if !is_child("child_trim_memory_ffi_null_valid_and_panic_preserves_composition") {
+            return;
+        }
+        assert_eq!(unsafe { shanjie_engine_trim_memory(ptr::null_mut()) }, SHANJIE_ERR_NULL);
+
+        let dir = tiny_dir("trim-ffi", "ㄒㄧㄣ 鑫 -1.0\nㄅㄣ 犇 -1.0\n".as_bytes());
+        let e = new_engine(&dir, 0);
+        // Idle trim returns 0.
+        assert_eq!(unsafe { shanjie_engine_trim_memory(e) }, SHANJIE_OK);
+
+        // Compose MARKER (`鑫犇` via `v u p space 1 p space`).
+        for k in [key(CHAR, 'v'), key(CHAR, 'u'), key(CHAR, 'p'), key(SPACE, ' '), key(CHAR, '1'), key(CHAR, 'p'), key(SPACE, ' ')] {
+            let mut o = ptr::null_mut();
+            assert_eq!(unsafe { shanjie_engine_key(e, k, &mut o) }, SHANJIE_OK);
+            unsafe { shanjie_output_free(o) };
+        }
+        // Normal mid-composition trim succeeds.
+        assert_eq!(unsafe { shanjie_engine_trim_memory(e) }, SHANJIE_OK);
+
+        // Armed panic inside trim_memory returns SHANJIE_ERR_INTERNAL (4) WITHOUT discarding composition.
+        ARMED.with(|a| a.set(true));
+        let rc = unsafe { shanjie_engine_trim_memory(e) };
+        assert_eq!(rc, SHANJIE_ERR_INTERNAL, "panic inside trim_memory must return 4");
+
+        // Pressing Enter immediately commits the intact MARKER (proving `discard` was NOT called).
+        let mut o = ptr::null_mut();
+        assert_eq!(unsafe { shanjie_engine_key(e, key(ENTER, '\0'), &mut o) }, SHANJIE_OK);
+        assert!(!o.is_null());
+        let committed = unsafe { CStr::from_ptr((*o).commit).to_str().unwrap().to_string() };
+        unsafe { shanjie_output_free(o) };
+        assert_eq!(committed, MARKER, "SEC-3A-03: rc == 4 from trim_memory must NOT discard composition");
+
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trim_memory_ffi_null_valid_and_panic_preserves_composition() {
+        let (ok, out, err) = run_child("child_trim_memory_ffi_null_valid_and_panic_preserves_composition", false);
+        assert!(ok, "trim_memory FFI child failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(err.trim().is_empty(), "silent panic hook must emit zero bytes to stderr, got: {err}");
+        assert!(!out.contains(MARKER) && !err.contains(MARKER), "MARKER leaked");
+    }
+
+    /// SEC-3A-02: post-load truncation of `lexicon-core.sjlx` (`CoreBytes::Cached`) fails closed
+    /// at the C ABI boundary with `SHANJIE_ERR_INTERNAL` (4), `*out == NULL`, and zero path or
+    /// user-input leakage on stdout/stderr (R2).
+    #[cfg(unix)]
+    #[test]
+    fn child_truncated_lexicon_core_sjlx_returns_internal_without_leak() {
+        if !is_child("child_truncated_lexicon_core_sjlx_returns_internal_without_leak") {
+            return;
+        }
+        let dir = tiny_dir("trunc-sjlx-secret-path", b"");
+        std::fs::write(dir.join("mcbpmf-data.txt"), "ㄅㄚ 八 -2\nㄆㄚ 怕 -2\n").unwrap();
+        let bin = dir.join(crate::engine::LEXICON_BIN_FILE);
+        let img = crate::lexbin::build_image(&dir).unwrap();
+        crate::lexbin::write_atomic(&bin, &img).unwrap();
+
+        let e = new_engine(&dir, 0);
+        // Truncate lexicon-core.sjlx to 0 bytes and purge BlockCache.
+        std::fs::OpenOptions::new().write(true).open(&bin).unwrap().set_len(0).unwrap();
+        crate::block_cache::purge_all();
+
+        let mut hit_internal = false;
+        for k in [key(CHAR, '1'), key(CHAR, '8'), key(SPACE, ' ')] {
+            let mut o = 1usize as *mut ShanjieOutput;
+            let rc = unsafe { shanjie_engine_key(e, k, &mut o) };
+            if rc == SHANJIE_ERR_INTERNAL {
+                assert!(o.is_null(), "output pointer must be nulled on SHANJIE_ERR_INTERNAL");
+                hit_internal = true;
+                break;
+            }
+            assert_eq!(rc, SHANJIE_OK, "unexpected rc {rc}");
+            unsafe { shanjie_output_free(o) };
+        }
+        assert!(hit_internal, "truncated lexicon-core.sjlx must return SHANJIE_ERR_INTERNAL (4)");
+
+        unsafe { shanjie_engine_free(e) };
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_lexicon_core_sjlx_r2_returns_internal_without_leak() {
+        let (ok, out, err) = run_child("child_truncated_lexicon_core_sjlx_returns_internal_without_leak", false);
+        assert!(ok, "truncated lexicon-core.sjlx R2 child failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(out.contains("1 passed"), "child test actually ran");
+        assert!(err.trim().is_empty(), "silent panic hook must emit zero bytes to stderr, got: {err}");
+        assert!(!out.contains("trunc-sjlx-secret-path") && !err.contains("trunc-sjlx-secret-path"), "path leaked");
+        assert!(!out.contains("lexicon-core.sjlx") && !err.contains("lexicon-core.sjlx"), "filename leaked");
+        assert!(!out.contains("八") && !err.contains("八"), "user content leaked");
     }
 }

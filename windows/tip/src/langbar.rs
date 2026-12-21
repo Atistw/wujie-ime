@@ -1,4 +1,4 @@
-//! Windows taskbar input-indicator mode icon (「解」/「英」) and native 14-item TSF right-click menu
+//! Windows taskbar input-indicator mode icon (「解」/「簡」/「英」) and native 17-item TSF right-click menu
 //! (`ITfLangBarItem` / `ITfLangBarItemButton` / `ITfSource` with `GUID_LBI_INPUTMODE`; WIN-W12 §§1–3).
 //!
 //! Pure logic (`may_register_langbar`, `MenuCmd`, `build_menu_spec`, cookie allocation, static labels)
@@ -19,9 +19,9 @@
 //!   (pixel cache holds bytes only, zero GDI handles at rest); `MenuGuard` / `HwndGuard` destroy transient popup
 //!   `HMENU` / `HWND` handles on every exit path; `LangBarButton` tracks `dll::OBJECTS`;
 //!   `detach()` breaks the back-reference to `TextService`, clears sinks, and drops cached pixels.
-//! - S11: Static compile-time labels only (except numeric `{M}.{m}.{p}` and the 7 fixed pack names).
+//! - S11: Static compile-time labels only (except numeric `{M}.{m}.{p}` and the 9 fixed pack names).
 
-use shanjie_win_proto::settings::{PACK_ACG, PACK_ASTRO, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
+use shanjie_win_proto::settings::{PACK_ACG, PACK_ACGMEME, PACK_ASTRO, PACK_BEAUTY, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_QUOTES};
 #[cfg(test)]
 use shanjie_win_proto::APP_CHAT_FORMAL;
 use shanjie_win_proto::{
@@ -108,6 +108,8 @@ pub enum MenuCmd {
     OpenClearLearning = 111,
     LayoutFlypy = 112,
     LayoutPinyin = 113,
+    ToggleSimplifiedOutput = 114,
+    ToggleFullWidth = 115,
 }
 
 impl MenuCmd {
@@ -130,25 +132,31 @@ impl MenuCmd {
             111 => Some(Self::OpenClearLearning),
             112 => Some(Self::LayoutFlypy),
             113 => Some(Self::LayoutPinyin),
+            114 => Some(Self::ToggleSimplifiedOutput),
+            115 => Some(Self::ToggleFullWidth),
             _ => None,
         }
     }
 
-    pub const fn to_proto_action(self) -> MenuAction {
+    /// Maps settings/launcher commands to `T_MENU_ACTION`; returns `None` for per-context
+    /// `ToggleFullWidth` which routes through `T_SET_FULL_WIDTH` outside `may_menu_action` (`SEC-04`).
+    pub const fn to_proto_action(self) -> Option<MenuAction> {
         match self {
-            Self::LayoutStandard => MenuAction::SetLayoutStandard,
-            Self::LayoutEten => MenuAction::SetLayoutEten,
-            Self::LayoutFlypy => MenuAction::SetLayoutFlypy,
-            Self::LayoutPinyin => MenuAction::SetLayoutPinyin,
-            Self::ToggleDemoteSensitive => MenuAction::ToggleDemoteSensitive,
-            Self::TogglePrediction => MenuAction::TogglePrediction,
-            Self::ToggleAbbreviation => MenuAction::ToggleAbbreviation,
-            Self::ToggleEnglish => MenuAction::ToggleEnglish,
-            Self::ToggleRerank => MenuAction::ToggleRerank,
-            Self::ToggleThisAppChat => MenuAction::ToggleThisAppChat,
-            Self::OpenUpdatePage => MenuAction::OpenUpdatePage,
-            Self::OpenSettings => MenuAction::OpenSettings,
-            Self::OpenClearLearning => MenuAction::OpenClearLearning,
+            Self::LayoutStandard => Some(MenuAction::SetLayoutStandard),
+            Self::LayoutEten => Some(MenuAction::SetLayoutEten),
+            Self::LayoutFlypy => Some(MenuAction::SetLayoutFlypy),
+            Self::LayoutPinyin => Some(MenuAction::SetLayoutPinyin),
+            Self::ToggleDemoteSensitive => Some(MenuAction::ToggleDemoteSensitive),
+            Self::TogglePrediction => Some(MenuAction::TogglePrediction),
+            Self::ToggleAbbreviation => Some(MenuAction::ToggleAbbreviation),
+            Self::ToggleEnglish => Some(MenuAction::ToggleEnglish),
+            Self::ToggleRerank => Some(MenuAction::ToggleRerank),
+            Self::ToggleThisAppChat => Some(MenuAction::ToggleThisAppChat),
+            Self::OpenUpdatePage => Some(MenuAction::OpenUpdatePage),
+            Self::OpenSettings => Some(MenuAction::OpenSettings),
+            Self::OpenClearLearning => Some(MenuAction::OpenClearLearning),
+            Self::ToggleSimplifiedOutput => Some(MenuAction::ToggleSimplifiedOutput),
+            Self::ToggleFullWidth => None,
         }
     }
 }
@@ -162,11 +170,12 @@ pub enum LearningPause {
     ThisApp,
 }
 
-/// Inputs for building the 14-item native TSF right-click menu (WIN-W12 §1.2).
+/// Inputs for building the native TSF right-click menu (WIN-W12 §1.2, WIN-S1-FW-CAPSHIFT-1).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MenuInputs {
     pub learning_pause: LearningPause,
     pub may_menu_action: bool,
+    pub full_width: bool,
     pub release_ids: bool,
     pub timing: bool,
     pub app_version: (u16, u16, u16),
@@ -185,17 +194,19 @@ pub enum MenuEntry {
     },
 }
 
-/// Fixed display order of the 8 word packs for Item 9 (WIN-W12 §1.2), matching macOS `Learning.swift`:
-/// `動漫與遊戲詞`, `經典台詞`, `資訊與 AI 詞`, `美妝與保養詞`, `迷因與實況用語`, `醫學與藥品詞`, `法律與法規詞`, `命理與占星詞`.
-pub const PACK_MENU_ORDER: [(u8, &str); 8] = [
-    (PACK_ACG as u8, "動漫與遊戲詞"),
-    (PACK_QUOTES as u8, "經典台詞"),
-    (PACK_IT as u8, "資訊與 AI 詞"),
-    (PACK_BEAUTY as u8, "美妝與保養詞"),
-    (PACK_MEME as u8, "迷因與實況用語"),
-    (PACK_MEDICAL as u8, "醫學與藥品詞"),
-    (PACK_LEGAL as u8, "法律與法規詞"),
-    (PACK_ASTRO as u8, "命理與占星詞"),
+/// Fixed display order of the 9 word packs for Item 9 (WIN-W12 §1.2), matching macOS `Learning.swift`:
+/// `動漫與遊戲詞`, `經典台詞`, `資訊與 AI 詞`, `美妝與保養詞`, `迷因與實況用語`, `醫學與藥品詞`, `法律與法規詞`, `命理與占星詞`, `動畫迷因台詞`.
+/// Menu ids are `ID_PACK_BASE + index` = `210..=218`, all outside `MenuCmd::from_id`.
+pub const PACK_MENU_ORDER: [(u32, &str); 9] = [
+    (PACK_ACG, "動漫與遊戲詞"),
+    (PACK_QUOTES, "經典台詞"),
+    (PACK_IT, "資訊與 AI 詞"),
+    (PACK_BEAUTY, "美妝與保養詞"),
+    (PACK_MEME, "迷因與實況用語"),
+    (PACK_MEDICAL, "醫學與藥品詞"),
+    (PACK_LEGAL, "法律與法規詞"),
+    (PACK_ASTRO, "命理與占星詞"),
+    (PACK_ACGMEME, "動畫迷因台詞"),
 ];
 
 /// Builds the exact ordered native TSF right-click menu entries from `ClientConfig` and `MenuInputs` (WIN-W12 §1.2).
@@ -251,6 +262,25 @@ pub fn build_menu_spec(cfg: &ClientConfig, inp: MenuInputs) -> Vec<MenuEntry> {
         checked: cfg.layout == 3,
         enabled: act,
     });
+
+    // 3d. 簡體中文輸出
+    items.push(MenuEntry::Item {
+        id: MenuCmd::ToggleSimplifiedOutput.id(),
+        label: "簡體中文輸出".to_owned(),
+        checked: cfg.simplified_output,
+        enabled: act,
+    });
+
+    // 3e. 全形（Shift+空白）: shown only under key_scheme == 1 && layout <= 1; stays enabled for
+    // AppContainer/Low-IL/restricted clients (`SEC-04`, routed via `T_SET_FULL_WIDTH`).
+    if cfg.key_scheme == 1 && cfg.layout <= 1 {
+        items.push(MenuEntry::Item {
+            id: MenuCmd::ToggleFullWidth.id(),
+            label: "全形（Shift+空白）".to_owned(),
+            checked: inp.full_width,
+            enabled: true,
+        });
+    }
 
     // 4. 避免把敏感字詞排在前面
     items.push(MenuEntry::Item {
@@ -340,7 +370,7 @@ pub fn build_menu_spec(cfg: &ClientConfig, inp: MenuInputs) -> Vec<MenuEntry> {
         });
     }
 
-    // 12. 善解輸入法設定…
+    // 12. 嘸界輸入法設定…
     items.push(MenuEntry::Item {
         id: MenuCmd::OpenSettings.id(),
         label: "嘸界輸入法設定…".to_owned(),
@@ -382,28 +412,44 @@ pub fn alloc_cookie(next: &mut u32, is_used: impl Fn(u32) -> bool) -> Option<u32
     None
 }
 
-/// Static mode glyph for taskbar icon and `GetText` (`"嘸"` Chinese / `"英"` English).
-pub const fn icon_glyph(ascii: bool) -> &'static str {
+/// Static mode glyph for taskbar icon and `GetText`:
+/// `"英"` (English, takes precedence), `"簡"` (Chinese + Simplified output), `"嘸"` (Traditional Chinese).
+pub const fn icon_glyph(ascii: bool, simplified: bool) -> &'static str {
     if ascii {
         "英"
+    } else if simplified {
+        "簡"
     } else {
         "嘸"
     }
 }
 
-/// Static tooltip text (compile-time literals only, WIN-W12 S11).
-pub const fn tooltip_text(ascii: bool) -> &'static str {
+/// Static tooltip text (compile-time literals only, WIN-W12 S11, WIN-S1-FW-CAPSHIFT-1).
+pub const fn tooltip_text(ascii: bool, simplified: bool, full_width: bool) -> &'static str {
     if cfg!(feature = "release-ids") {
-        if ascii {
-            "嘸界輸入法（英文）"
-        } else {
-            "嘸界輸入法（中文）"
+        match (ascii, simplified, full_width) {
+            (true, _, true) => "嘸界輸入法（英文・全形）",
+            (true, _, false) => "嘸界輸入法（英文）",
+            (false, true, true) => "嘸界輸入法（簡體中文・全形）",
+            (false, true, false) => "嘸界輸入法（簡體中文）",
+            (false, false, true) => "嘸界輸入法（中文・全形）",
+            (false, false, false) => "嘸界輸入法（中文）",
         }
-    } else if ascii {
-        "嘸界輸入法（開發版）（英文）"
     } else {
-        "嘸界輸入法（開發版）（中文）"
+        match (ascii, simplified, full_width) {
+            (true, _, true) => "嘸界輸入法（開發版）（英文・全形）",
+            (true, _, false) => "嘸界輸入法（開發版）（英文）",
+            (false, true, true) => "嘸界輸入法（開發版）（簡體中文・全形）",
+            (false, true, false) => "嘸界輸入法（開發版）（簡體中文）",
+            (false, false, true) => "嘸界輸入法（開發版）（中文・全形）",
+            (false, false, false) => "嘸界輸入法（開發版）（中文）",
+        }
     }
+}
+
+/// Cache key for the rendered taskbar icon pixel buffer: `(size, ascii, simplified, light_theme)`.
+pub const fn icon_cache_key(size: i32, ascii: bool, simplified: bool, light_theme: bool) -> (i32, bool, bool, bool) {
+    (size, ascii, simplified, light_theme)
 }
 
 /// Clamps a screen popup anchor point into the target monitor's work area (`rcWork`).
@@ -639,10 +685,10 @@ mod win_impl {
         unsafe { std::mem::transmute_copy(&[x, y]) }
     }
 
-    /// Renders the rounded-square 「解」/「英」 taskbar mode icon matching `scripts/make-icon.swift` proportions
+    /// Renders the rounded-square 「解」/「簡」/「英」 taskbar mode icon matching `scripts/make-icon.swift` proportions
     /// into a premultiplied BGRA byte buffer (`size * size * 4` bytes). All GDI/D2D resources are released
     /// strictly before returning.
-    fn render_icon_bgra(size: i32, ascii: bool, light_theme: bool) -> Option<Vec<u8>> {
+    fn render_icon_bgra(size: i32, ascii: bool, simplified: bool, light_theme: bool) -> Option<Vec<u8>> {
         let byte_len = (size as usize).checked_mul(size as usize)?.checked_mul(4)?;
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -715,7 +761,7 @@ mod win_impl {
                     .ok()?;
                 let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                let glyph_w: Vec<u16> = icon_glyph(ascii).encode_utf16().collect();
+                let glyph_w: Vec<u16> = icon_glyph(ascii, simplified).encode_utf16().collect();
                 let layout = dw.CreateTextLayout(&glyph_w, &format, s, s).ok()?;
 
                 let rounded = D2D1_ROUNDED_RECT {
@@ -947,11 +993,13 @@ mod win_impl {
         active: bool,
         detached: bool,
         ascii: bool,
+        simplified: bool,
+        full_width: bool,
         light_theme: bool,
         sinks: Vec<(u32, ITfLangBarItemSink)>,
         next_cookie: u32,
-        /// Pure heap byte cache `(size, ascii, light_theme) -> BGRA bytes` (holds ZERO GDI handles).
-        pixel_cache: Option<((i32, bool, bool), Vec<u8>)>,
+        /// Pure heap byte cache `(size, ascii, simplified, light_theme) -> BGRA bytes` (holds ZERO GDI handles).
+        pixel_cache: Option<((i32, bool, bool, bool), Vec<u8>)>,
     }
 
     static ATTEMPTED: AtomicBool = AtomicBool::new(false);
@@ -973,7 +1021,7 @@ mod win_impl {
     }
 
     impl LangBarButton {
-        pub fn new(svc: ComObject<TextService>, initial_ascii: bool) -> Self {
+        pub fn new(svc: ComObject<TextService>, initial_ascii: bool, initial_simplified: bool) -> Self {
             crate::dll::OBJECTS.fetch_add(1, Ordering::AcqRel);
             Self {
                 state: RefCell::new(LangBarState {
@@ -981,6 +1029,8 @@ mod win_impl {
                     active: true,
                     detached: false,
                     ascii: initial_ascii,
+                    simplified: initial_simplified,
+                    full_width: false,
                     light_theme: system_uses_light_theme(),
                     sinks: Vec::new(),
                     next_cookie: 1,
@@ -991,7 +1041,7 @@ mod win_impl {
         }
 
         #[cfg(test)]
-        pub(crate) fn new_standalone_for_test(initial_ascii: bool, light_theme: bool) -> Self {
+        pub(crate) fn new_standalone_for_test(initial_ascii: bool, initial_simplified: bool, light_theme: bool) -> Self {
             crate::dll::OBJECTS.fetch_add(1, Ordering::AcqRel);
             Self {
                 state: RefCell::new(LangBarState {
@@ -999,6 +1049,8 @@ mod win_impl {
                     active: true,
                     detached: false,
                     ascii: initial_ascii,
+                    simplified: initial_simplified,
+                    full_width: false,
                     light_theme,
                     sinks: Vec::new(),
                     next_cookie: 1,
@@ -1089,8 +1141,20 @@ mod win_impl {
             }
         }
 
-        /// Updates mode (`ascii`) and re-checks `SystemUsesLightTheme`; notifies TSF iff changed (zero borrow held across `OnUpdate`).
-        pub fn sync_state(&self, ascii: bool, force_notify: bool) {
+        /// Zero-syscall read of cached `simplified` state when active and not detached.
+        pub fn cached_simplified(&self) -> Option<bool> {
+            let st = self.state.try_borrow().ok()?;
+            (st.active && !st.detached).then_some(st.simplified)
+        }
+
+        /// Zero-syscall read of cached `full_width` state when active and not detached.
+        pub fn cached_full_width(&self) -> Option<bool> {
+            let st = self.state.try_borrow().ok()?;
+            (st.active && !st.detached).then_some(st.full_width)
+        }
+
+        /// Updates mode (`ascii`, `simplified`, `full_width`) and re-checks `SystemUsesLightTheme`; notifies TSF iff changed (zero borrow held across `OnUpdate`).
+        pub fn sync_state(&self, ascii: bool, simplified: bool, full_width: bool, force_notify: bool) {
             let light = system_uses_light_theme();
             let changed = {
                 let Ok(mut st) = self.state.try_borrow_mut() else {
@@ -1099,8 +1163,10 @@ mod win_impl {
                 if !st.active || st.detached {
                     return;
                 }
-                let diff = st.ascii != ascii || st.light_theme != light;
+                let diff = st.ascii != ascii || st.simplified != simplified || st.full_width != full_width || st.light_theme != light;
                 st.ascii = ascii;
+                st.simplified = simplified;
+                st.full_width = full_width;
                 st.light_theme = light;
                 diff
             };
@@ -1128,7 +1194,7 @@ mod win_impl {
             }
         }
 
-        /// Refreshes host config and builds the ordered 14-item menu spec with ZERO `RefCell` borrows held across pipe/COM calls (S8).
+        /// Refreshes host config and builds the ordered menu spec with ZERO `RefCell` borrows held across pipe/COM calls (S8).
         fn collect_menu_entries(&self) -> Vec<MenuEntry> {
             let svc = self.state.try_borrow().ok().and_then(|st| st.svc.clone());
             // Refresh host config (40 ms timeout, never trips key breaker; §1.2).
@@ -1137,11 +1203,13 @@ mod win_impl {
             }
             let cfg = client::config().or_else(client::last_config).unwrap_or_default();
             let learning_pause = svc.as_ref().map_or(LearningPause::None, |s| s.sample_learning_pause_for_menu());
+            let full_width = svc.as_ref().is_some_and(|s| s.current_full_width_for_menu());
             build_menu_spec(
                 &cfg,
                 MenuInputs {
                     learning_pause,
                     may_menu_action: client::may_menu_action(),
+                    full_width,
                     release_ids: cfg!(feature = "release-ids"),
                     timing: cfg!(feature = "timing"),
                     app_version: shanjie_win_proto::APP_VERSION.tuple(),
@@ -1149,7 +1217,7 @@ mod win_impl {
             )
         }
 
-        /// Shared command dispatcher for `InitMenu`/`OnMenuSelect` and `OnClick(TF_LBI_CLK_RIGHT)` (S2, S8).
+        /// Shared command dispatcher for `InitMenu`/`OnMenuSelect` and `OnClick(TF_LBI_CLK_RIGHT)` (S2, S8, SEC-04).
         fn dispatch_menu_cmd(&self, wid: u32) {
             if !self.is_live() {
                 return;
@@ -1158,13 +1226,25 @@ mod win_impl {
             let Some(cmd) = MenuCmd::from_id(wid) else {
                 return;
             };
+            // SEC-04: dispatch `ToggleFullWidth` BEFORE `may_menu_action()` so AppContainer/Low-IL/restricted
+            // clients can toggle per-context full-width while every `MenuAction` keeps WIN-W12 S2 intact.
+            if cmd == MenuCmd::ToggleFullWidth {
+                let svc = self.state.try_borrow().ok().and_then(|st| st.svc.clone());
+                if let Some(svc) = svc {
+                    svc.toggle_full_width_from_langbar();
+                }
+                return;
+            }
             // Client-side defense-in-depth token gate (host enforces S2 authoritatively).
             if !client::may_menu_action() {
                 return;
             }
+            let Some(action) = cmd.to_proto_action() else {
+                return;
+            };
             let svc = self.state.try_borrow().ok().and_then(|st| st.svc.clone());
             // Zero RefCell borrow held across 40 ms pipe round-trip (S8).
-            if client::menu_action(cmd.to_proto_action()).is_some() {
+            if client::menu_action(action).is_some() {
                 if let Some(svc) = svc {
                     svc.sync_langbar_icon(true);
                 } else {
@@ -1277,8 +1357,11 @@ mod win_impl {
                 if !self.is_live() {
                     return Err(Error::from_hresult(E_FAIL));
                 }
-                let ascii = self.state.try_borrow().map_err(|_| guard::fail())?.ascii;
-                Ok(BSTR::from(tooltip_text(ascii)))
+                let (ascii, simplified, full_width) = {
+                    let st = self.state.try_borrow().map_err(|_| guard::fail())?;
+                    (st.ascii, st.simplified, st.full_width)
+                };
+                Ok(BSTR::from(tooltip_text(ascii, simplified, full_width)))
             })
         }
     }
@@ -1360,20 +1443,20 @@ mod win_impl {
                 }
                 let size = icon_pixel_size();
                 let light = system_uses_light_theme();
-                let (ascii, cached_pixels) = {
+                let (ascii, simplified, cached_pixels) = {
                     let mut st = self.state.try_borrow_mut().map_err(|_| guard::fail())?;
                     st.light_theme = light;
-                    let key = (size, st.ascii, light);
+                    let key = icon_cache_key(size, st.ascii, st.simplified, light);
                     let hit = st.pixel_cache.as_ref().and_then(|(k, v)| (*k == key).then(|| v.clone()));
-                    (st.ascii, hit)
+                    (st.ascii, st.simplified, hit)
                 };
                 let pixels = match cached_pixels {
                     Some(p) => p,
                     None => {
-                        let rendered = render_icon_bgra(size, ascii, light).ok_or_else(guard::fail)?;
+                        let rendered = render_icon_bgra(size, ascii, simplified, light).ok_or_else(guard::fail)?;
                         if let Ok(mut st) = self.state.try_borrow_mut() {
                             if !st.detached {
-                                st.pixel_cache = Some(((size, ascii, light), rendered.clone()));
+                                st.pixel_cache = Some((icon_cache_key(size, ascii, simplified, light), rendered.clone()));
                             }
                         }
                         rendered
@@ -1388,8 +1471,11 @@ mod win_impl {
                 if !self.is_live() {
                     return Err(Error::from_hresult(E_FAIL));
                 }
-                let ascii = self.state.try_borrow().map_err(|_| guard::fail())?.ascii;
-                Ok(BSTR::from(icon_glyph(ascii)))
+                let (ascii, simplified) = {
+                    let st = self.state.try_borrow().map_err(|_| guard::fail())?;
+                    (st.ascii, st.simplified)
+                };
+                Ok(BSTR::from(icon_glyph(ascii, simplified)))
             })
         }
     }
@@ -1499,12 +1585,12 @@ mod win_impl {
         #[test]
         fn get_icon_1000_iterations_zero_gdi_leak() {
             let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, true));
+            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, false, true));
             let iface: ITfLangBarItemButton = btn.to_interface();
-            // Warm up D2D/DWrite once for BOTH Chinese ('解') and English ('英') so first-call
+            // Warm up D2D/DWrite once for Traditional ('解'), Simplified ('簡'), and English ('英') so first-call
             // lazy system/font-cache allocations don't skew the process-wide GR_GDIOBJECTS delta.
-            for ascii in [false, true] {
-                btn.sync_state(ascii, false);
+            for (ascii, simplified) in [(false, false), (false, true), (true, false)] {
+                btn.sync_state(ascii, simplified, false, false);
                 // SAFETY: live COM interface.
                 let warm = unsafe { iface.GetIcon() }.expect("warm GetIcon");
                 // SAFETY: caller-owned HICON.
@@ -1512,13 +1598,15 @@ mod win_impl {
                     assert!(DestroyIcon(warm).is_ok());
                 }
             }
-            btn.sync_state(false, false);
+            btn.sync_state(false, false, false, false);
 
             // SAFETY: current process pseudo-handle.
             let before = unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
             for i in 0..1000 {
-                if i == 500 {
-                    btn.sync_state(true, false);
+                if i == 333 {
+                    btn.sync_state(false, true, false, false);
+                } else if i == 666 {
+                    btn.sync_state(true, true, false, false);
                 }
                 // SAFETY: live COM interface.
                 let h = unsafe { iface.GetIcon() }.expect("GetIcon");
@@ -1531,9 +1619,9 @@ mod win_impl {
             // Also exercise fresh D2D/DirectWrite + GDI DC/DIBSection render cycles directly.
             let size = icon_pixel_size();
             let light = system_uses_light_theme();
-            for ascii in [false, true] {
+            for (ascii, simplified) in [(false, false), (false, true), (true, false)] {
                 for _ in 0..5 {
-                    assert!(render_icon_bgra(size, ascii, light).is_some());
+                    assert!(render_icon_bgra(size, ascii, simplified, light).is_some());
                 }
             }
             // SAFETY: current process pseudo-handle.
@@ -1546,7 +1634,7 @@ mod win_impl {
         #[test]
         fn synchronous_reentrant_on_update_never_panics() {
             let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, false));
+            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, false, false));
             let sink = ComObject::new(ReentrantSink {
                 btn: RefCell::new(Some(btn.clone())),
                 cookie: Cell::new(0),
@@ -1586,12 +1674,12 @@ mod win_impl {
             }
         }
 
-        /// Bug 4: `sync_state(..., force_notify = true)` notifies `TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS`
-        /// even when `ascii` and `light_theme` are unchanged (Excel post-Enter focus bounce recovery).
+        /// Bug 4 + WIN-SIMPLIFIED-UX: `sync_state(..., force_notify = true)` and `simplified` flips emit
+        /// `TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS`, updating `GetText`, `GetTooltipString`, and `cached_simplified`.
         #[test]
         fn sync_state_force_notify_emits_icon_tooltip_and_status_on_unchanged_ascii() {
             let light = system_uses_light_theme();
-            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, light));
+            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, false, light));
             let sink = ComObject::new(CaptureFlagsSink { flags: RefCell::new(Vec::new()) });
             let src: ITfSource = btn.to_interface();
             let unk: IUnknown = sink.to_interface::<ITfLangBarItemSink>().cast().unwrap();
@@ -1600,19 +1688,48 @@ mod win_impl {
             assert!(cookie != 0 && cookie != TF_INVALID_COOKIE);
 
             let want = TF_LBI_ICON | TF_LBI_TOOLTIP | TF_LBI_STATUS;
+            assert_eq!(btn.cached_simplified(), Some(false));
             // Unchanged state with force_notify = false emits nothing.
-            btn.sync_state(false, false);
+            btn.sync_state(false, false, false, false);
             assert!(sink.flags.borrow().is_empty(), "unchanged sync without force_notify must not fire");
 
             // Unchanged state with force_notify = true must still emit ICON | TOOLTIP | STATUS.
-            btn.sync_state(false, true);
+            btn.sync_state(false, false, false, true);
             assert_eq!(*sink.flags.borrow(), vec![want]);
 
-            // Changed ascii with force_notify = false emits the same full flag set.
-            btn.sync_state(true, false);
+            // Flipping simplified false -> true emits ICON | TOOLTIP | STATUS and updates GetText/GetTooltipString.
+            btn.sync_state(false, true, false, false);
             assert_eq!(*sink.flags.borrow(), vec![want, want]);
+            assert_eq!(btn.cached_simplified(), Some(true));
+            let item: ITfLangBarItem = btn.to_interface::<ITfLangBarItemButton>().into();
+            let button: ITfLangBarItemButton = btn.to_interface();
+            // SAFETY: live COM interfaces.
+            unsafe {
+                assert_eq!(button.GetText().unwrap().to_string(), "簡");
+                assert_eq!(item.GetTooltipString().unwrap().to_string(), tooltip_text(false, true, false));
+            }
+
+            // Flipping full_width false -> true updates tooltip while preserving icon glyph.
+            btn.sync_state(false, true, true, false);
+            assert_eq!(*sink.flags.borrow(), vec![want, want, want]);
+            // SAFETY: live COM interfaces.
+            unsafe {
+                assert_eq!(button.GetText().unwrap().to_string(), "簡");
+                assert_eq!(item.GetTooltipString().unwrap().to_string(), tooltip_text(false, true, true));
+            }
+
+            // Changed ascii with force_notify = false switches icon to "英" while preserving simplified = true and full_width = true.
+            btn.sync_state(true, true, true, false);
+            assert_eq!(*sink.flags.borrow(), vec![want, want, want, want]);
+            assert_eq!(btn.cached_simplified(), Some(true));
+            // SAFETY: live COM interfaces.
+            unsafe {
+                assert_eq!(button.GetText().unwrap().to_string(), "英");
+                assert_eq!(item.GetTooltipString().unwrap().to_string(), tooltip_text(true, true, true));
+            }
 
             btn.detach();
+            assert_eq!(btn.cached_simplified(), None, "detached button returns None from cached_simplified");
         }
 
         /// WIN-W12 S6, S8, S9 / §3.1: `dll::OBJECTS` tracks `LangBarButton` lifecycle, `GetInfo` uses identity GUIDs,
@@ -1620,7 +1737,7 @@ mod win_impl {
         #[test]
         fn objects_lifecycle_advise_cap_and_detached_rejection() {
             let obj_before = crate::dll::OBJECTS.load(Ordering::Acquire);
-            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, true));
+            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, false, true));
             assert_eq!(crate::dll::OBJECTS.load(Ordering::Acquire), obj_before + 1);
 
             // S9: GetInfo uses CLSID_SHANJIE + GUID_LBI_INPUTMODE + PROFILE_NAME.
@@ -1701,16 +1818,20 @@ mod win_impl {
                 learning_status_flags: LEARNING_STATUS_UNAVAILABLE,
                 demote_sensitive: true,
                 rerank: true,
-                loaded_packs_mask: 0xFF,
+                loaded_packs_mask: 0x1FF,
                 app_chat_state: APP_CHAT_CHAT,
                 update_avail: (2, 1, 0),
                 candidate_size: 0,
+                ctrl_punct: false,
+                space_behavior: 0,
+                simplified_output: true,
             };
             let entries = build_menu_spec(
                 &cfg,
                 MenuInputs {
                     learning_pause: LearningPause::SecureInput,
                     may_menu_action: true,
+                    full_width: true,
                     release_ids: true,
                     timing: false,
                     app_version: (1, 0, 0),
@@ -1763,7 +1884,7 @@ mod win_impl {
         /// WIN-W12 S8 / §1.2: re-entrant `OnClick(TF_LBI_CLK_RIGHT)` returns `Ok(())` immediately while `menu_open` is set.
         #[test]
         fn right_click_reentrancy_guard_returns_without_nesting() {
-            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, true));
+            let btn = ComObject::new(LangBarButton::new_standalone_for_test(false, false, true));
             btn.menu_open.set(true);
             let iface: ITfLangBarItemButton = btn.to_interface();
             // SAFETY: live COM interface; `menu_open` is set so no modal menu is entered.
@@ -1788,6 +1909,7 @@ mod tests {
         MenuInputs {
             learning_pause: LearningPause::None,
             may_menu_action: true,
+            full_width: false,
             release_ids: true,
             timing: false,
             app_version: (1, 0, 0),
@@ -1819,6 +1941,9 @@ mod tests {
             app_chat_state: APP_CHAT_FORMAL,
             update_avail: (0, 0, 0),
             candidate_size: 0,
+            ctrl_punct: false,
+            space_behavior: 0,
+            simplified_output: false,
         }
     }
 
@@ -1850,11 +1975,14 @@ mod tests {
             (111, MenuCmd::OpenClearLearning),
             (112, MenuCmd::LayoutFlypy),
             (113, MenuCmd::LayoutPinyin),
+            (114, MenuCmd::ToggleSimplifiedOutput),
+            (115, MenuCmd::ToggleFullWidth),
         ] {
             assert_eq!(MenuCmd::from_id(id), Some(expected));
             assert_eq!(expected.id(), id);
         }
-        for ignored in [0u32, 1, 100, 114, 201, 202, 203, 210, 214, 215, 216, 217, u32::MAX] {
+        assert!(MenuCmd::ToggleFullWidth.to_proto_action().is_none(), "SEC-04: ToggleFullWidth never maps to MenuAction");
+        for ignored in [0u32, 1, 100, 116, 201, 202, 203, 210, 214, 215, 216, 217, 218, u32::MAX] {
             assert_eq!(MenuCmd::from_id(ignored), None, "id {ignored} must be ignored");
         }
     }
@@ -1862,7 +1990,7 @@ mod tests {
     #[test]
     fn menu_spec_full_15_items_order_labels_packs_and_rules() {
         let mut cfg = base_cfg();
-        cfg.loaded_packs_mask = 0xFF; // all 8 packs loaded
+        cfg.loaded_packs_mask = 0x1FF; // all 9 packs loaded
         cfg.app_chat_state = APP_CHAT_CHAT;
         cfg.update_avail = (1, 2, 3);
         cfg.learning_status_flags = LEARNING_STATUS_UNAVAILABLE;
@@ -1887,6 +2015,8 @@ mod tests {
                 "倚天鍵盤",
                 "雙拼",
                 "漢語拼音",
+                "簡體中文輸出",
+                "全形（Shift+空白）",
                 "避免把敏感字詞排在前面",
                 "即時預測",
                 "可省略韻母",
@@ -1902,6 +2032,7 @@ mod tests {
                 "醫學與藥品詞",
                 "法律與法規詞",
                 "命理與占星詞",
+                "動畫迷因台詞",
                 "---",
                 "這個 App 用聊天設定",
                 "有新版本 1.2.3，按此更新…",
@@ -1913,6 +2044,7 @@ mod tests {
         assert!(entries.iter().any(|e| matches!(e, MenuEntry::Item { id: 215, label, checked: false, enabled: false } if label == "醫學與藥品詞")));
         assert!(entries.iter().any(|e| matches!(e, MenuEntry::Item { id: 216, label, checked: false, enabled: false } if label == "法律與法規詞")));
         assert!(entries.iter().any(|e| matches!(e, MenuEntry::Item { id: 217, label, checked: false, enabled: false } if label == "命理與占星詞")));
+        assert!(entries.iter().any(|e| matches!(e, MenuEntry::Item { id: 218, label, checked: false, enabled: false } if label == "動畫迷因台詞")));
     }
 
     #[test]
@@ -2015,15 +2147,39 @@ mod tests {
         c_forced_formal.profile_mode = 2;
         assert!(build_menu_spec(&c_forced_formal, inp).iter().any(|e| matches!(e, MenuEntry::Item { label, checked: false, enabled: false, .. } if label == "這個 App 用聊天設定")));
 
-        // S2: when may_menu_action == false (AppContainer / Low / Restricted), ALL toggle and launch items are disabled.
+        // S2 + SEC-04: when may_menu_action == false (AppContainer / Low / Restricted), EVERY settings/launch item
+        // is disabled, while ONLY `ToggleFullWidth` (limited to key_scheme == 1 && layout <= 1) stays enabled.
         let mut ac_inp = default_inputs();
         ac_inp.may_menu_action = false;
         let mut c_ac = base_cfg();
         c_ac.update_avail = (2, 0, 0);
         let ac_entries = build_menu_spec(&c_ac, ac_inp);
+        let mut saw_fw = false;
         for e in &ac_entries {
-            if let MenuEntry::Item { enabled, .. } = e {
-                assert!(!enabled, "every menu item must be disabled when !may_menu_action");
+            if let MenuEntry::Item { id, enabled, .. } = e {
+                if *id == MenuCmd::ToggleFullWidth.id() {
+                    assert!(*enabled, "SEC-04: ToggleFullWidth stays enabled when !may_menu_action on scheme 1 Zhuyin");
+                    saw_fw = true;
+                } else {
+                    assert!(!enabled, "every non-FullWidth menu item must be disabled when !may_menu_action");
+                }
+            }
+        }
+        assert!(saw_fw, "ToggleFullWidth shown on scheme 1 layout 0");
+        // Under key_scheme == 0 or layout ∈ {2, 3}, ToggleFullWidth is NOT shown and every item is disabled when !may_menu_action.
+        for (scheme, layout) in [(0u8, 0u8), (0, 1), (1, 2), (1, 3)] {
+            let mut c_no_fw = base_cfg();
+            c_no_fw.key_scheme = scheme;
+            c_no_fw.layout = layout;
+            let entries_no_fw = build_menu_spec(&c_no_fw, ac_inp);
+            assert!(
+                !entries_no_fw.iter().any(|e| matches!(e, MenuEntry::Item { id, .. } if *id == MenuCmd::ToggleFullWidth.id())),
+                "ToggleFullWidth hidden for scheme={scheme} layout={layout}"
+            );
+            for e in &entries_no_fw {
+                if let MenuEntry::Item { enabled, .. } = e {
+                    assert!(!enabled, "all items disabled when !may_menu_action for scheme={scheme} layout={layout}");
+                }
             }
         }
 
@@ -2042,8 +2198,8 @@ mod tests {
 
     #[test]
     fn icon_glyph_uses_wujie_character() {
-        assert_eq!(icon_glyph(false), "嘸");
-        assert_eq!(icon_glyph(true), "英");
+        assert_eq!(icon_glyph(false, false), "嘸");
+        assert_eq!(icon_glyph(true, false), "英");
     }
 
     #[test]
@@ -2094,5 +2250,105 @@ mod tests {
         let astro_entries = build_menu_spec(&cfg, default_inputs());
         assert!(astro_entries.iter().any(|e| matches!(e, MenuEntry::Item { id, .. } if *id == ID_HEADER_LOADED_PACKS)));
         assert!(astro_entries.iter().any(|e| matches!(e, MenuEntry::Item { id: 217, label, checked: false, enabled: false } if label == "命理與占星詞")));
+        assert_eq!(pack_labels(&astro_entries), vec!["命理與占星詞"], "0x80 lists only the astro pack");
+    }
+
+    fn pack_labels(entries: &[MenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { id, label, .. } if (ID_PACK_BASE..ID_PACK_BASE + PACK_MENU_ORDER.len() as u32).contains(id) => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// MEME9-S3: the ninth pack (bit 256) is listed with id 218; `0x100` lists only it and `0x1FF` lists all nine in order.
+    #[test]
+    fn menu_lists_acgmeme_bit_0x100_and_all_nine_packs_for_0x1ff() {
+        assert_eq!(PACK_MENU_ORDER.len(), 9);
+        assert_eq!(PACK_MENU_ORDER[8], (PACK_ACGMEME, "動畫迷因台詞"));
+        assert_eq!(PACK_MENU_ORDER.iter().fold(0u32, |m, &(bit, _)| m | bit), shanjie_win_proto::LOADED_PACKS_MAX_MASK);
+        let mut cfg = base_cfg();
+        cfg.loaded_packs_mask = 0x100;
+        let only = build_menu_spec(&cfg, default_inputs());
+        assert!(only.iter().any(|e| matches!(e, MenuEntry::Item { id, .. } if *id == ID_HEADER_LOADED_PACKS)));
+        assert!(only.iter().any(|e| matches!(e, MenuEntry::Item { id: 218, label, checked: false, enabled: false } if label == "動畫迷因台詞")));
+        assert_eq!(pack_labels(&only), vec!["動畫迷因台詞"], "0x100 lists only the acgmeme pack");
+        cfg.loaded_packs_mask = 0x1FF;
+        let all = build_menu_spec(&cfg, default_inputs());
+        let want: Vec<String> = PACK_MENU_ORDER.iter().map(|&(_, n)| n.to_owned()).collect();
+        assert_eq!(pack_labels(&all), want, "0x1FF lists all nine packs in order");
+    }
+
+    #[test]
+    fn simplified_output_menu_item_tracks_state_and_is_enabled_across_all_layouts() {
+        assert_eq!(MenuCmd::ToggleSimplifiedOutput.to_proto_action().map(|a| a as u8), Some(MenuAction::ToggleSimplifiedOutput as u8));
+        for layout in 0u8..=3 {
+            for simplified in [false, true] {
+                let mut cfg = base_cfg();
+                cfg.layout = layout;
+                cfg.simplified_output = simplified;
+                let entries = build_menu_spec(&cfg, default_inputs());
+                let pos = entries
+                    .iter()
+                    .position(|e| matches!(e, MenuEntry::Item { id: 114, label, checked, enabled: true } if label == "簡體中文輸出" && *checked == simplified))
+                    .expect("簡體中文輸出 item present and enabled");
+                let pinyin_pos = entries
+                    .iter()
+                    .position(|e| matches!(e, MenuEntry::Item { id: 113, .. }))
+                    .expect("漢語拼音 present");
+                let demote_pos = entries
+                    .iter()
+                    .position(|e| matches!(e, MenuEntry::Item { id: 103, .. }))
+                    .expect("避免把敏感字詞排在前面 present");
+                assert_eq!(pos, pinyin_pos + 1);
+                let expected_gap = if layout <= 1 { 2 } else { 1 };
+                assert_eq!(demote_pos, pos + expected_gap);
+            }
+        }
+    }
+
+    #[test]
+    fn icon_glyph_tooltip_and_cache_key_separate_traditional_simplified_english_and_full_width() {
+        // Glyph matrix: ascii always wins ("英"), else simplified -> "簡", traditional -> "嘸".
+        assert_eq!(icon_glyph(false, false), "嘸");
+        assert_eq!(icon_glyph(false, true), "簡");
+        assert_eq!(icon_glyph(true, false), "英");
+        assert_eq!(icon_glyph(true, true), "英");
+
+        // Tooltip matrix matches dev vs release-ids contract (both half-width and full-width).
+        if cfg!(feature = "release-ids") {
+            assert_eq!(tooltip_text(false, false, false), "嘸界輸入法（中文）");
+            assert_eq!(tooltip_text(false, false, true), "嘸界輸入法（中文・全形）");
+            assert_eq!(tooltip_text(false, true, false), "嘸界輸入法（簡體中文）");
+            assert_eq!(tooltip_text(false, true, true), "嘸界輸入法（簡體中文・全形）");
+            assert_eq!(tooltip_text(true, false, false), "嘸界輸入法（英文）");
+            assert_eq!(tooltip_text(true, false, true), "嘸界輸入法（英文・全形）");
+            assert_eq!(tooltip_text(true, true, false), "嘸界輸入法（英文）");
+            assert_eq!(tooltip_text(true, true, true), "嘸界輸入法（英文・全形）");
+        } else {
+            assert_eq!(tooltip_text(false, false, false), "嘸界輸入法（開發版）（中文）");
+            assert_eq!(tooltip_text(false, false, true), "嘸界輸入法（開發版）（中文・全形）");
+            assert_eq!(tooltip_text(false, true, false), "嘸界輸入法（開發版）（簡體中文）");
+            assert_eq!(tooltip_text(false, true, true), "嘸界輸入法（開發版）（簡體中文・全形）");
+            assert_eq!(tooltip_text(true, false, false), "嘸界輸入法（開發版）（英文）");
+            assert_eq!(tooltip_text(true, false, true), "嘸界輸入法（開發版）（英文・全形）");
+            assert_eq!(tooltip_text(true, true, false), "嘸界輸入法（開發版）（英文）");
+            assert_eq!(tooltip_text(true, true, true), "嘸界輸入法（開發版）（英文・全形）");
+        }
+
+        // 4-tuple pixel cache keys keep Traditional ('解'), Simplified ('簡'), English ('英'),
+        // themes, and DPI sizes strictly distinct.
+        let trad_light = icon_cache_key(24, false, false, true);
+        let simp_light = icon_cache_key(24, false, true, true);
+        let eng_light = icon_cache_key(24, true, false, true);
+        let simp_dark = icon_cache_key(24, false, true, false);
+        let simp_32 = icon_cache_key(32, false, true, true);
+        assert_ne!(trad_light, simp_light);
+        assert_ne!(trad_light, eng_light);
+        assert_ne!(simp_light, eng_light);
+        assert_ne!(simp_light, simp_dark);
+        assert_ne!(simp_light, simp_32);
     }
 }

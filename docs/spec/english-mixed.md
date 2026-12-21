@@ -36,7 +36,7 @@
 - **英文後預測**（§8）：模型已載入、預測列開，並且載入了英文前文表；沒有表時預測列與沒有這個功能的引擎逐項相同。
 - 游標不在組字區尾端時，回退與英文段照樣生效：英文段開在游標處，兩邊的字分開解碼（§4.7）。
 - 數字列的串開著時，鍵先進數字層（§7.4），不經過回退規則；英文段開著時，數字層不介入，數字鍵接在英文段後面。
-- **各平台帶哪些表**：Mac 與 Windows 的套件兩張表都帶（`digits.tsv` 與 §16.5 的 `english.tsv`）。iOS 不做中英混打：iOS 的注音鍵本身就是注音符號，沒有「這串鍵其實是英文」要判斷，要打英文就切英文鍵盤，和 iOS 內建注音相同。所以 iOS 的 bundle 不放 `english.tsv`（缺檔就是 §16 的比較不生效、什麼都不說），英文表在 iOS 上不建；iOS 照樣放 `digits.tsv`。這是 iOS App 的打包規則，由建 iOS App 專案的那一片照做。英文表也因此不放進映射檔：Mac、Windows 上它留在 heap（7.81 MiB，`docs/spec/lexicon-binary.md` §5）。
+- **各平台帶哪些表**：Mac、Windows 與 Linux 的套件帶 `digits.tsv`、`english.tsv` 與其預編譯排序二進位檔 `english-auto.sjea`（魔術字 `SJEA0001`，格式第 1 版，小端序，`MAX_FILE = 64 MiB`，標頭 464 B 含 `src_size`、`src_sha256`、`file_sha256`（`sha256_zeroed`）、`t`/`n`/`a`/`sum_l`/`l[0..=32]` 與 5 個 8 B 對齊無空隙段：`SEG_ARENA` 依排序後 `SEG_E` 再接排序後 `SEG_D` 寫入，`SEG_D` 24 B／筆、`SEG_E` 16 B／筆、`SEG_G3` 16 B／筆、`SEG_G2` 16 B／筆）。`english.tsv` 保留在套件中供載入時核對來源大小（`--engauto-bin` 與打包驗證腳本另核對 `src_sha256`）。只有資料目錄內 `english-auto.sjea` 完全不存在（`NotFound`）時才退回 `english.tsv` 文字載入（常駐 heap 6.28 MiB / 6,584,742 B：`arena` 1,944,166 B、`d` 1,219,344 B、`e` 3,200,000 B、`g3` 209,984 B、`g2` 11,248 B）；只要 `english-auto.sjea` 存在（含斷裂符號連結），損毀、雜湊或任一結構不變量失敗（含總 span 防護、`valid(w)`、`SEG_E` 單調不減與 `G2`/`G3` 前綴和），或 `english.tsv` 缺失／大小不符，一律回 `LoadFailed`（C ABI 碼 3），不退回文字載入。記憶體優先走 `TempMapped` 單開驗證並收集每 4 KiB 群首表後解除暫時映射、改由 `BlockFile` 隨需讀取（不留持久 mmap VMA，執行期截斷或 I/O 錯以 `block_cache::IO_PANIC_MSG` fail-closed）；速度優先走 `StagedMapped` 封存常駐映射（不經 `BlockCache`；載入後截斷可能 SIGBUS，比照 `docs/spec/lexicon-binary.md` §6）。`shanjie-eval engauto build --out <檔> [--lexicon <資料夾>]` 原子寫檔，三工具（`shanjie-eval --pred-row-dump`、`shanjie-replay`、`english-sim`）支援 `--engauto-bin` 並於 stderr 印 `english_auto: source=mmap|text|none`。iOS 不做中英混打：iOS 的 bundle 不放 `english.tsv` 亦不放 `english-auto.sjea`（缺檔就是 §16 的比較不生效、什麼都不說）；iOS 照樣放 `digits.tsv`。
 
 ## 2. 名詞
 
@@ -58,7 +58,7 @@
 ### 3.1 影子與按鍵紀錄
 
 - 第一個鍵開新音節、其餘鍵放進欄位時，`shadow_key[欄] = 鍵帽字元`，到達順序是目前影子裡最大順序加一；同一個鍵接在按鍵紀錄後面（已有 31 個鍵時不再記）。覆寫（「重複打同一個位置算英文」關著時取代那一欄）只換掉影子的那一欄，按鍵紀錄兩個鍵都留著：預設設定下打 `m e e t i n g`，影子是 `mig`，按鍵紀錄是 `meeting`。
-- Backspace 刪掉顯示順序最後一個符號時，那一欄的影子一起清掉，按鍵紀錄重設為影子的鍵（被覆寫掉的鍵一起忘掉：用 Backspace 改的人是在修注音）；`clear_pend` 清空三欄與按鍵紀錄。
+- Backspace 刪掉顯示順序最後一個符號時，那一欄的影子一起清掉，按鍵紀錄重設為影子的鍵（被覆寫掉的鍵一起忘掉：用 Backspace 改的人是在修注音）；畫面顯示原始按鍵時例外，見 §17；`clear_pend` 清空三欄與按鍵紀錄。
 - 影子與按鍵紀錄只在 `shadow_on` 成立時記；不成立時影子三欄一律 `None`、按鍵紀錄是空的。總開關在半個音節時打開（或可省略韻母在半個音節時關掉），影子會對齊目前欄位（每個符號取它的鍵帽），按鍵紀錄＝影子的鍵。
 - 音節完成、回退（內容移進英文段）、Esc 清掉未完成音節時，影子與按鍵紀錄一起清空。按鍵紀錄每一種設定方式都只留前 31 個鍵，所以回退的英文段（按鍵紀錄加觸發的鍵或聲調數字）不超過英文段的 32 個字元。除了這個上限，按鍵紀錄永遠包含影子裡的每一個鍵。
 - 開關關閉（`set_english(0)`）時影子與按鍵紀錄清掉，開著的英文段留成 token。
@@ -119,9 +119,10 @@
 | 空白鍵 | 結束英文段成為 token，空白被吃掉（再按一下才是空白單位，§5.4）。不切分。ASCII 狀態（`set_ascii(1)`）例外：結束英文段後空白照樣插入、保留到送出，不吃掉（與下文殼的提示一節一致） |
 | Backspace | 刪段的最後一個字元；刪光就關掉英文段（然後組字區重新整體解碼） |
 | Esc | 見 §4.5 |
-| 標點、Enter、Shift＋Enter、Tab、方向鍵、Home／End、Delete、其他 | 先結束英文段（成為 token），再照原本規則處理這個鍵；結束時若第 128 個單位使組字區整串送出，送出的文字放在這個鍵的輸出的 `commit`；Enter 遇到這種情況就到此為止 |
+| 無修飾鍵 ↓ | 先結束英文段成為 token。標準排列且被動預測列（`docs/spec/prediction.md` §3.5）非空時，開啟帶著該預測列的候選窗（預測項目 → 去重寫法清單 → 回退中文項，第 0 項反白，`key_scheme` 0／1／2 與 `candidate_forward` 皆適用，`docs/spec/prediction.md` §5）；預測列為空時照原本規則開寫法清單（與回退中文項）。達單位上限時：`key_scheme` 0／2 滿 128 單位整串送出不開空窗，`key_scheme` 1 滿 31 單位滾動送出前段後仍於尾端 token 開窗 |
+| 標點、Enter、Shift＋Enter、Tab、其他方向鍵（含帶修飾鍵 ↓）、Home／End、Delete、其他 | 先結束英文段（成為 token），再照原本規則處理這個鍵；結束時若第 128 個單位使組字區整串送出，送出的文字放在這個鍵的輸出的 `commit`；Enter 遇到這種情況就到此為止 |
 
-- 英文段開著時預測列不再一律清空：非英數狀態、全是字母的英文段，核心每打一個字母重算它的預測列（非回退開的純大寫字母先列中英混合詞，其餘與回退開的全字母段列以目前字母開頭的英文字，`docs/spec/prediction.md` §3.5），Tab 進的是它。沒有任何項目時（以及英數狀態的英文段、內容有數字或符號的英文段）沒有預測列，Tab 照舊先結束英文段。
+- 英文段開著時預測列不再一律清空：非英數狀態、全是字母的英文段，核心每打一個字母重算它的預測列（非回退開的純大寫字母先列中英混合詞，其餘與回退開的全字母段列以目前字母開頭的英文字，`docs/spec/prediction.md` §3.5），Tab 進的是它，標準排列下無修飾鍵 ↓ 亦會將這份預測列帶入候選窗（`docs/spec/prediction.md` §5）。沒有任何項目時（以及英數狀態的英文段、內容有數字或符號的英文段）沒有預測列，Tab 照舊先結束英文段，↓ 照舊只開寫法清單。
 - 空白鍵與聲調鍵在 Shift 開的英文段上，先看 §4.3 的「收尾鍵切分」；不成立才照上表。
 - **聲調提前**（T，同時成立才轉）：(1) 「快打時鍵序顛倒不當英文」開；(2) 這個英文段是 (c) 在聲調鍵開的、之後沒被改過：有還原點（§3.3），英文段最後一個字元是聲調鍵，英文段長度＝還原點的按鍵紀錄長度加 1（有覆寫的音節照樣成立：`a q 6 8`，ㄆ 蓋掉 ㄇ、ㄆˊ 不成字、再補 ㄚ，是「爬」）；(3) 還原點的這一欄是空的（這個鍵補的是聲調提前時還沒打的那一欄）；(4) 還原點的欄位加這個鍵的符號、再加那個聲調，是詞庫有的音節（`q 6 8`：ㄆ、ㄚ、ˊ＝ㄆㄚˊ「爬」）。只處理聲調鍵；空白鍵的 (c) 已經成 token（沒有還原點），不涵蓋。英文段多打了字或 Backspace 過，還原點就丟了，條件 (2) 不成立。還原時按鍵紀錄重設為還原點的影子的鍵加這一鍵（被覆寫掉的鍵忘掉，所以這個音節沒有 §6 的英文項）。
   - 代價：不按 Shift、打「字母＋聲調數字＋字母」，而且前兩個字元能成注音時，會變成中文（`a3o` 變「美」）。要英文用 Shift 開頭，或先按空白。量到的比例見 §14。
@@ -153,7 +154,7 @@
 - 短詞清單的兩項（§6）、數字串與寫法清單的選擇不經過寫法：它們不是英文段結束，清單的選擇是使用者自己挑的。
 - 英文本身不學；結束時若第 128 個單位使組字區整串送出，送出的文字放在觸發結束的那個鍵（或那次設定／選字呼叫）的輸出的 `commit`，不留到之後的輸出。
 - 由回退開的英文段結束時，token 帶它全部字元算出的中文項（§3.3），讀音照舊是 `_punct_` 加照打的文字。
-- 「中英混打」被關掉，或縮寫開啟時，開著的英文段留成 token（若是第 128 個單位則整串放進該次設定呼叫的快照的 `commit`）。
+- 「中英混打」被關掉，或縮寫開啟時，開著的英文段留成 token（若是第 128 個單位則整串放進該次設定呼叫的快照的 `commit`）；若此時開著帶著英文段預測列項目的候選窗，一併關窗並保留英文 token。
 
 ### 4.5 Esc 與 Backspace
 
@@ -191,6 +192,7 @@
 - 游標緊接在英文 token 後面、沒有未完成音節、沒有開著的窗時，↓ 開寫法清單：token 目前的文字在前（表換過的就是正式寫法），再接小寫、首字大寫、全大寫，去掉重複；不查標點替代表。選了就把 token 換成那一項。表只換全小寫與首字大寫的字，所以照打的那一種一定在清單裡。
 - token 帶中文項（§3.3：由回退開的英文段結束時，從它全部的字元算）時，清單最後多一項：詞庫對那個音節的第一個詞條（`Lexicon::entries` 的第一項）。選它：token 換成那個中文詞（照按鍵規則表（`docs/spec/keys-and-composition.md` §4.1）第 10 條插入、固定那個詞、不學）。
 - 短詞清單與覆寫過的音節的兩項（§6）是另一條路，只出現在剛完成的那個音節上。
+- 以上規則僅適用於「已結束的英文 token」（含按 Esc 關閉英文段候選窗後再按 ↓）：清單只列大小寫寫法（與 `zh`），絕不夾帶 `english-next.tsv` 的英文後中文預測。英文段仍開著、且被動預測列非空時按無修飾鍵 ↓ 則會把該預測列（混合詞與英文補完）列在寫法清單前面，見 §4.2 與 `docs/spec/prediction.md` §5。
 
 ### 5.3 Backspace 逐字母刪除
 
@@ -450,7 +452,7 @@
 
 - 驅動真的引擎，量「照順序打中文時回退誤觸的頻率」：`--rows FILE`（`前文|句子|讀音`）、`--p`（每個注音鍵的錯打機率，0＝無錯打）、`--repair overwrite|backspace`、`--seed`（預設 20261014）、`--repeat`（預設 5 個種子）、`--overwrite on|off`、`--key-order on|off`（預設 on）、`--reversal-guard on|off`（工具預設 off，好讓 `revert_b_*` 欄描述關著顛倒保護時的 (b)，與引擎和 App 的預設 on 不同）、`--digits [--lm FILE]`。輸出一行 TSV、不含任何內容文字：`rows_sha256 rows syllables keys typos` 加 `revert_a/b/c`、`split`、`english_final` 各 mean／max（每千音節、跨種子）；`--digits` 再接六欄（最後數字 token 數、瞬間顯示成數字的鍵數、因數字多按的 Backspace，各 mean／max），行尾再接 §16.8 的三欄（`--swap`／`--tone-early` 的那一欄在它們之前）。
 - 錯打模型固定：只對有鄰鍵的注音鍵（同一列左右各一，只留標準排列的注音鍵）以機率 `p` 錯打，一個或兩個鄰鍵均勻抽；聲調鍵、空白鍵、Backspace 與修正的鍵不錯打；修正 `overwrite` 在錯鍵與對鍵同欄時直接按對鍵一次、否則退回 `backspace`（按 Backspace 到欄位是預期的前綴再補打）。回退發生後模擬器照使用者會做的事復原（Esc 還原、再 Esc 清掉未完成音節，或 Space 直接成 token 時 Backspace 再 Esc），再把這個音節不含錯打地從頭重打；重打又回退則再計、再復原，`--retries`（預設 3）次後中止那一列。`--digits` 時 `backspace` 修正改看引擎實際的 preedit（使用者看得到 ㄅ ㄉ ㄓ 後面鄰鍵打錯而前面多出的數字，會多按一次 Backspace）。
-- `--words FILE --recall`：每個詞新引擎、逐字母、空白，印「成為英文 token」的詞數與分類（回退 (a)／(b)／(c)、沒有回退；兩個開關都關時，在空白鍵 (c) 回退的詞是打的整個詞，因為 token 取按鍵紀錄）與固定公開清單 `ok ls cd mv pr ai ui go cp cup npm gta6 rdr2 poe2 mp3 a4 i7 s7` 的 `probe` 行（token／中文／其他）。「成為英文 token」要畫面上是那個詞的寫法（§4.4；清單裡的 `google` 顯示成 `Google` 也算）。
+- `--words FILE --recall`：每個詞新引擎、逐字母、空白，印「成為英文 token」的詞數與分類（回退 (a)／(b)／(c)、沒有回退；兩個開關都關時，在空白鍵 (c) 回退的詞是打的整個詞，因為 token 取按鍵紀錄）與固定公開清單 `ok ls cd mv pr ai ui go cp cup npm gta6 rdr2 poe2 mp3 a4 i7 s7` 的 `probe` 行（token／中文／其他）。「成為英文 token」要畫面上是那個詞的寫法（§4.4；清單裡的 `google` 顯示成 `Google` 也算）。其中 `i7`（標準排列 `ㄛ˙`）於詞庫補齊台灣口語感嘆詞輕聲（`喔 ㄛ˙`、`哦 ㄛ˙`）後，與 `ai`、`ui`、`mp3` 同屬詞庫音節而改出中文「喔」（要輸入英文小寫 `i7` 請切英文模式，或在中文模式用 `Shift+I` `7` `Space` 出 `I7` 後按 `↓` 選 `i7`）。
 - 出貨前的檢查（照順序、不打錯）：所有集合與開關組合的 `revert_*`、`split`、`english_final` 全部為 0；數字的最後 token 在 `--p 0` 與 `--p 0.02 --repair backspace` 也是 0。用覆寫改錯的 `--p 0.02 --repair overwrite` 只報、不擋——那就是「重複打同一個位置算英文」的代價。
 - 測試：`cli/tests/english_sim.rs` 的固定種子數字（`fixed_seed_numbers`、`the_switches_take_on_or_off`、`reversal_guard_stops_trigger_b`、`recall_counts_the_classes_and_the_probes`、`digits_columns`、`digits_backspace_repair_reads_the_screen`、`a_row_that_keeps_reverting_is_stopped_and_the_run_goes_on`）；改錯打模型要同時改這些數字。
 - `--swap P`、`--tone-early P`（打字模式；量顛倒的音節鍵序用 `--digits --reversal-guard on`）：一個音節以機率 P 在兩個以上符號時內部相鄰兩鍵對調一次（`--swap`），否則以機率 P 在有聲調鍵、兩個以上符號時聲調鍵提前一位（`--tone-early`）；這樣的音節不套用上面的錯打與修正，鍵原樣送給引擎。輸出多最後一欄 `hurried_bad_mean`：這些音節打完後組字區最後一個單位不是該音節的，每千音節（跨種子的平均）；失敗後組字區丟掉，一次失敗不決定後面的音節。兩個選項都沒給時輸出和原來相同。測試 `hurried_syllables_column`。
@@ -566,7 +568,7 @@
 
 - 不查英文單字表：「注音不可能是使用者要的」這個判斷只看鍵序與詞庫，零成本、不挑詞；`gta6`、`rdr2`、`ok`、`ls` 含數字或只有兩個字母，本來就不在三個字母以上的字母詞表裡，而且詞表要打包並附授權。
 - 空白鍵不切分、聲調鍵才切分且要至少兩個符號：空白是最常見的英文結束，`feel`、`real`、`keep`、`final`、`email`、`model`、`social` 的最後兩鍵都是詞庫裡的一聲音節，空白若切，這些字全部斷成「英文加一個漢字」。單一符號不切，因為 ㄓˊ、ㄔ、ㄕˋ 都在詞庫裡，不設下限的話 `A12345 6` 會切成 `A1234`＋直。
-- 影子每欄一鍵、按鍵紀錄記整串，兩者並存：影子永遠和畫面欄位一致（Backspace 刪哪一欄、哪個鍵在哪一欄都問它）；變成英文時要的是使用者打的整串，只有影子時被覆寫掉的鍵拿不回來（預設設定下 `meeting ␣` 會成為 `mig`）。按鍵紀錄上限 31 個鍵，回退加上觸發的鍵剛好不超過英文段的 32 個字元。Backspace 把按鍵紀錄重設成影子的鍵：用 Backspace 改的人是在修注音，之前打錯的鍵不該再回到英文裡。
+- 影子每欄一鍵、按鍵紀錄記整串，兩者並存：影子永遠和畫面欄位一致（Backspace 刪哪一欄、哪個鍵在哪一欄都問它）；變成英文時要的是使用者打的整串，只有影子時被覆寫掉的鍵拿不回來（預設設定下 `meeting ␣` 會成為 `mig`）。按鍵紀錄上限 31 個鍵，回退加上觸發的鍵剛好不超過英文段的 32 個字元。畫面顯示注音時，Backspace 把按鍵紀錄重設成影子的鍵：用 Backspace 改的人是在修注音，之前打錯的鍵不該再回到英文裡。
 - Esc 用注音重播而不是存還原點：英文段是文字，再打字、Backspace 之後仍然能從它的字元算回注音，不必另存狀態；沒改過的英文段重播的結果就是回退當下的欄位。中文項同理，從 token 結束時的字元算。
 - 回退的文字取照打的順序（按鍵紀錄）而不是欄位順序：顛倒保護關著時 (b) 的英文段才會是使用者打的順序（`ls` 而不是 `sl`）。
 - (c) 在空白鍵只看總開關、在聲調鍵看「依按鍵順序判斷英文」：空白鍵上這個動作原本什麼都不做，所以零成本；聲調鍵上「我打錯了一個符號、按到聲調才發現」的人原本只要 Backspace，現在要 Esc 重打，與 (b) 是同一類代價。
@@ -606,7 +608,7 @@
   - 照欄位順序打、沒有覆寫的音節（`a i ␣`）；
   - 數字層完成的尾段（§7.4）、待歸鍵併回的音節（§7.4）、第一個鍵是數字字母表鍵的音節（由數字層放進欄位）；
   - 聲調提前 T 完成的音節（§4.2）、鄰鍵收下的音節（§3.4；詞庫沒有的音節輪不到這條規則）；
-  - 用 Backspace 改過的音節：Backspace 把按鍵紀錄重設成影子的鍵（§3.1），三個計數一起歸零；
+  - 用 Backspace 改過的音節：Backspace 把按鍵紀錄重設成影子的鍵（§3.1），三個計數一起歸零（畫面顯示原始按鍵時例外，見 §17）；
   - Esc 變回注音（§4.5）留下的未完成音節：使用者已經說了要注音，它的完成鍵不再比較（按鍵紀錄仍保留被覆寫的鍵，§6 的英文項照舊）；
   - 英文段或 Shift 段裡的鍵；中英混打關著、倚天排列、可省略韻母開著（`shadow_on` 不成立）。
 - **e（英文字串）**：按鍵紀錄（照打的鍵帽字元），聲調鍵完成時接上那個聲調數字，空白完成不接。e 必須符合 `[a-z][a-z0-9]{0,31}`，否則不比較（照舊中文）。
@@ -630,7 +632,7 @@
 
 - `lpZ ＝ S ＋ t(s, w*) − κ·n_ow − κ_dup·n_dup − κ_rev·n_rev`（照這個順序相減）。
   - s＝照現行規則完成的音節（三聲變調收下的音節是它的 Xˇ，口語讀音的輕聲音節是分數最高的那個替代讀音）；`S ＝ log10 Σ P(w | C)`，對讀音以 s 開頭的每個詞 w 求和，P(w | C) 是模型的機率（不是 λ 混合分數）：和數字列 `Scorer::lp_z_whole` 在「完成的音節、前面沒有數字」那一支是同一段程式（`digits::lp_z_words`，候選順序、逐項相加；它還要回傳 P 最大的詞，所以不用 §7.3 的拆法，`Scorer::lp_z` 在單一未完成單位的尾段用拆法，值和它只差加法的順序）。
-  - w*＝其中 P(w | C) 最大的詞（相同時取候選順序在前的）；t(s, w*) 是讀音項（`core/src/reading.rs` 的 `term`；讀音解碼關著時為 0）。
+  - w*＝其中 P(w | C) 最大的詞（相同時取候選順序在前的）；t(s, w*) 是讀音項，但讀的是 `core/src/reading.rs` 的 `term_for_auto`（讀音解碼關著時為 0）：和解碼器的 `term` 只差一處，底分讀音（`docs/spec/decoder.md` §5 的 `is_floor_pair`）讀多字詞估值的那一步把值夾在 −`AUTO_FLOOR_CAP`（1.5），之後的質量規則、免扣與變調、音節歸零（k 照載入時算好的）、`λ·max(·, −CAP)` 照原順序。理由：§16.4 的格點是在底分有 1.5 上限時選的，解碼器拿掉上限後比較仍讀原本的尺度。沒有這一步時，打反的 `o s 3`、`o s 4`（ㄋㄟˇ、ㄋㄟˋ，w* 是讀這兩個音時屬底分讀音的「那」或「哪」）會取英文 `os`。用 `--reading-table` 讀進的表（研究用）沒有底分資訊，兩者相同。
 - **規則**：`lpE > lpZ ＋ θ` 才取英文（嚴格大於；平手取注音）。
 - **取英文**，和回退 (c) 在同一個鍵的行為完全相同（§3.2、§3.3）：
   - 空白：英文段＝e，立刻結束成一個英文 token（空白被吃掉），token 帶中文項（§3.3：e 的注音重播就是 s），另記「自動判斷」標記給 Esc（§16.6）。第 128 個單位使組字區整串送出時不記標記。
@@ -646,7 +648,7 @@
 
 ### 16.5 英文表 `data/lexicon/english.tsv`
 
-- 可有可無：`Engine::new` 從資料夾讀它（和 `digits.tsv` 同一處），缺檔或格式不對時不回錯誤、這一節的規則不生效，每個鍵和沒有這條規則時逐位元相同。`share`／`new_shared` 帶著同一張表。App 內附這張表（`scripts/build-app.sh` 放進 `Resources/`；`scripts/check-app.sh` 要求它存在並和 `data/lexicon/english.tsv` 逐位元組相同，因為缺表時功能無聲消失）。
+- 可有可無（限文字回退時）：`Engine::new` 從資料夾讀它（和 `digits.tsv` 同一處）；當 `english-auto.sjea` 不存在而走文字回退時，缺檔或格式不對不回錯誤、這一節的規則不生效，每個鍵和沒有這條規則時逐位元相同。若資料夾內存在 `english-auto.sjea`（或由覆寫指定），則依 §1.2 規則走 fail-closed：缺少或尺寸／雜湊不符之 `english.tsv` 或損毀之 `.sjea` 一律使引擎載入失敗（`LoadFailed`）。`share`／`new_shared` 帶著同一張表。App 內附 `english.tsv` 與 `english-auto.sjea`（`scripts/build-app.sh` 放進 `Resources/`；`scripts/check-app.sh` 分別核對套件中的 `english.tsv` 與 `data/lexicon/english.tsv` 一致，以及套件中的 `english-auto.sjea` 與由 `data/lexicon/english.tsv` 重建的映像逐位元組相同，因為缺表時功能無聲消失）。
 - 格式：UTF-8、LF、`#` 開頭的檔頭行（工具版本、k、輸入與通語模型的雜湊）、其餘每行 tab 分欄、依位元組排序。列：`T N`（單位總數）、`N N(E)`（`E` 列的計數合計）、`A N`（被大小門檻剪掉的計數）、`D v N(v→E) N(v)`、`E e N(e)`（可有第四欄，只能是標記 `nopredict`：這個字不進英文補完（`docs/spec/prediction.md` §3.5），計數與判斷照舊）、`G xyz N`（字母三元組的詞型計數，字元是 `^`、`a–z`、`$`）、`L n N`（長度 n 的詞型數，5–32）。必須有 T、N > 0；數字只收十進位數字；`E` 的 e 要符合 §16.1 的字串規則且不重複；未知的列首字、重複的 `G` 列、範圍外的 `L` 都是格式錯誤（整張表不載入）。
 - **建置** `tools/build_english.py`（照 `tools/build_digits.py`）：讀通語的語料與權重（`docs/spec/models.md` §4.1：維基前 200,000 篇 ×1、口語池 ×5、g0v ×5、台灣公開論壇的推文 ×5 與內文 ×1），含保留集守門（有保留句的漢字段不計數、不當前文，同一句的英文也不計）。
   - **文件切分**（`tools/lib/english_tokens.py`，建表與探針共用）：每一篇文件（論壇的一篇文章含推文、維基的一個條目、g0v 的一則訊息、口語池的一句）以 `sha256(來源代號 + "\t" + 文件 id)` 的第一個位元組 mod 10 分桶；桶 0–7 建表，桶 8 是調參探針，桶 9 是確認探針。
@@ -688,7 +690,7 @@
 
 ### 16.9 測試
 
-- `core/tests/engine_auto_english.rs`（App 的建法加合成小表）：`the_worked_examples_and_their_counts`（§16.1 四個例子的計數；核心開關關著時是中文音節；沒有模型的引擎也回報同樣的判斷點；「依按鍵順序判斷英文」關著時 `l s` 不是判斷點）、`what_is_no_decision_point`、`the_scores_are_the_formula`（引擎做的比較逐位元等於表、模型的和與讀音項代進公式；讀音解碼關著時 t＝0）、`space_makes_the_token_and_esc_right_after_brings_the_syllable_back`（token 與中文項；Esc 後是音節 s、游標在後、↓ 最後兩項；組字區中間；不改狀態的鍵保留標記、其他鍵與設定函式清掉後 Esc 清空組字區）、`a_tone_key_opens_the_run`（英文段、Esc 是注音重播、空白成 token 帶中文項、聲調提前照常）、`the_switch_off_and_no_table_are_the_engine_before`（每鍵輸出相同）、`the_table_comes_with_the_data_folder`（資料夾的表、壞表不載入、`new_shared`）、`the_data_folder_decides_what_ships`、`scores_match_the_python_golden_bit_for_bit`（只在 Apple 平台：macOS 與 iOS 模擬器）。`core/src/english_auto.rs` 的單元測試：字串規則、`P(e | E)` 三種情形、壞表、平手取注音。
+- `core/tests/engine_auto_english.rs`（App 的建法加合成小表）：`the_worked_examples_and_their_counts`（§16.1 四個例子的計數；核心開關關著時是中文音節；沒有模型的引擎也回報同樣的判斷點；「依按鍵順序判斷英文」關著時 `l s` 不是判斷點）、`what_is_no_decision_point`、`the_scores_are_the_formula`（引擎做的比較逐位元等於表、模型的和與讀音項代進公式；讀音解碼關著時 t＝0）、`core/tests/engine_digits.rs` 的 `the_reversed_nei_stays_zhuyin`（出貨的表上 `o s 3`、`o s 4` 是「餒」「內」，`l s` 空白照舊是 `ls`）、`core/src/reading.rs` 的單元測試 `the_comparison_reads_floor_values_clipped_before_the_norm`（夾在音節歸零之前、非底分讀音兩者相同）、`space_makes_the_token_and_esc_right_after_brings_the_syllable_back`（token 與中文項；Esc 後是音節 s、游標在後、↓ 最後兩項；組字區中間；不改狀態的鍵保留標記、其他鍵與設定函式清掉後 Esc 清空組字區）、`a_tone_key_opens_the_run`（英文段、Esc 是注音重播、空白成 token 帶中文項、聲調提前照常）、`the_switch_off_and_no_table_are_the_engine_before`（每鍵輸出相同）、`the_table_comes_with_the_data_folder`（資料夾的表、壞表不載入、`new_shared`）、`the_data_folder_decides_what_ships`、`scores_match_the_python_golden_bit_for_bit`（只在 Apple 平台：macOS 與 iOS 模擬器）。`core/src/english_auto.rs` 的單元測試：字串規則、`P(e | E)` 三種情形、壞表、平手取注音。
 - `cli/tests/english_sim.rs`：`auto_english_columns`（固定種子，強迫格 θ＝−100 時 `auto_english` > 0、`--auto-english off` 為 0 而判斷點數相同、每個英文都被復原、帶常數的旗標與不帶逐位元組相同、壞旗標被拒絕）、`keys_probe_auto_english`、`the_main_mode_takes_the_options_and_changes_nothing`。
 - `core/src/ffi.rs` 與 `core/tests/c/abi_smoke.c`：`set_english_auto` 的回傳碼。
 - `make test-python`：`tools/test_build_english.py`（token 規則與排除、推文帳號、文件頻次、手算的列、桶的切分與三份輸出沒有交集、大小門檻與 `A`、排序與重現、補字（計數 1、合併與去重、Ngram 排序與截斷、通用排除清單、6,000,000 位元組上限、兩份清單的每個字都是 `E` 列且筆數不低於下限）、探針的抽樣與判斷點類別、英文第一名率、可行集合與平手規則）、`reference/proto/test_english_score.py`（常數與核心相同、公式手算、壞表、golden 檔就是腳本的輸出）。
@@ -708,8 +710,8 @@
 - 只在 `shadow_on`（中英混打開、標準排列、可省略韻母關）且有未完成音節的按鍵紀錄時生效。其他模式保留設定但仍顯示注音。既有英文段、數字串本身與候選的內容不變。
 - 原文取現有 `typed`，不增加按鍵紀錄或背景工作；例如 `s u` 顯示 `su`，內部仍是 ㄋㄧ，接 `3` 照既有規則完成 ㄋㄧˇ。同欄覆寫也保留在顯示中，直到完成、取消或刪除。
 - 數字層的未完成尾音同樣依此設定顯示原始鍵：`12345` 內部可能暫分成 `1234`＋ㄓ，畫面仍是 `12345`，Enter／Shift+Enter 與失焦送出 `12345`。↓ 仍可選原本的注音尾音候選；完成的音節依原判定轉中文字，例如 `504` 仍可完成 ㄓㄢˋ。關閉設定時沿用原顯示。
-- 只改 `shown()` 的未完成部分及相應 UTF-16 游標／作用詞範圍。中文或英文的判定、容錯、數字層、預測列、候選排序與學習照舊，不以原文取代解析輸入。切換設定只回傳快照，不取消重排／預測工作或清除短詞／自動判斷的還原標記。
+- 除了下方的 Backspace，只改 `shown()` 的未完成部分及相應 UTF-16 游標／作用詞範圍。中文或英文的判定、容錯、數字層、預測列、候選排序與學習照舊，不以原文取代解析輸入。切換設定只回傳快照，不取消重排／預測工作或清除短詞／自動判斷的還原標記。
 - Enter、Shift+Enter 與 `reset(Commit)` 送出畫面上的文字（`su` 尚未完成時送出 `su`，而非 ㄋㄧ）；`reset(CommitFinished)` 與丟棄仍照原規則。未完成原文本身不學習。
-- Backspace 仍按注音欄位刪除，並將按鍵紀錄重設為剩餘影子鍵（§3.1）；不是刪原文的最後一鍵。例如 `e k e` 顯示 `eke`，內部 ㄍㄜ，Backspace 後顯示 `e`（ㄍ）。Esc 仍取消未完成音節；由回退英文段按 Esc 明確還原的注音（`pend_plain`）顯示注音。
+- Backspace 在畫面顯示原始按鍵時（本節的顯示條件：設定開、`shadow_on`、不是 Esc 還原的注音 `pend_plain`、按鍵紀錄非空且未達上限）刪原文的最後一鍵：把按鍵紀錄去掉最後一個字元，再用注音重播（§2）重建未完成音節的三欄、影子、按鍵紀錄與 §16.1 的兩個計數（`pend_dup`、`pend_rev`），結果和只打剩下那些鍵逐項相同，之後的聲調鍵、空白與自動判斷照它判定。例如 `swift` 內部是 ㄔㄛ（同欄的鍵互相取代），Backspace 後顯示 `swif`、內部是 ㄑㄛ，再按依序是 `swi`、`sw`、`s`，最後清空；`e k e` 顯示 `eke`、內部 ㄍㄜ，Backspace 後顯示 `ek`（ㄍㄜ）。按鍵紀錄只有注音鍵，重播不會完成音節。重播不套用鄰鍵收下（§3.4），但鄰鍵只在完成音節時才看，未完成音節不受影響。按鍵習慣 1 暫存的聲調鍵仍先被 Backspace 清掉（下方）。畫面顯示注音時（設定關、Esc 還原的注音、按鍵紀錄到上限）照按鍵規則表第 11 條刪最後一個注音符號（§3.1）。Esc 仍取消未完成音節；由回退英文段按 Esc 明確還原的注音（`pend_plain`）顯示注音。
 - 按鍵紀錄長度達既有上限 `ENGLISH_RECORD_MAX`（31）時，可能已捨棄後續覆寫鍵，因此改回注音顯示與提交，避免送出截斷原文。Backspace 重設紀錄後可重新顯示原始鍵。按鍵習慣 1 暫存的聲調也顯示為原始聲調鍵。
-- 驗證：`core/tests/engine_raw_preedit.rs`（逐鍵顯示、完成、提交／丟棄、覆寫與刪除、Esc、句中 UTF-16、候選與關閉時等同性、排列／縮寫退讓、記錄上限），`core/src/ffi.rs` 與 C smoke test（設定回傳碼），macOS 的 `RawPreeditShellTests`（預設、持久化、擁有者即時更新、失焦與引擎重建），Windows 的 `windows/host/src/rerank_tests.rs`（熱重載、`unfinished_span` 傳遞、按鍵習慣 0/1 與縮寫／排列退讓）與 `windows/tip/src/poll.rs`（`single_syllable` 與瀏覽器首音節隱藏）。
+- 驗證：`core/tests/engine_raw_preedit.rs`（逐鍵顯示、完成、提交／丟棄、覆寫、Backspace 逐鍵刪原文（含句中）與顯示注音時照第 11 條、Esc、句中 UTF-16、候選與關閉時等同性、排列／縮寫退讓、記錄上限），`core/src/engine.rs` 的 `raw_backspace_tests`（Backspace 後三欄、影子、按鍵紀錄與 §16.1 兩個計數都和只打剩下的鍵逐項相同），`core/src/ffi.rs` 與 C smoke test（設定回傳碼），macOS 的 `RawPreeditShellTests`（預設、持久化、擁有者即時更新、失焦與引擎重建），Windows 的 `windows/host/src/rerank_tests.rs`（熱重載、`unfinished_span` 傳遞、按鍵習慣 0/1 與縮寫／排列退讓）與 `windows/tip/src/poll.rs`（`single_syllable` 與瀏覽器首音節隱藏）。

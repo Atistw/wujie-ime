@@ -64,6 +64,9 @@ check "true false false false false true true false" linux/fcitx5/src/bopomola.c
 check "true false false false false true true false" linux/fcitx5-client/include/bopomola_client.h
 # Linux fcitx5-client Rust source (not C header): linux-engine only.
 check "true false false false false true false false" linux/fcitx5-client/src/lib.rs
+# Linux packaging (deb/rpm/repo scripts & keyring): linux-engine + linux-settings-old + python (test_linux_release_workflow.py); skips Windows/macOS/core.
+check "true false false false false true false true" packaging/linux/install-test.sh
+check "true false false false false true false true" packaging/linux/bopomola-archive-keyring.asc
 # Windows crates shared with linux/engine & linux/fcitx5-client via path dep / #[path]: windows + windows-msi + linux-engine.
 check "true false false true true true false false" windows/proto/src/lib.rs
 check "true false false true true true false false" windows/host/src/engine.rs
@@ -71,6 +74,9 @@ check "true false false true true true false false" windows/tip/src/lib.rs
 # Windows-only crates & scripts (not read by Linux): windows + windows-msi only; no core/macOS/Linux/Python.
 check "true false false true true false false false" windows/settings/src/lib.rs
 check "true false false true true false false false" scripts/windows/build-msi.ps1
+# Windows signing scripts: also run python (tools/test_sign_windows_workflow.py checks them against release.yml).
+check "true false false true true false false true" scripts/windows/sign-windows.ps1
+check "true false false true true false false true" scripts/windows/test-sign-windows.ps1
 
 # Cross-surface union:
 check "true false true true true false false false" macos/Sources/ShanjieKit/Shell.swift windows/settings/src/lib.rs
@@ -102,6 +108,7 @@ check "true true true true true true false true" windows/tip/src/lib.rs data/lex
 check "$ALL" Cargo.lock
 check "$ALL" Cargo.toml
 check "$ALL" .github/workflows/ci.yml
+check "$ALL" .github/workflows/release.yml
 check "$ALL" scripts/build-app.sh
 check "$ALL" scripts/fetch-models.sh
 check "$ALL" LICENSES/x
@@ -119,6 +126,8 @@ check "$ALL" toolsfoo/a
 check "$ALL" datafoo/a
 check "$ALL" scripts/windowsx.sh
 check "$ALL" scripts/windows
+check "$ALL" packaging/linuxfoo/a
+check "$ALL" packaging/other/a
 # linux/fcitx5x/ does not match linux/fcitx5/*, falls into linux/* (no linux_fcitx5_old).
 check "true false false false false true false false" linux/fcitx5x/a
 

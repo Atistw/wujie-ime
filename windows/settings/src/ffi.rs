@@ -98,6 +98,9 @@ fn write_settings_fields(o: &mut ObjWriter<'_>, s: &Settings, shuangpin_custom: 
     o.kv_bool("liu_mode", s.liu_mode);
     o.kv_u8("layout", s.layout);
     o.kv_u8("punct_layout", s.punct_layout);
+    o.kv_bool("ctrl_punct", s.ctrl_punct);
+    o.kv_u8("space_behavior", s.space_behavior);
+    o.kv_bool("shift_enter_commit_only", s.shift_enter_commit_only);
     o.kv_bool("half_punct", s.half_punct);
     o.kv_u32("half_punct_mask", s.half_punct_mask);
     o.kv_u32("half_punct_default_mask", HALF_PUNCT_DEFAULT_MASK);
@@ -122,6 +125,7 @@ fn write_settings_fields(o: &mut ObjWriter<'_>, s: &Settings, shuangpin_custom: 
     o.kv_bool("shift_toggle", s.shift_toggle);
     o.kv_u8("shift_side", s.shift_side);
     o.kv_bool("cjk_spacing", s.cjk_spacing);
+    o.kv_bool("simplified_output", s.simplified_output);
     o.kv_bool("demote_sensitive", s.demote_sensitive);
     o.kv_bool("rerank", s.rerank);
     o.kv_u8("rerank_level", s.rerank_level);
@@ -133,6 +137,7 @@ fn write_settings_fields(o: &mut ObjWriter<'_>, s: &Settings, shuangpin_custom: 
     o.kv_bool("pack_medical", s.pack_medical);
     o.kv_bool("pack_legal", s.pack_legal);
     o.kv_bool("pack_astro", s.pack_astro);
+    o.kv_bool("pack_acgmeme", s.pack_acgmeme);
     o.kv_u32("fuzzy_flags", s.fuzzy_flags);
     o.kv_bool("tone3_sandhi", s.tone3_sandhi);
     o.kv_bool("candidate_vertical", s.candidate_vertical);
@@ -142,6 +147,8 @@ fn write_settings_fields(o: &mut ObjWriter<'_>, s: &Settings, shuangpin_custom: 
     o.kv_u8("shuangpin_scheme", s.shuangpin_scheme);
     o.kv_bool("shuangpin_custom_installed", shuangpin_custom.is_some());
     o.kv_opt_str("shuangpin_custom_name", shuangpin_custom.flatten());
+    // MEM-MODE-SWITCH-1: 0 memory first / 1 speed first.
+    o.kv_u8("asset_mode", s.asset_mode);
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -846,10 +853,11 @@ pub extern "C" fn sj_settings_reset_shuangpin_scheme() -> i32 {
 mod tests {
     use super::*;
     use shanjie_win_proto::settings::{
-        VAL_ABBREVIATION, VAL_BROWSER_FIRST_SYLLABLE, VAL_CANDIDATE_FORWARD, VAL_CANDIDATE_SIZE, VAL_CANDIDATE_VERTICAL, VAL_CJK_SPACING, VAL_DEMOTE_SENSITIVE, VAL_DIAG_LOG, VAL_ENGLISH,
-        VAL_ENGLISH_KEY_ORDER, VAL_ENGLISH_OVERWRITE, VAL_ENGLISH_RAW_PREEDIT, VAL_ENGLISH_REVERSAL_GUARD, VAL_FUZZY_FLAGS, VAL_HALF_PUNCT, VAL_HALF_PUNCT_MASK, VAL_KEY_SCHEME, VAL_LAYOUT, VAL_LIU_MODE, VAL_PACK_ACG, VAL_PACK_BEAUTY,
-        VAL_PACK_IT, VAL_PACK_LEGAL, VAL_PACK_MEDICAL, VAL_PACK_MEME, VAL_PACK_QUOTES, VAL_PACK_ASTRO, VAL_PREDICTION, VAL_PROFILE_MODE, VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_SHIFT_SIDE, VAL_SHIFT_TOGGLE, VAL_TONE3_SANDHI,
-        VAL_SHUANGPIN_CUSTOM_GEN, VAL_SHUANGPIN_CUSTOM_NAME, VAL_SHUANGPIN_SCHEME,
+        VAL_ABBREVIATION, VAL_BROWSER_FIRST_SYLLABLE, VAL_CANDIDATE_FORWARD, VAL_CANDIDATE_SIZE, VAL_CANDIDATE_VERTICAL, VAL_CJK_SPACING, VAL_CTRL_PUNCT, VAL_DEMOTE_SENSITIVE, VAL_DIAG_LOG,
+        VAL_ENGLISH, VAL_ENGLISH_KEY_ORDER, VAL_ENGLISH_OVERWRITE, VAL_ENGLISH_RAW_PREEDIT, VAL_ENGLISH_REVERSAL_GUARD, VAL_FUZZY_FLAGS, VAL_HALF_PUNCT, VAL_HALF_PUNCT_MASK, VAL_KEY_SCHEME, VAL_LIU_MODE,
+        VAL_LAYOUT, VAL_PACK_ACG, VAL_PACK_ACGMEME, VAL_PACK_ASTRO, VAL_PACK_BEAUTY, VAL_PACK_IT, VAL_PACK_LEGAL, VAL_PACK_MEDICAL, VAL_PACK_MEME, VAL_PACK_QUOTES, VAL_PREDICTION, VAL_PROFILE_MODE,
+        VAL_PUNCT_LAYOUT, VAL_RERANK, VAL_RERANK_LEVEL, VAL_SHIFT_ENTER_COMMIT_ONLY, VAL_SHIFT_SIDE, VAL_SHIFT_TOGGLE, VAL_SHUANGPIN_CUSTOM_GEN, VAL_SHUANGPIN_CUSTOM_NAME, VAL_SHUANGPIN_SCHEME, VAL_SIMPLIFIED_OUTPUT,
+        VAL_SPACE_BEHAVIOR, VAL_TONE3_SANDHI, VAL_ASSET_MODE,
     };
 
     #[test]
@@ -883,12 +891,12 @@ mod tests {
         let running = vec!["notepad.exe".to_owned(), "wt.exe".to_owned()];
 
         let json = build_state_json(&s, None, &upd, host_cfg, false, Some("2026-10-22"), &models, &running, "alt_shift");
-        assert!(json.contains(r#""key_scheme":1,"liu_mode":false,"layout":0,"punct_layout":0"#));
+        assert!(json.contains(r#""key_scheme":1,"liu_mode":false,"layout":0,"punct_layout":0,"ctrl_punct":false,"space_behavior":0,"shift_enter_commit_only":false"#));
         assert!(json.contains(r#""half_punct_default_mask":6330879"#));
         assert!(json.contains(r#""app_profiles":[{"name":"code.exe","mode":1},{"name":"notepad.exe","mode":0}]"#));
         assert!(json.contains(r#""candidate_forward":false,"prediction":true"#));
-        assert!(json.contains(r#""english_overwrite":false,"english_raw_preedit":false,"shift_toggle":true,"shift_side":1,"cjk_spacing":false"#));
-        assert!(json.contains(r#""pack_beauty":true,"pack_medical":false,"pack_legal":false,"pack_astro":false"#));
+        assert!(json.contains(r#""english_overwrite":false,"english_raw_preedit":false,"shift_toggle":true,"shift_side":1,"cjk_spacing":false,"simplified_output":false"#));
+        assert!(json.contains(r#""pack_beauty":true,"pack_medical":false,"pack_legal":false,"pack_astro":false,"pack_acgmeme":false"#));
         assert!(json.contains(r#""win_shift_hotkey_mode":"alt_shift""#));
         assert!(json.contains(r#""status":"available","available_version":[1,2,3],"status_text":"更新狀態：有新版本可用（1.2.3）。""#));
         assert!(json.contains(r#""connected":true,"learning_status_flags":0"#));
@@ -901,7 +909,9 @@ mod tests {
         assert!(json.contains(r#"{"bit":15,"label":"|（Shift+\\ ｜）","group":0}"#));
         assert!(json.contains(r#"{"bit":9,"label":"(（Shift+9 （）","group":1}"#));
         assert!(json.contains(r#"{"bit":25,"label":"\\（、／＼）","group":1}"#));
-        assert!(json.contains(r#"{"bit":18,"label":"<（Shift+, ，）","group":2}"#));
+        assert!(json.contains(r#"{"bit":17,"label":"\"（Shift+' “／；／＂）","group":1}"#));
+        assert!(json.contains(r#"{"bit":18,"label":"<（Shift+, ，／《）","group":2}"#));
+        assert!(json.contains(r#"{"bit":19,"label":">（Shift+. 。／》）","group":2}"#));
         assert!(json.contains(r#"{"bit":16,"label":":（Shift+; ：）","group":2}"#));
 
         // Check external, running_apps, update, diag_preview JSON helpers too
@@ -921,17 +931,23 @@ mod tests {
 
         let mut s_fwd = Settings::default();
         assert!(s_fwd.shift_toggle);
+        s_fwd.ctrl_punct = true;
+        s_fwd.space_behavior = 1;
+        s_fwd.shift_enter_commit_only = true;
         s_fwd.candidate_forward = true;
         s_fwd.candidate_size = 2;
         let json_fwd = build_state_json(&s_fwd, None, &upd, host_cfg, false, None, &models, &running, "none");
+        assert!(json_fwd.contains(r#""ctrl_punct":true,"space_behavior":1,"shift_enter_commit_only":true"#));
         assert!(json_fwd.contains(r#""candidate_forward":true,"prediction":true"#));
         assert!(json_fwd.contains(r#""candidate_vertical":true,"candidate_size":2,"diag_log":true"#));
         assert!(json_fwd.contains(r#""shift_toggle":true,"shift_side":0"#));
 
         let mut s_shift_off = Settings::default();
         s_shift_off.shift_toggle = false;
+        s_shift_off.simplified_output = true;
         let json_off = build_state_json(&s_shift_off, None, &upd, host_cfg, false, None, &models, &running, "none");
         assert!(json_off.contains(r#""shift_toggle":false,"shift_side":0"#));
+        assert!(json_off.contains(r#""simplified_output":true"#));
 
         // SHUANGPIN-SCHEME-2: scheme, presence and name (only with a stored file; JSON-escaped).
         assert!(json.contains(r#""diag_log":true,"shuangpin_scheme":0,"shuangpin_custom_installed":false,"shuangpin_custom_name":null"#));
@@ -956,12 +972,15 @@ mod tests {
     }
 
     #[test]
-    fn dword_allowlist_accepts_settings_keys_and_rejects_unknown_or_update_keys() {
-        let all = [
+    fn dword_allowlist_accepts_all_42_settings_keys_and_rejects_unknown_or_update_keys() {
+        let all_42 = [
             VAL_KEY_SCHEME,
             VAL_LIU_MODE,
             VAL_LAYOUT,
             VAL_PUNCT_LAYOUT,
+            VAL_CTRL_PUNCT,
+            VAL_SPACE_BEHAVIOR,
+            VAL_SHIFT_ENTER_COMMIT_ONLY,
             VAL_HALF_PUNCT,
             VAL_HALF_PUNCT_MASK,
             VAL_PROFILE_MODE,
@@ -977,6 +996,7 @@ mod tests {
             VAL_SHIFT_TOGGLE,
             VAL_SHIFT_SIDE,
             VAL_CJK_SPACING,
+            VAL_SIMPLIFIED_OUTPUT,
             VAL_DEMOTE_SENSITIVE,
             VAL_RERANK,
             VAL_RERANK_LEVEL,
@@ -988,17 +1008,33 @@ mod tests {
             VAL_PACK_MEDICAL,
             VAL_PACK_LEGAL,
             VAL_PACK_ASTRO,
+            VAL_PACK_ACGMEME,
             VAL_FUZZY_FLAGS,
             VAL_TONE3_SANDHI,
             VAL_CANDIDATE_VERTICAL,
             VAL_CANDIDATE_SIZE,
             VAL_DIAG_LOG,
             VAL_SHUANGPIN_SCHEME,
+            VAL_ASSET_MODE,
         ];
-        assert_eq!(all.len(), 36);
-        for key in all {
+        assert_eq!(all_42.len(), 42);
+        for key in all_42 {
             assert!(helpers::validate_settings_dword(key, 1).is_some(), "{key} must be allowlisted");
         }
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_ENTER_COMMIT_ONLY, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_ENTER_COMMIT_ONLY, 1), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_SHIFT_ENTER_COMMIT_ONLY, 42), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_SIMPLIFIED_OUTPUT, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_SIMPLIFIED_OUTPUT, 1), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_SIMPLIFIED_OUTPUT, 42), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_CTRL_PUNCT, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_CTRL_PUNCT, 1), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_CTRL_PUNCT, 42), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_SPACE_BEHAVIOR, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_SPACE_BEHAVIOR, 1), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_SPACE_BEHAVIOR, 2), Some(2));
+        assert_eq!(helpers::validate_settings_dword(VAL_SPACE_BEHAVIOR, 3), Some(2));
+        assert_eq!(helpers::validate_settings_dword(VAL_SPACE_BEHAVIOR, 99), Some(2));
         assert_eq!(helpers::validate_settings_dword(VAL_PACK_MEDICAL, 0), Some(0));
         assert_eq!(helpers::validate_settings_dword(VAL_PACK_MEDICAL, 1), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_PACK_MEDICAL, 42), Some(1));
@@ -1008,6 +1044,9 @@ mod tests {
         assert_eq!(helpers::validate_settings_dword(VAL_PACK_ASTRO, 0), Some(0));
         assert_eq!(helpers::validate_settings_dword(VAL_PACK_ASTRO, 1), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_PACK_ASTRO, 42), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_PACK_ACGMEME, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_PACK_ACGMEME, 1), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_PACK_ACGMEME, 42), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_ENGLISH_RAW_PREEDIT, 0), Some(0));
         assert_eq!(helpers::validate_settings_dword(VAL_ENGLISH_RAW_PREEDIT, 1), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_ENGLISH_RAW_PREEDIT, 42), Some(1));
@@ -1018,7 +1057,14 @@ mod tests {
         assert_eq!(helpers::validate_settings_dword(VAL_CANDIDATE_FORWARD, 0), Some(0));
         assert_eq!(helpers::validate_settings_dword(VAL_CANDIDATE_FORWARD, 1), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_CANDIDATE_FORWARD, 42), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_KEY_SCHEME, 2), Some(1));
         assert_eq!(helpers::validate_settings_dword(VAL_KEY_SCHEME, 99), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_PUNCT_LAYOUT, 0), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_PUNCT_LAYOUT, 1), Some(1));
+        assert_eq!(helpers::validate_settings_dword(VAL_PUNCT_LAYOUT, 2), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_PUNCT_LAYOUT, 3), Some(3));
+        assert_eq!(helpers::validate_settings_dword(VAL_PUNCT_LAYOUT, 4), Some(0));
+        assert_eq!(helpers::validate_settings_dword(VAL_PUNCT_LAYOUT, u32::MAX), Some(0));
         assert_eq!(helpers::validate_settings_dword(VAL_LAYOUT, 2), Some(2));
         assert_eq!(helpers::validate_settings_dword(VAL_LAYOUT, 3), Some(3));
         assert_eq!(helpers::validate_settings_dword(VAL_LAYOUT, 99), Some(3));

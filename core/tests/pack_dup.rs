@@ -1,7 +1,7 @@
 //! PACK-DUP (docs/spec/lexicon-and-packs.md §1.1): two enabled packs whose files share a (reading, word) build; the pack read first keeps its
 //! row (`PACK_OOV` first, then `PACK_FILES` order) and the later row is dropped from the pack text before the layer is built.
 
-use core::engine::{load_lexicon_packs_detailed, read_packs_detailed, read_packs_split, PACK_ACG, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_MEDICAL, PACK_MEME, PACK_OOV};
+use core::engine::{load_lexicon_packs_detailed, read_packs_detailed, read_packs_split, PACK_ACG, PACK_ACGMEME, PACK_ALL, PACK_ASTRO, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_MEDICAL, PACK_MEME, PACK_OOV};
 use core::{Error, Lexicon};
 use std::path::{Path, PathBuf};
 
@@ -74,7 +74,7 @@ fn the_pack_read_first_keeps_a_shared_row() {
         let got = core_lex().with_layer(&text).unwrap();
         let want = core_lex().with_layer("ㄆㄧㄚ\t啪\t-5\tit\nㄆㄧㄚ-ㄆㄧㄚ\t啪啪\t-6\tmeme\n").unwrap();
         assert_eq!(got.entries(&key), want.entries(&key));
-        assert_eq!(got.entries(&key), vec![("啪", -5.0)], "the earlier pack's score");
+        assert_eq!(got.entries(&key).into_iter().map(|(w, s)| (w.into_string(), s)).collect::<Vec<_>>(), vec![("啪".to_string(), -5.0)], "the earlier pack's score");
         assert_eq!(got.word_info("啪").map(|x| x.1), want.word_info("啪").map(|x| x.1));
     }
 }
@@ -90,7 +90,7 @@ fn the_oov_pack_keeps_its_row_and_its_prefix() {
     assert_eq!(&text[..oov_len], read_packs_detailed(&p.0, mask & PACK_OOV).unwrap(), "the prefix is what the anime pack alone reads");
     assert_eq!(&text[..oov_len], acg);
     let lex = core_lex().with_layer_exempt(&text, oov_len).unwrap();
-    assert_eq!(lex.entries(&["ㄆㄧㄚ".to_string()]), vec![("啪", -7.0)]);
+    assert_eq!(lex.entries(&["ㄆㄧㄚ".to_string()]).into_iter().map(|(w, s)| (w.into_string(), s)).collect::<Vec<_>>(), vec![("啪".to_string(), -7.0)]);
 }
 
 /// (d) Kept for the layer to refuse: a repeat inside the later file (even though the earlier file has the row too), a repeat of a core row, and a
@@ -121,17 +121,17 @@ fn repeats_inside_a_file_core_repeats_and_colloquial_rows_still_fail() {
     assert_eq!(core_lex().with_layer(&text).err(), Some(Error::OverlayDuplicate { word_len: 1 }), "an earlier manual row joined with LF in the same partition");
     let p = Packs::new("d8", &[("it-add.tsv", "ㄆㄧㄚ\t啪\t-5\tit\n"), ("meme-add.tsv", "ㄆㄧㄚ\t啪\t-4\tmanual\r")]);
     let (text, _) = read_packs_split(&p.0, PACK_IT | PACK_MEME).unwrap();
-    assert_eq!(core_lex().with_layer(&text).unwrap().entries(&["ㄆㄧㄚ".to_string()]), vec![("啪", -5.0)], "last-file EOF bare manual\\r is an ordinary tag and drops");
+    assert_eq!(core_lex().with_layer(&text).unwrap().entries(&["ㄆㄧㄚ".to_string()]).into_iter().map(|(w, s)| (w.into_string(), s)).collect::<Vec<_>>(), vec![("啪".to_string(), -5.0)], "last-file EOF bare manual\\r is an ordinary tag and drops");
     let p = Packs::new("d9", &[("it-add.tsv", "ㄆㄧㄚ\t啪\t-5\tit\n"), ("meme-add.tsv", "ㄆㄧㄚ\t啪\t-4\tmanual\r"), ("beauty-add.tsv", "ㄇㄚ-ㄌㄚ\t麻辣\t-6\tbeauty\n")]);
     let (text, _) = read_packs_split(&p.0, PACK_IT | PACK_MEME | PACK_BEAUTY).unwrap();
     assert_eq!(core_lex().with_layer(&text).err(), Some(Error::OverlayDuplicate { word_len: 1 }), "middle-file EOF bare manual\\r joined with LF in the same partition is manual");
     let p = Packs::new("d10", &[("acg-add.tsv", "ㄆㄧㄚ\t啪\t-5\tmanual\r"), ("meme-add.tsv", "ㄆㄧㄚ\t啪\t-4\tmeme\n")]);
     let (text, oov_len) = read_packs_split(&p.0, PACK_ACG | PACK_MEME).unwrap();
-    assert_eq!(core_lex().with_layer_exempt(&text, oov_len).unwrap().entries(&["ㄆㄧㄚ".to_string()]), vec![("啪", -5.0)], "PACK_OOV EOF bare manual\\r is not followed by LF inside PackOov, so it is an ordinary tag");
+    assert_eq!(core_lex().with_layer_exempt(&text, oov_len).unwrap().entries(&["ㄆㄧㄚ".to_string()]).into_iter().map(|(w, s)| (w.into_string(), s)).collect::<Vec<_>>(), vec![("啪".to_string(), -5.0)], "PACK_OOV EOF bare manual\\r is not followed by LF inside PackOov, so it is an ordinary tag");
     for (id, tag) in [("d11", "colloq\r"), ("d12", "manual\r\r\n"), ("d13", "colloq\r\r\n")] {
         let p = Packs::new(id, &[("it-add.tsv", "ㄆㄧㄚ\t啪\t-5\tit\n"), ("meme-add.tsv", &format!("ㄆㄧㄚ\t啪\t-4\t{tag}"))]);
         let (text, _) = read_packs_split(&p.0, PACK_IT | PACK_MEME).unwrap();
-        assert_eq!(core_lex().with_layer(&text).unwrap().entries(&["ㄆㄧㄚ".to_string()]), vec![("啪", -5.0)], "{id}: {tag:?} is an ordinary tag for str::lines and drops");
+        assert_eq!(core_lex().with_layer(&text).unwrap().entries(&["ㄆㄧㄚ".to_string()]).into_iter().map(|(w, s)| (w.into_string(), s)).collect::<Vec<_>>(), vec![("啪".to_string(), -5.0)], "{id}: {tag:?} is an ordinary tag for str::lines and drops");
     }
 }
 
@@ -166,14 +166,29 @@ fn one_pack_reads_as_its_file() {
     }
 }
 
-/// §3.1: the shipped packs share no (reading, word), so for every one of the 128 masks the text and the prefix are the plain join's, and the
-/// prefix is what the `PACK_OOV` packs alone read.
+/// §3.1: the first seven shipped packs (`0..128`) share no (reading, word), and `PACK_ACGMEME` shares none with any of the eight earlier packs
+/// (`PACK_ALL & !PACK_ASTRO` checks `acg..legal + acgmeme`; `PACK_ALL & !PACK_ACG` checks `quotes..astro + acgmeme`, since `astro` intentionally
+/// shares three `allow_pin_dup` rows with `acg` per docs/spec/lexicon-and-packs.md §12). All nine packs together (`PACK_ALL`) still build via
+/// PACK-DUP with zero rows dropped from `acgmeme-add.tsv`.
 #[test]
 fn every_mask_of_the_shipped_packs_reads_as_the_plain_join() {
     let dir = root().join("data/packs");
-    for mask in 0..128u32 {
+    let extra = [
+        PACK_ASTRO,
+        PACK_ACGMEME,
+        PACK_ACG | PACK_ACGMEME,
+        PACK_ASTRO | PACK_ACGMEME,
+        PACK_ALL & !PACK_ASTRO,
+        PACK_ALL & !PACK_ACG,
+    ];
+    for mask in (0..128u32).chain(extra) {
         let (text, oov_len) = read_packs_split(&dir, mask).unwrap();
         assert!((text.clone(), oov_len) == plain_join(&dir, mask), "mask {mask}: the deduped text differs from the plain join");
         assert_eq!(&text[..oov_len], read_packs_detailed(&dir, mask & PACK_OOV).unwrap(), "mask {mask}: the prefix");
     }
+    let (all_text, all_oov) = read_packs_split(&dir, PACK_ALL).unwrap();
+    assert_eq!(&all_text[..all_oov], read_packs_detailed(&dir, PACK_OOV).unwrap(), "PACK_ALL: the prefix");
+    let acgmeme_text = std::fs::read_to_string(dir.join("acgmeme-add.tsv")).unwrap();
+    assert!(all_text.ends_with(&acgmeme_text), "PACK_ALL: acgmeme-add.tsv had rows dropped by PACK-DUP");
+    load_lexicon_packs_detailed(&root().join("data/lexicon"), Some((&dir, PACK_ALL))).unwrap();
 }

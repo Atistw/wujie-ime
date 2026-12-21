@@ -819,12 +819,17 @@ fn review_p3_1_forget_in_the_window_keeps_the_digits_item() {
     let list = items(&mut e, &o);
     assert_eq!(list.last().map(String::as_str), Some("84"));
     assert!(list.len() > 5, "premise: row items before the lexicon's: {list:?}");
+    // Select a multi-char row item (not a 1-char lexicon entry of ㄚˋ) so forgetting it removes one item from the window.
+    if list.first().is_some_and(|w| w.chars().count() == 1) {
+        e.key(Key::new(KeyKind::Right)).unwrap();
+    }
     let o = e.key(cmd_bs()).unwrap();
     let after = items(&mut e, &o);
     assert_eq!(after.last().map(String::as_str), Some("84"), "{after:?}");
     assert_eq!(after.len() + 1, list.len(), "one row item gone: {after:?}");
     // Choosing the word before the digits item is the lexicon's candidate, not the other reading.
-    let at = after.iter().position(|w| w.chars().count() == 1 && w != "84").expect("a single-character lexicon item");
+    let at = after.iter().rposition(|w| w.chars().count() == 1 && w != "84").expect("a single-character lexicon item");
+    assert_eq!(at, after.len() - 2, "must pick the last lexicon item immediately before 84: {after:?}");
     let o = e.pick(at).unwrap().unwrap();
     assert_eq!(syls(&e), toks(&["ㄚˋ"]), "{:?}", o.preedit);
     assert_eq!(o.preedit, after[at]);
@@ -1350,7 +1355,7 @@ fn the_cursor_in_the_middle() {
 /// docs/spec/english-mixed.md §16: a reversed order is a decision point, and with an English table in the data folder the comparison may read one as the
 /// English word its keys spell (`l s` Space as `ls`): that is the comparison's choice (`Revert::Auto`), counted and printed here, not a trigger of the
 /// guard's. Without a table there is no comparison and the count must be 0.
-const AUTO_REVERSED_MAX: usize = 55;
+const AUTO_REVERSED_MAX: usize = 54;
 
 #[test]
 fn every_reversed_key_order_is_never_an_english_run_with_the_digit_layer_on() {
@@ -1398,12 +1403,28 @@ fn every_reversed_key_order_is_never_an_english_run_with_the_digit_layer_on() {
     println!("typed {typed} reversed orders; {} English, {digits} not the syllable (digits), {auto} English by the comparison", english.len());
     assert!(auto == 0 || root().join("data/lexicon/english.tsv").exists(), "{auto} comparisons without a table");
     // Pinned: 55 measured with english.tsv sha256 86ca1ac5... and again with the 200,000-word table 380500fa... (still 55) at the cell the grid chose (theta 1, kappa 2, kappa_dup 3), on main
-    // with the per-syllable reading normalisation (+rn); the first cell (theta 3, kappa 1, kappa_dup 0) gave 26 there. More means the
-    // table or the constants now read more reversed orders as English: look at the new ones, then re-pin.
+    // with the per-syllable reading normalisation (+rn); the first cell (theta 3, kappa 1, kappa_dup 0) gave 26 there. The reading term's floor_mc
+    // deduction losing its cap made it 56 (`o s 3` and `o s 4`, the reversed `ㄋㄟˇ` and `ㄋㄟˋ`, read as `os`); the comparison reading floor values
+    // clipped at AUTO_FLOOR_CAP (OS-REV-1) brought it back to 54, the same 54 orders. More means the table or the constants now read more
+    // reversed orders as English: look at the new ones, then re-pin.
     assert!(auto <= AUTO_REVERSED_MAX, "{auto} reversed orders read as English by the comparison, pinned at most {AUTO_REVERSED_MAX}");
     assert!(typed > 3000, "only {typed} reversed orders");
     assert!(english.is_empty(), "{} English, first {:?}", english.len(), &english[..english.len().min(8)]);
     assert!(digits <= 410, "{digits} reversed orders stay numbers: the constants lost ground");
+}
+
+/// OS-REV-1 (docs/spec/english-mixed.md §16.3): the reversed ㄋㄟˇ and ㄋㄟˋ stay Zhuyin with the shipped table (the comparison reads the floor
+/// value of 那／哪 clipped at AUTO_FLOOR_CAP), while `l s` Space is still the English `ls` and the keys in order are untouched.
+#[test]
+fn the_reversed_nei_stays_zhuyin() {
+    let mut e = app();
+    for (script, want) in [("o s 3", "餒｜ㄋㄟˇ"), ("o s 4", "內｜ㄋㄟˋ"), ("s o 3", "餒｜ㄋㄟˇ"), ("s o 4", "內｜ㄋㄟˋ")] {
+        let last = shots(&mut e, "", script).pop().unwrap();
+        assert_eq!(last, want, "{script}");
+        assert!(e.english_reverted().is_none(), "{script}: {:?}", e.english_reverted());
+    }
+    let last = shots(&mut e, "", "l s _").pop().unwrap();
+    assert_eq!(e.english_reverted(), Some(Revert::Auto), "l s: {last}");
 }
 
 /// The tool hook `set_reorder_penalty`: not called, or called with the constants, every key is the same.

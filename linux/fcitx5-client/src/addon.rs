@@ -8,6 +8,7 @@
 //! (500 ms for a key or a pick, 40 ms for a poll, a release or a `SetApp`). R2: nothing typed, shown or named is kept beyond
 //! the call except what the engine's answer needs on screen, and nothing reaches a log.
 
+use crate::cjk_spacing::{self, LastCharKind};
 use crate::client::{self, ClientPort, ConnState, KeyAttempt, PeekFrameStatus, ReapResult, Reply, Step};
 use crate::poll::{self, Asked, Poller, TickKind, WriteOutcome};
 use crate::privacy::{self, Gate};
@@ -16,6 +17,7 @@ use crate::{keys, sys};
 use bopomola_settings_file as sf;
 use shanjie_win_proto::settings as ws;
 use shanjie_win_proto::{self as proto, ClientConfig, ClientMsg, Out, ServerMsg};
+use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -38,6 +40,19 @@ pub const POLL: u32 = 16;
 pub const MODE: u32 = 32;
 /// An engine was started: run the reap timer.
 pub const REAP: u32 = 64;
+/// FullWidth state or status-area availability changed.
+pub const FULL_WIDTH: u32 = 128;
+/// SimplifiedOutput state changed.
+pub const SIMPLIFIED: u32 = 256;
+
+/// Core `KIND_SPACE` (`shanjie.h: 2`, local copy so `linux/engine/src/keys.rs` stays untouched).
+const KIND_SPACE: u32 = 2;
+/// Bounded settle window (ms) covering the engine's 2-poll x 1 s settings hot-reload debounce.
+const SETTINGS_SETTLE_MS: u64 = 3_000;
+/// Throttle interval (ms) for re-reading `settings.conf` on `focus_in` to pick up external edits.
+const SCHEME_CHECK_GAP_MS: u64 = 1_000;
+/// Per-connection full-width context cap matching `APPS_MAX` in `linux/engine/src/serve.rs`.
+const FULL_WIDTH_MAX: usize = 4096;
 
 /// One key or pick, whole (connect, Hello, Welcome and the key share it).
 pub const KEY_MS: u64 = client::REPLY_MS;
@@ -120,6 +135,68 @@ pub fn sanitize_app_id(raw: &[u8]) -> Vec<u16> {
     out
 }
 
+/// Linux browser binary names and Flatpak/Wayland reverse-DNS IDs covered by `BrowserFirstSyllable` (`SEC-07`).
+const LINUX_BROWSER_APPS: &[&str] = &[
+    "chrome",
+    "google-chrome",
+    "google-chrome-stable",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+    "chromium",
+    "chromium-browser",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "microsoft-edge-beta",
+    "microsoft-edge-dev",
+    "brave",
+    "brave-browser",
+    "vivaldi",
+    "vivaldi-bin",
+    "opera",
+    "firefox",
+    "firefox-esr",
+    "zen",
+    "zen-bin",
+    "zen-browser",
+    "arc",
+    "com.google.chrome",
+    "org.chromium.chromium",
+    "com.brave.browser",
+    "com.microsoft.edge",
+    "com.vivaldi.vivaldi",
+    "com.opera.opera",
+    "org.mozilla.firefox",
+    "app.zen_browser.zen",
+];
+
+fn matches_browser_name(name: &str) -> bool {
+    LINUX_BROWSER_APPS.iter().any(|b| name.eq_ignore_ascii_case(b))
+}
+
+/// Classifies fcitx5 `program` into a 1-bit browser flag (`SEC-07`), matching `cjk_spacing.rs` normalization:
+/// rejects invalid UTF-8, control chars, `U+2028`/`U+2029`, and empty leaf; strips ASCII `.desktop` suffix safely;
+/// matches zero-alloc ASCII case-insensitively against Linux browser binaries and Flatpak/Wayland reverse-DNS IDs.
+pub fn is_browser_program(program: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(program) else {
+        return false;
+    };
+    if s.is_empty() || s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return false;
+    }
+    let leaf = s.rsplit(['/', '\\']).next().unwrap_or("");
+    if leaf.is_empty() {
+        return false;
+    }
+    if leaf.len() >= 8 && leaf.as_bytes()[leaf.len() - 8..].eq_ignore_ascii_case(b".desktop") {
+        let stem = &leaf[..leaf.len() - 8];
+        if stem.is_empty() {
+            return false;
+        }
+        return matches_browser_name(leaf) || matches_browser_name(stem);
+    }
+    matches_browser_name(leaf)
+}
+
 /// The server's uid must be this process's (`SO_PEERCRED` after connect); anything else, or no answer, closes the socket.
 pub fn server_uid_ok(peer: Option<u32>, me: u32) -> bool {
     peer == Some(me)
@@ -133,7 +210,19 @@ pub struct Ctx {
     composing: bool,
     window_open: bool,
     ascii: bool,
+    full_width: bool,
+    fw_gen: u64,
     poller: Poller,
+    /// Memory-only previous-character category for `CjkSpacing` (R2: zero characters stored).
+    last_char_kind: LastCharKind,
+    /// Cached 1-bit exclusion for commit spacing (initialized fail-closed `true`; zero program strings kept, SEC-1).
+    excluded_commit: bool,
+    /// Cached 1-bit exclusion for English/Rule-21 passthrough spacing (initialized fail-closed `true`, SEC-1).
+    excluded_ascii: bool,
+    /// Cached 1-bit browser flag for `BrowserFirstSyllable` (zero program strings kept on `Ctx`, `SEC-07`).
+    is_browser: bool,
+    /// Suppresses key-repeat while `Ctrl+Alt+G` stays held (cleared on release, `Shift`, `focus_in`, `end`, `passthrough`; `SEC-05`).
+    simplified_hotkey_held: bool,
 }
 
 impl Ctx {
@@ -158,8 +247,59 @@ impl Ctx {
     fn end(&mut self) {
         self.composing = false;
         self.window_open = false;
+        self.last_char_kind = LastCharKind::Unknown;
+        self.simplified_hotkey_held = false;
         self.gate.composition_ended();
         self.poller.ended();
+    }
+}
+
+/// Applies `CjkSpacing` to `out.commit` BEFORE `ctx.take_out` calls `gate.composition_ended()`.
+/// Returns `blocked_before_end` so Rule 21 reuses the exact pre-`composition_ended()` gate state (`SEC-2`, `SEC-4`).
+fn apply_cjk_commit(ctx: &mut Ctx, spacing_on: bool, config_synced: bool, out: &mut Out) -> bool {
+    let blocked_before_end = ctx.gate.blocks_cjk_spacing() || ctx.excluded_commit || !config_synced;
+    if out.core_error || !spacing_on || blocked_before_end {
+        ctx.last_char_kind = LastCharKind::Unknown;
+    } else if !out.commit.is_empty() {
+        out.commit = cjk_spacing::apply_commit_utf16(&out.commit, true, false, &mut ctx.last_char_kind);
+    }
+    blocked_before_end
+}
+
+/// Suppresses the passive 1-syllable prediction row in supported browsers when `BrowserFirstSyllable` is active (`SEC-07`).
+fn apply_browser_first_syllable(cfg: &ClientConfig, is_browser: bool, config_synced: bool, out: &mut Out) {
+    if config_synced && poll::hides_first_syllable_row(cfg, out, is_browser) {
+        out.candidates.clear();
+        out.candidate_total = 0;
+    }
+}
+
+/// Constructs a synthetic `Out` carrying only a single commit string (for English-mode `CjkSpacing`).
+fn synthetic_commit_out(config_gen: u64, commit: Vec<u16>) -> Out {
+    Out {
+        config_gen,
+        ran: true,
+        core_error: false,
+        took_over: false,
+        handled: true,
+        pending: false,
+        pred_pending: false,
+        full_width: false,
+        commit,
+        preedit: Vec::new(),
+        cursor_utf16: 0,
+        candidate_selected: -1,
+        candidate_first: 0,
+        candidate_total: 0,
+        candidate_vertical: 0,
+        candidate_columns: 0,
+        english_run_utf16_start: 0,
+        english_run_utf16_len: 0,
+        active_span_utf16_start: 0,
+        active_span_utf16_len: 0,
+        unfinished_span_utf16_start: 0,
+        unfinished_span_utf16_len: 0,
+        candidates: Vec::new(),
     }
 }
 
@@ -177,6 +317,10 @@ struct Conn {
     core: ConnState,
     /// The last `SetApp` sent on this connection.
     last_app: Option<(u64, Vec<u16>)>,
+    /// Owner `ctx.id` and `is_shift_space` for an in-flight `PendingKey` so cross-context reap and `Shift+Space` release stay isolated.
+    pending_key_ctx: Option<(u64, bool)>,
+    /// Mirror of `serve.rs`'s per-connection `full_width` set so hitting `FULL_WIDTH_MAX` clears both sides in lockstep.
+    fw_ctxs: HashSet<u64>,
 }
 
 /// The `ClientPort` of one call: the socket, the call's hard limit, the breaker.
@@ -333,7 +477,15 @@ pub struct QuickSettings {
     pub candidate_vertical: u32,
 }
 
-const QUICK_KEYS: [&str; 4] = [ws::VAL_KEY_SCHEME, ws::VAL_PREDICTION, ws::VAL_RERANK, ws::VAL_CANDIDATE_VERTICAL];
+const WRITER_SLOTS: usize = 5;
+const SLOT_SIMPLIFIED: usize = 4;
+const WRITER_KEYS: [&str; WRITER_SLOTS] = [
+    ws::VAL_KEY_SCHEME,
+    ws::VAL_PREDICTION,
+    ws::VAL_RERANK,
+    ws::VAL_CANDIDATE_VERTICAL,
+    ws::VAL_SIMPLIFIED_OUTPUT,
+];
 
 impl QuickSettings {
     pub fn valid(&self) -> bool {
@@ -353,7 +505,7 @@ impl QuickSettings {
         [self.key_scheme, self.prediction, self.rerank, self.candidate_vertical]
     }
 
-    fn overlay(&mut self, slots: &[Option<u32>; 4]) {
+    fn overlay(&mut self, slots: &[Option<u32>; WRITER_SLOTS]) {
         if let Some(v) = slots[0] {
             self.key_scheme = v;
         }
@@ -371,11 +523,11 @@ impl QuickSettings {
 
 #[derive(Default)]
 struct WriterState {
-    pending: [Option<u32>; 4],
-    in_flight: [Option<u32>; 4],
-    /// Tracks per-slot keys whose background `sf::write` failed so a subsequent apply retries them even if
-    /// another slot succeeds in the meantime or `prev == next`.
-    failed_slots: [bool; 4],
+    pending: [Option<u32>; WRITER_SLOTS],
+    in_flight: [Option<u32>; WRITER_SLOTS],
+    /// Tracks per-slot keys whose background `sf::write` failed so a subsequent apply retries them (0..4)
+    /// or `reconcile_simplified_writer` rolls back slot 4 (`SEC-02`).
+    failed_slots: [bool; WRITER_SLOTS],
     shutdown: bool,
 }
 
@@ -401,8 +553,8 @@ impl WriterTestHooks {
 struct SettingsWriter {
     shared: Arc<(Mutex<WriterState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
-    #[cfg(test)]
-    test_xdg: Option<PathBuf>,
+    /// Isolated config root for unit & integration tests (`None` in production `Client::new`).
+    xdg_override: Option<PathBuf>,
     #[cfg(test)]
     hooks: Arc<WriterTestHooks>,
 }
@@ -412,16 +564,14 @@ impl SettingsWriter {
         Self {
             shared: Arc::new((Mutex::new(WriterState::default()), Condvar::new())),
             handle: None,
-            #[cfg(test)]
-            test_xdg: None,
+            xdg_override: None,
             #[cfg(test)]
             hooks: Arc::new(WriterTestHooks::default()),
         }
     }
 
     fn settings_path(&self) -> Option<PathBuf> {
-        #[cfg(test)]
-        if let Some(ref xdg) = self.test_xdg {
+        if let Some(ref xdg) = self.xdg_override {
             return Some(xdg.join(sf::DIR_NAME).join(sf::FILE_NAME));
         }
         sf::path()
@@ -432,15 +582,13 @@ impl SettingsWriter {
             return true;
         }
         let shared = Arc::clone(&self.shared);
-        #[cfg(test)]
-        let test_xdg = self.test_xdg.clone();
+        let xdg_override = self.xdg_override.clone();
         #[cfg(test)]
         let hooks = Arc::clone(&self.hooks);
         match std::thread::Builder::new().name("bopomola-cfg".into()).spawn(move || {
             writer_loop(
                 shared,
-                #[cfg(test)]
-                test_xdg,
+                xdg_override,
                 #[cfg(test)]
                 hooks,
             );
@@ -470,7 +618,7 @@ impl Drop for SettingsWriter {
 
 fn writer_loop(
     shared: Arc<(Mutex<WriterState>, Condvar)>,
-    #[cfg(test)] test_xdg: Option<PathBuf>,
+    xdg_override: Option<PathBuf>,
     #[cfg(test)] hooks: Arc<WriterTestHooks>,
 ) {
     let (lock, cv) = &*shared;
@@ -484,15 +632,15 @@ fn writer_loop(
                 break;
             }
             let taken = g.pending;
-            g.pending = [None; 4];
+            g.pending = [None; WRITER_SLOTS];
             g.in_flight = taken;
             taken
         };
 
-        let mut changes: Vec<(&str, u32)> = Vec::with_capacity(4);
+        let mut changes: Vec<(&str, u32)> = Vec::with_capacity(WRITER_SLOTS);
         for (i, val) in batch.iter().enumerate() {
             if let Some(v) = *val {
-                changes.push((QUICK_KEYS[i], v));
+                changes.push((WRITER_KEYS[i], v));
             }
         }
         let mut write_failed = false;
@@ -500,11 +648,7 @@ fn writer_loop(
             #[cfg(test)]
             WriterTestHooks::run(&hooks.on_before_write);
 
-            #[cfg(not(test))]
-            let res = sf::write(&changes);
-
-            #[cfg(test)]
-            let res = if let Some(ref xdg) = test_xdg {
+            let res = if let Some(ref xdg) = xdg_override {
                 sf::write_with(Some(xdg.as_os_str()), None, sys::euid(), &changes)
             } else {
                 sf::write(&changes)
@@ -513,7 +657,9 @@ fn writer_loop(
             if let Err(_e) = res {
                 write_failed = true;
                 #[cfg(not(test))]
-                eprintln!("bopomola: failed to save settings");
+                if xdg_override.is_none() {
+                    eprintln!("bopomola: failed to save settings");
+                }
             }
 
             #[cfg(test)]
@@ -522,7 +668,7 @@ fn writer_loop(
 
         {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g.in_flight = [None; 4];
+            g.in_flight = [None; WRITER_SLOTS];
             for (i, val) in batch.iter().enumerate() {
                 if val.is_some() {
                     g.failed_slots[i] = write_failed;
@@ -550,6 +696,20 @@ pub struct Client {
     shift_down: (bool, bool),
     /// The latest `ClientConfig` seen (kept across reconnects for the Shift toggle).
     config: ClientConfig,
+    /// Current key scheme (`0` Mac / `1` Microsoft / `2` Chewing); FullWidth is enabled iff `matches!(key_scheme, 1 | 2) && layout <= 1`.
+    key_scheme: u8,
+    /// Current keyboard layout (`0` Standard / `1` ETen / `2` Flypy / `3` Pinyin); FullWidth is enabled only for `layout <= 1`.
+    layout: u8,
+    /// Timestamp (`self.now()`) of the last disk re-check in `focus_in`.
+    last_scheme_check_ms: u64,
+    /// Last `ClientConfig.config_gen` synchronized from the engine (`0` before first `Welcome`).
+    last_config_gen: u64,
+    /// Monotonic generation bumped on every disconnect or FullWidth disablement so stale per-`Ctx` flags read false.
+    fw_gen: u64,
+    /// Effective `SimplifiedOutput` state (initialized from disk, updated optimistically on panel toggle and reconciled from engine/disk).
+    simplified_output: bool,
+    /// Bounded deadline (`now() + SETTINGS_SETTLE_MS`) while a `SimplifiedOutput` toggle settles across the engine's hot-reload window.
+    simplified_settle_until_ms: Option<u64>,
     /// Background settings writer; joined in `Drop` before `dlclose`.
     writer: SettingsWriter,
 }
@@ -558,7 +718,19 @@ impl Client {
     /// `path`: the engine's socket; `engine`: the file `--socket` is started from; `dev`: a development build (the engine file may
     /// be owned by the user, `BOPOMOLA_DATA` passes).
     pub fn new(path: Option<PathBuf>, engine: PathBuf, dev: bool) -> Self {
-        Client {
+        Self::new_inner(path, engine, dev, SettingsWriter::new())
+    }
+
+    /// Integration-test constructor with an isolated `XDG_CONFIG_HOME` (never mutates process environment).
+    #[doc(hidden)]
+    pub fn new_with_xdg(path: Option<PathBuf>, engine: PathBuf, dev: bool, xdg: PathBuf) -> Self {
+        let mut w = SettingsWriter::new();
+        w.xdg_override = Some(xdg);
+        Self::new_inner(path, engine, dev, w)
+    }
+
+    fn new_inner(path: Option<PathBuf>, engine: PathBuf, dev: bool, writer: SettingsWriter) -> Self {
+        let mut c = Client {
             thread: std::thread::current().id(),
             base: Instant::now(),
             path,
@@ -573,8 +745,198 @@ impl Client {
             shift_down: (false, false),
             // Linux keeps ShiftToggle off by default until Welcome delivers the engine's settings (docs/spec/linux.md §4.1).
             config: ClientConfig { shift_toggle: false, ..ClientConfig::default() },
-            writer: SettingsWriter::new(),
+            key_scheme: 0,
+            layout: 0,
+            last_scheme_check_ms: 0,
+            last_config_gen: 0,
+            fw_gen: 1,
+            simplified_output: false,
+            simplified_settle_until_ms: None,
+            writer,
+        };
+        let (disk, _) = c.read_disk_settings();
+        c.key_scheme = disk.key_scheme;
+        c.layout = disk.layout;
+        c.config.cjk_spacing = disk.cjk_spacing;
+        // SEC-05: seed both `simplified_output` and `config.simplified_output` from disk at startup.
+        c.simplified_output = disk.simplified_output;
+        c.config.simplified_output = disk.simplified_output;
+        c
+    }
+
+    /// Reads the on-disk `settings.conf` (without overlaying `in_flight`/`pending`) under the writer mutex, returning
+    /// `(parsed_settings, key_scheme_clean)` where `key_scheme_clean` is true iff slot 0 has no pending/in-flight/failed write.
+    fn read_disk_settings(&self) -> (ws::Settings, bool) {
+        let (lock, _cv) = &*self.writer.shared;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let parsed = self
+            .writer
+            .settings_path()
+            .and_then(|p| sf::read_hardened(&p).ok())
+            .map(|(text, _)| sf::parse(&text))
+            .unwrap_or_else(|| sf::parse(""));
+        let key_scheme_clean = g.pending[0].is_none() && g.in_flight[0].is_none() && !g.failed_slots[0];
+        (parsed, key_scheme_clean)
+    }
+
+    fn bump_fw_gen(&mut self) {
+        self.fw_gen = self.fw_gen.wrapping_add(1).max(1);
+        if let Some(conn) = self.conn.as_mut() {
+            conn.fw_ctxs.clear();
         }
+    }
+
+    fn apply_authoritative_full_width(&mut self, ctx: &mut Ctx, on: bool) {
+        let next_fw = self.connected() && self.full_width_enabled() && on;
+        if next_fw {
+            let over_cap = self.conn.as_ref().is_some_and(|c| c.fw_ctxs.len() >= FULL_WIDTH_MAX && !c.fw_ctxs.contains(&ctx.id));
+            if over_cap {
+                self.bump_fw_gen();
+            }
+            if let Some(conn) = self.conn.as_mut() {
+                conn.fw_ctxs.insert(ctx.id);
+            }
+        } else if let Some(conn) = self.conn.as_mut() {
+            conn.fw_ctxs.remove(&ctx.id);
+        }
+        ctx.full_width = next_fw;
+        ctx.fw_gen = self.fw_gen;
+    }
+
+    /// True iff `KeyScheme ∈ {1, 2}` (Microsoft/Chewing) and `Layout <= 1` (Standard/ETen): only then does the core support FullWidth.
+    pub fn full_width_enabled(&self) -> bool {
+        matches!(self.key_scheme, 1 | 2) && self.layout <= 1
+    }
+
+    /// Current full-width state of `ctx` (always `false` when disconnected, FullWidth disabled, or generation mismatched).
+    pub fn full_width(&self, ctx: &Ctx) -> bool {
+        self.connected() && self.full_width_enabled() && ctx.full_width && ctx.fw_gen == self.fw_gen
+    }
+
+    /// Current `SimplifiedOutput` state (initialized from disk, updated on panel toggles and engine/disk sync).
+    pub fn simplified_output(&self) -> bool {
+        self.simplified_output
+    }
+
+    /// Fast mutex-only rollback if background slot 4 (`SimplifiedOutput`) failed while idle (`SEC-02`).
+    /// Only reads disk in the rare failure case when disconnected (or before first `Welcome`).
+    fn reconcile_simplified_writer(&mut self) {
+        let rollback = {
+            let mut g = self.writer.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.failed_slots[SLOT_SIMPLIFIED]
+                || g.pending[SLOT_SIMPLIFIED].is_some()
+                || g.in_flight[SLOT_SIMPLIFIED].is_some()
+            {
+                return;
+            }
+            g.failed_slots[SLOT_SIMPLIFIED] = false;
+            if self.connected() && self.last_config_gen > 0 {
+                self.config.simplified_output
+            } else {
+                self.writer
+                    .settings_path()
+                    .and_then(|p| sf::read_hardened(&p).ok())
+                    .map(|(text, _)| sf::parse(&text))
+                    .unwrap_or_else(|| sf::parse(""))
+                    .simplified_output
+            }
+        };
+        self.simplified_settle_until_ms = None;
+        self.simplified_output = rollback;
+    }
+
+    fn simplified_slot_busy(&self) -> bool {
+        let g = self.writer.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.pending[SLOT_SIMPLIFIED].is_some() || g.in_flight[SLOT_SIMPLIFIED].is_some()
+    }
+
+    fn status_state(&self, ctx: &Ctx) -> (bool, bool, bool) {
+        (self.full_width_enabled(), self.full_width(ctx), self.simplified_output)
+    }
+
+    fn with_status_flags(&mut self, ctx: &mut Ctx, f: impl FnOnce(&mut Self, &mut Ctx) -> u32) -> u32 {
+        let before = self.status_state(ctx);
+        let mut flags = f(self, ctx);
+        self.reconcile_simplified_writer();
+        let after = self.status_state(ctx);
+        if (after.0, after.1) != (before.0, before.1) {
+            flags |= FULL_WIDTH;
+        }
+        if after.2 != before.2 {
+            flags |= SIMPLIFIED;
+        }
+        flags
+    }
+
+    fn with_status_flags_out(&mut self, ctx: &mut Ctx, f: impl FnOnce(&mut Self, &mut Ctx) -> (u32, Option<Out>)) -> (u32, Option<Out>) {
+        let before = self.status_state(ctx);
+        let (mut flags, out) = f(self, ctx);
+        self.reconcile_simplified_writer();
+        let after = self.status_state(ctx);
+        if (after.0, after.1) != (before.0, before.1) {
+            flags |= FULL_WIDTH;
+        }
+        if after.2 != before.2 {
+            flags |= SIMPLIFIED;
+        }
+        (flags, out)
+    }
+
+    /// Synchronizes `Client` config, `layout`, and `key_scheme` against an engine `ClientConfig`
+    /// (`Welcome`, `Out.config_gen` refresh, or `Poll` refresh).
+    fn sync_engine_config(&mut self, cfg: ClientConfig) {
+        let was_enabled = self.full_width_enabled();
+        let prev_config_gen = self.last_config_gen;
+        let config_gen_changed = prev_config_gen != 0 && cfg.config_gen != prev_config_gen;
+        self.config = cfg;
+        self.key_scheme = cfg.key_scheme;
+        self.layout = cfg.layout;
+        self.last_config_gen = cfg.config_gen;
+        // SEC-02: ignore stale `cfg.simplified_output` while settle window is active until either the window
+        // expires or the engine converges to the local target after slot 4 finishes writing (prevents a rapid
+        // double-toggle or unrelated config reload advancing `config_gen` from overwriting the pending target).
+        let simplified_settled = match self.simplified_settle_until_ms {
+            None => true,
+            Some(until) => {
+                self.now() >= until
+                    || (cfg.simplified_output == self.simplified_output && !self.simplified_slot_busy())
+            }
+        };
+        if simplified_settled {
+            self.simplified_output = cfg.simplified_output;
+            self.simplified_settle_until_ms = None;
+        }
+        // Any engine config reload (`config_gen` advance) clears `full_width` in `serve.rs`, so bump `fw_gen` in lockstep.
+        if config_gen_changed || (was_enabled && !self.full_width_enabled()) {
+            self.bump_fw_gen();
+        }
+    }
+
+    fn sync_conn_config(&mut self) {
+        let Some(cfg) = self.conn.as_ref().map(|c| c.core.config) else { return };
+        if cfg != self.config
+            || cfg.config_gen != self.last_config_gen
+            || self.simplified_settle_until_ms.is_some_and(|until| self.now() >= until)
+        {
+            self.sync_engine_config(cfg);
+        }
+    }
+
+    /// Whether `out_config_gen` matches the last synced generation without disconnecting (for `!keep` / disconnected paths).
+    fn config_gen_matches(&self, out_config_gen: u64) -> bool {
+        out_config_gen == 0 || self.last_config_gen == 0 || out_config_gen == self.last_config_gen
+    }
+
+    /// Ensures `self.last_config_gen` caught up with `out_config_gen` after `sync_conn_config()`.
+    /// If `finish_out`'s `GetConfig` timed out with 0 bytes (`keep == true`), `conn.core.config.config_gen`
+    /// stayed stale while `serve.rs` already cleared `full_width` for the new generation; drop the socket
+    /// so both sides reset cleanly instead of showing stale state.
+    fn ensure_config_gen_synced(&mut self, out_config_gen: u64) -> bool {
+        if !self.config_gen_matches(out_config_gen) {
+            self.disconnect();
+            return false;
+        }
+        true
     }
 
     /// Reads the four quick settings from `settings.conf` while holding the worker `Mutex` across `read_hardened`, `parse`,
@@ -614,7 +976,8 @@ impl Client {
         }
         let needs_retry = {
             let g = self.writer.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            g.failed_slots.iter().any(|&f| f)
+            // SEC-02: only check quick-settings slots 0..4 so slot 4 (SimplifiedOutput) failures never spin empty batches.
+            g.failed_slots[..4].iter().any(|&f| f)
         };
         if !any && !needs_retry {
             return true;
@@ -623,6 +986,7 @@ impl Client {
             return false;
         }
         let (lock, cv) = &*self.writer.shared;
+        let mut retried_key_scheme = false;
         {
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             for i in 0..4 {
@@ -630,6 +994,9 @@ impl Client {
                     g.pending[i] = Some(v);
                     g.failed_slots[i] = false;
                 } else if g.failed_slots[i] {
+                    if i == 0 {
+                        retried_key_scheme = true;
+                    }
                     if g.pending[i].is_none() {
                         g.pending[i] = Some(n[i]);
                     }
@@ -638,6 +1005,15 @@ impl Client {
             }
         }
         cv.notify_one();
+        if diffs[0].is_some() || retried_key_scheme {
+            let changed = next.key_scheme != prev.key_scheme || retried_key_scheme;
+            self.key_scheme = next.key_scheme as u8;
+            if changed {
+                // Drop the socket immediately on any KeyScheme switch so `serve.rs` clears per-connection
+                // `full_width` and both sides reset cleanly to half-width.
+                self.disconnect();
+            }
+        }
         true
     }
 
@@ -649,7 +1025,22 @@ impl Client {
     pub fn new_ctx(&mut self) -> Ctx {
         let id = self.next_ctx;
         self.next_ctx += 1;
-        Ctx { id, gate: Gate::default(), composing: false, window_open: false, ascii: false, poller: Poller::default() }
+        Ctx {
+            id,
+            gate: Gate::default(),
+            composing: false,
+            window_open: false,
+            ascii: false,
+            full_width: false,
+            fw_gen: 0,
+            poller: Poller::default(),
+            last_char_kind: LastCharKind::Unknown,
+            // SEC-1: fail-closed until `focus_in` or `update_inner` classifies `program`.
+            excluded_commit: true,
+            excluded_ascii: true,
+            is_browser: false,
+            simplified_hotkey_held: false,
+        }
     }
 
     fn now(&self) -> u64 {
@@ -666,9 +1057,10 @@ impl Client {
         self.conn.is_some()
     }
 
-    /// Drops the connection (after a caught panic: an exchange may have been cut in the middle).
+    /// Drops the connection and bumps `fw_gen` so every context's full-width flag reads `false` across disconnects.
     pub fn disconnect(&mut self) {
         self.conn = None;
+        self.bump_fw_gen();
     }
 
     fn port(&mut self, hard_ms: u64) -> Option<(&mut Conn, Port<'_>)> {
@@ -741,12 +1133,12 @@ impl Client {
         let pid = unsafe { libc::getpid() } as u32;
         // One connection serves every app: Hello names none (each context's app goes in SetApp).
         let hello = ClientMsg::Hello { build_hash: proto::BUILD_HASH, pid, tid: 0, app_id: Vec::new() };
-        match core.send(&mut port, &hello, hard_ms).map_err(|e| (e, 0)).and_then(|seq| core.answer_counted(&mut port, seq, hard_ms)) {
+        let welcome_cfg = match core.send(&mut port, &hello, hard_ms).map_err(|e| (e, 0)).and_then(|seq| core.answer_counted(&mut port, seq, hard_ms)) {
             Ok(ServerMsg::Welcome { build_hash, config }) => {
                 let (cfg, mismatch) = client::apply_welcome(build_hash, config);
                 core.config = cfg;
                 core.version_mismatch = mismatch;
-                self.config = cfg;
+                cfg
             }
             Ok(m) => {
                 port.on_refused(&m);
@@ -756,8 +1148,9 @@ impl Client {
                 port.on_failed(code);
                 return false;
             }
-        }
-        self.conn = Some(Conn { fd, core, last_app: None });
+        };
+        self.sync_engine_config(welcome_cfg);
+        self.conn = Some(Conn { fd, core, last_app: None, pending_key_ctx: None, fw_ctxs: HashSet::new() });
         true
     }
 
@@ -773,19 +1166,88 @@ impl Client {
         if conn.core.send(&mut port, &m, hard_ms).is_ok() {
             conn.last_app = Some((ctx, app));
         } else {
-            self.conn = None;
+            self.disconnect();
         }
     }
 
-    /// The context took the focus: its app is named to the engine when connected (never connects by itself).
-    pub fn focus_in(&mut self, ctx: &Ctx, program: &[u8]) {
+    /// The context took the focus: its app is named to the engine when connected (never connects by itself), and external
+    /// `settings.conf` edits (from `bopomola-settings`) are re-read at most once per second.
+    pub fn focus_in(&mut self, ctx: &mut Ctx, program: &[u8]) {
+        ctx.last_char_kind = LastCharKind::Unknown;
+        ctx.simplified_hotkey_held = false;
+        ctx.excluded_commit = cjk_spacing::is_excluded_commit_program(program);
+        ctx.excluded_ascii = cjk_spacing::is_excluded_ascii_program(program);
+        ctx.is_browser = is_browser_program(program);
+        let now = self.now();
+        if now.saturating_sub(self.last_scheme_check_ms) >= SCHEME_CHECK_GAP_MS {
+            self.last_scheme_check_ms = now;
+            let was_enabled = self.full_width_enabled();
+            let simplified_settling = self.simplified_settle_until_ms.is_some_and(|until| now < until);
+            let (disk, key_scheme_clean, simplified_sync) = {
+                let (lock, _cv) = &*self.writer.shared;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let parsed = self
+                    .writer
+                    .settings_path()
+                    .and_then(|p| sf::read_hardened(&p).ok())
+                    .map(|(text, _)| sf::parse(&text))
+                    .unwrap_or_else(|| sf::parse(""));
+                let key_scheme_clean = g.pending[0].is_none() && g.in_flight[0].is_none() && !g.failed_slots[0];
+                let slot4_idle = g.pending[SLOT_SIMPLIFIED].is_none() && g.in_flight[SLOT_SIMPLIFIED].is_none();
+                let sync_simp = slot4_idle && !simplified_settling;
+                if sync_simp {
+                    g.failed_slots[SLOT_SIMPLIFIED] = false;
+                }
+                (parsed, key_scheme_clean, sync_simp)
+            };
+            if key_scheme_clean {
+                let was_fw_scheme = matches!(self.key_scheme, 1 | 2);
+                let next_fw_scheme = matches!(disk.key_scheme, 1 | 2);
+                if next_fw_scheme != was_fw_scheme {
+                    self.key_scheme = disk.key_scheme;
+                    // Drop the socket immediately so `serve.rs` clears per-connection `full_width` when
+                    // external settings cross `0 <-> 1/2`.
+                    self.disconnect();
+                } else if !self.connected() {
+                    self.key_scheme = disk.key_scheme;
+                }
+            }
+            // SEC-05: sync external `SimplifiedOutput` edits regardless of `self.connected()` when slot 4 is idle and not settling.
+            if simplified_sync {
+                self.simplified_output = disk.simplified_output;
+                self.simplified_settle_until_ms = None;
+            }
+            if !self.connected() {
+                self.layout = disk.layout;
+                self.config.cjk_spacing = disk.cjk_spacing;
+                self.config.simplified_output = disk.simplified_output;
+            }
+            if was_enabled && !self.full_width_enabled() {
+                self.bump_fw_gen();
+            }
+        }
+        self.reconcile_simplified_writer();
         let hard = self.now() + SHORT_MS;
         self.sync_app(ctx.id, program, hard);
     }
 
     /// `deactivate`, `reset`, focus out, or into a password field: the engine drops the context's composition (`Release`, 40 ms,
-    /// never sent again); a key still owed becomes late (dropped by its seq).
-    pub fn release(&mut self, ctx: &mut Ctx) {
+    /// never sent again); a key still owed becomes late (dropped by its seq), except an owed `Shift+Space` forces disconnect so
+    /// the server clears its full-width state instead of leaving it desynced. Returns `FULL_WIDTH` when disconnecting cleared
+    /// this context's full-width indicator (normal focus-out returns `PASS` and preserves per-context full-width).
+    pub fn release(&mut self, ctx: &mut Ctx) -> u32 {
+        self.with_status_flags(ctx, |c, x| {
+            c.release_inner(x);
+            PASS
+        })
+    }
+
+    fn release_inner(&mut self, ctx: &mut Ctx) {
+        if self.conn.as_ref().is_some_and(|c| c.pending_key_ctx.is_some_and(|(_, is_ss)| is_ss)) {
+            ctx.end();
+            self.disconnect();
+            return;
+        }
         ctx.end();
         let hard = self.now() + SHORT_MS;
         let Some((conn, mut port)) = self.port(hard) else { return };
@@ -793,49 +1255,212 @@ impl Client {
         conn.core.composing = false;
         close |= conn.core.send(&mut port, &ClientMsg::Release { ctx: ctx.id }, hard).is_err();
         if close {
-            self.conn = None;
+            self.disconnect();
         }
     }
 
     /// The capability flags or the program changed: entering a password field mid-composition (or with a key's answer still
     /// owed, which would otherwise land in the field) drops it (`CLEAR`).
     pub fn update(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        self.with_status_flags(ctx, |c, x| c.update_inner(x, caps, program))
+    }
+
+    fn update_inner(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        // SEC-1: recompute both exclusion flags and browser flag from `program` before checking the reset condition.
+        ctx.excluded_commit = cjk_spacing::is_excluded_commit_program(program);
+        ctx.excluded_ascii = cjk_spacing::is_excluded_ascii_program(program);
+        ctx.is_browser = is_browser_program(program);
         let (purpose, hints) = gate_bits(caps, program);
         let was_composing = ctx.composing || ctx.poller.in_pending_key();
         // A key whose answer is still owed already reached the core, so it counts as composing (marks the composition private).
         if ctx.gate.set_content_type(purpose, hints, was_composing) && was_composing {
-            self.release(ctx);
+            self.release_inner(ctx);
             return CLEAR;
         }
+        if ctx.gate.blocks_cjk_spacing() || ctx.excluded_commit {
+            ctx.last_char_kind = LastCharKind::Unknown;
+        }
         PASS
+    }
+
+    /// Toggle full-width for `ctx` (invoked from the fcitx5 StatusArea `FullWidthAction::activate`).
+    pub fn toggle_full_width(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        self.with_status_flags(ctx, |c, x| c.toggle_full_width_inner(x, caps, program))
+    }
+
+    /// Toggle Simplified Chinese output (invoked from the fcitx5 StatusArea `SimplifiedAction::activate`).
+    /// Persists asynchronously via slot 4 of `SettingsWriter`; fail-closed on password fields/managers (`SEC-02`).
+    pub fn toggle_simplified_output(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        self.with_status_flags(ctx, |c, x| c.toggle_simplified_output_inner(x, caps, program))
+    }
+
+    fn toggle_simplified_output_inner(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        let flags = self.update_inner(ctx, caps, program);
+        if ctx.gate.passthrough() {
+            return flags;
+        }
+        // SEC-02: roll back any prior failed slot-4 write before flipping so a second click retries `1` instead of writing `0`.
+        self.reconcile_simplified_writer();
+        if !self.writer.ensure_started() {
+            return flags;
+        }
+        let next = !self.simplified_output;
+        let (lock, cv) = &*self.writer.shared;
+        {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending[SLOT_SIMPLIFIED] = Some(u32::from(next));
+            g.failed_slots[SLOT_SIMPLIFIED] = false;
+        }
+        cv.notify_one();
+        self.simplified_output = next;
+        self.simplified_settle_until_ms = Some(self.now().saturating_add(SETTINGS_SETTLE_MS));
+        flags | SIMPLIFIED
+    }
+
+    fn toggle_full_width_inner(&mut self, ctx: &mut Ctx, caps: u64, program: &[u8]) -> u32 {
+        let mut flags = self.update(ctx, caps, program);
+        if ctx.gate.passthrough()
+            || self.blocked()
+            || !self.full_width_enabled()
+            || ctx.composing
+            || ctx.window_open
+            || ctx.poller.in_pending_key()
+            || self.conn.as_ref().is_some_and(|c| c.core.pending_key.is_some())
+        {
+            return flags;
+        }
+        let hard = self.now() + KEY_MS;
+        for again in [false, true] {
+            if !self.ensure(hard, &mut flags) {
+                break;
+            }
+            if !self.full_width_enabled() {
+                break;
+            }
+            self.sync_app(ctx.id, program, hard);
+            let target = !self.full_width(ctx);
+            let Some((conn, mut port)) = self.port(hard) else {
+                if again {
+                    break;
+                }
+                continue;
+            };
+            match client::set_full_width_conn(&mut conn.core, &mut port, ctx.id, target) {
+                Ok((o, keep)) => {
+                    if !keep {
+                        self.disconnect();
+                    } else {
+                        self.sync_conn_config();
+                        if self.ensure_config_gen_synced(o.config_gen) {
+                            self.apply_authoritative_full_width(ctx, o.full_width);
+                        }
+                    }
+                    break;
+                }
+                Err(step) => {
+                    if !again && matches!(step, Step::Write(_)) {
+                        self.disconnect();
+                        continue;
+                    }
+                    match step {
+                        Step::Write(e) | Step::Read { code: e, .. } => port.on_failed(e),
+                        Step::Answer(m) => port.on_refused(&m),
+                    }
+                    self.disconnect();
+                    break;
+                }
+            }
+        }
+        flags
     }
 
     /// One fcitx5 key event (`sym` keysym, `code` X keycode = evdev + 8, `states` fcitx5 `KeyStates`).
     #[allow(clippy::too_many_arguments)]
     pub fn key(&mut self, ctx: &mut Ctx, sym: u32, code: u32, states: u32, release: bool, caps: u64, program: &[u8]) -> (u32, Option<Out>) {
+        self.with_status_flags_out(ctx, |c, x| c.key_inner(x, sym, code, states, release, caps, program))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn key_inner(&mut self, ctx: &mut Ctx, sym: u32, code: u32, states: u32, release: bool, caps: u64, program: &[u8]) -> (u32, Option<Out>) {
         // The gate is sampled on every key, never cached.
         let mut flags = self.update(ctx, caps, program);
         if ctx.gate.passthrough() {
+            ctx.simplified_hotkey_held = false;
             self.shift.interrupt();
             return (flags, None);
         }
         if sym == XK_SHIFT_L || sym == XK_SHIFT_R {
+            if !release {
+                ctx.simplified_hotkey_held = false;
+            }
             let (f, o) = self.shift_key(ctx, sym == XK_SHIFT_R, states, release);
             return (flags | f, o);
         }
         if release {
+            if keys::is_simplified_hotkey_release_key(sym) {
+                ctx.simplified_hotkey_held = false;
+            }
             return (flags, None);
         }
         self.shift.interrupt();
-        if ctx.ascii && !ctx.composing {
+        let ibus_st = ibus_state(states, false);
+        if keys::is_simplified_hotkey(sym, ibus_st) {
+            if !ctx.simplified_hotkey_held && (states & ks::REPEAT) == 0 {
+                ctx.simplified_hotkey_held = true;
+                flags |= self.toggle_simplified_output_inner(ctx, caps, program);
+            }
+            return (flags | EAT, None);
+        }
+        ctx.simplified_hotkey_held = false;
+        let extra_mods = keys::IBUS_MOD4_MASK
+            | keys::IBUS_MOD5_MASK
+            | keys::IBUS_SUPER_MASK
+            | keys::IBUS_HYPER_MASK
+            | keys::IBUS_META_MASK;
+        if keys::is_ctrl_or_alt_keysym(sym) && (ibus_st & extra_mods) == 0 {
             return (flags, None);
         }
-        let Some(k) = keys::map_key(sym, code.saturating_sub(8), ibus_state(states, false), ctx.window_open) else { return (flags, None) };
-        // Ctrl+; with nothing composing is fcitx5's (the clipboard).
-        if k.kind == keys::KIND_CHAR && k.ch == u32::from(';') && k.modifiers & keys::MOD_CONTROL != 0 && !ctx.composing && !ctx.window_open {
+        if ctx.ascii && !ctx.composing {
+            // SEC-2 & SEC-4: gate synthetic injection on `!self.blocked() && !pending_key`, and
+            // unconditionally reset `last_char_kind = Unknown` whenever disabled/blocked/excluded/pending.
+            let pending = ctx.poller.in_pending_key()
+                || self.conn.as_ref().is_some_and(|c| c.core.pending_key.is_some());
+            if self.blocked()
+                || pending
+                || !self.config.cjk_spacing
+                || ctx.gate.blocks_cjk_spacing()
+                || ctx.excluded_commit
+                || ctx.excluded_ascii
+            {
+                ctx.last_char_kind = LastCharKind::Unknown;
+                return (flags, None);
+            }
+            if ctx.last_char_kind == LastCharKind::Han {
+                if let Some(ch) = cjk_spacing::strict_ascii_alnum(sym, ibus_st) {
+                    let commit = cjk_spacing::spaced_ascii_utf16(ch, false, &mut ctx.last_char_kind);
+                    return (flags | EAT | APPLY, Some(synthetic_commit_out(self.last_config_gen, commit)));
+                }
+            }
+            ctx.last_char_kind = cjk_spacing::passthrough_next_kind(sym, ibus_st);
+            return (flags, None);
+        }
+        let Some(k) = keys::map_key(sym, code.saturating_sub(8), ibus_st, ctx.window_open) else {
+            ctx.last_char_kind = LastCharKind::Unknown;
+            return (flags, None);
+        };
+        // Plain Ctrl+; (including with CapsLock) with nothing composing is fcitx5's clipboard;
+        // Ctrl+Shift+; (`：`) reaches the core.
+        if k.kind == keys::KIND_CHAR
+            && k.ch == u32::from(';')
+            && (k.modifiers & !keys::MOD_CAPS) == keys::MOD_CONTROL
+            && !ctx.composing
+            && !ctx.window_open
+        {
+            ctx.last_char_kind = LastCharKind::Unknown;
             return (flags, None);
         }
         if self.blocked() {
+            ctx.last_char_kind = LastCharKind::Unknown;
             return (flags, None);
         }
         let now = self.now();
@@ -852,13 +1477,39 @@ impl Client {
                 (f, None) => return (flags | f | EAT, None),
             }
         }
+        // Sync connection config first (e.g. expired settle window + external 2 -> 1 may disconnect here)
+        // so any resulting disconnect is caught by the composition-end check below before reconnecting.
+        self.sync_conn_config();
+        // If an out-of-band disconnect (or `reap_owed` with `close == true`) dropped the socket while this context
+        // was composing, end the stale composition before reconnecting. When an unrendered `owed` answer is present,
+        // fold its preedit into `owed.commit` instead of emitting `END` alongside `Some(Out)` (preserving `finish()`'s
+        // invariant so the panel's stale preedit is never double-committed and `owed.preedit` is never dropped).
+        if ctx.composing && !self.connected() {
+            ctx.end();
+            if let Some(prev) = owed.as_mut() {
+                let preedit = std::mem::take(&mut prev.preedit);
+                prev.commit.extend_from_slice(&preedit);
+                prev.cursor_utf16 = 0;
+                prev.candidates.clear();
+                prev.candidate_selected = -1;
+                prev.candidate_total = 0;
+                prev.pending = false;
+                prev.pred_pending = false;
+                flags &= !POLL;
+            } else {
+                flags |= END;
+            }
+        }
         if !self.ensure(hard, &mut flags) {
             if ctx.composing {
                 ctx.end();
                 flags |= END;
+            } else {
+                ctx.last_char_kind = LastCharKind::Unknown;
             }
             return finish(flags, owed);
         }
+        let is_shift_space = k.kind == KIND_SPACE && k.modifiers == keys::MOD_SHIFT;
         let (allow_learning, _) = ctx.gate.sample();
         let composing = ctx.composing;
         let mut reply = Reply::Pass;
@@ -877,7 +1528,7 @@ impl Client {
             };
             let (attempt, close) = client::key_attempt_conn(&mut conn.core, &mut port, ctx.id, k, composing, allow_learning, &[], again);
             if close {
-                self.conn = None;
+                self.disconnect();
             }
             match attempt {
                 KeyAttempt::Done(r) => {
@@ -890,12 +1541,44 @@ impl Client {
         ctx.poller.key();
         match reply {
             Reply::Out(mut o) => {
+                let config_synced = if self.connected() {
+                    self.sync_conn_config();
+                    let synced = self.ensure_config_gen_synced(o.config_gen);
+                    if synced {
+                        self.apply_authoritative_full_width(ctx, o.full_width);
+                    }
+                    synced
+                } else {
+                    self.config_gen_matches(o.config_gen)
+                };
+                let spacing_on = self.config.cjk_spacing;
+                let blocked_before_end = apply_cjk_commit(ctx, spacing_on, config_synced, &mut o);
+                apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, &mut o);
                 flags |= ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 if o.handled {
                     flags |= EAT;
+                } else if !spacing_on
+                    || blocked_before_end
+                    || ctx.excluded_ascii
+                    || o.core_error
+                    || !o.preedit.is_empty()
+                    || o.candidate_selected >= 0
+                {
+                    // SEC-2: Rule 21 fail-closed guard reusing `blocked_before_end` sampled before `composition_ended()`.
+                    ctx.last_char_kind = LastCharKind::Unknown;
+                } else if ctx.last_char_kind == LastCharKind::Han {
+                    if let Some(ch) = cjk_spacing::strict_ascii_alnum(sym, ibus_st) {
+                        let extra = cjk_spacing::spaced_ascii_utf16(ch, false, &mut ctx.last_char_kind);
+                        o.commit.extend_from_slice(&extra);
+                        flags |= EAT | APPLY;
+                    } else {
+                        ctx.last_char_kind = cjk_spacing::passthrough_next_kind(sym, ibus_st);
+                    }
+                } else {
+                    ctx.last_char_kind = cjk_spacing::passthrough_next_kind(sym, ibus_st);
                 }
                 if let Some(prev) = owed {
-                    // The owed key committed first.
+                    // The owed key committed first (already spaced in `reap_owed`).
                     let mut c = prev.commit;
                     c.extend_from_slice(&o.commit);
                     o.commit = c;
@@ -903,6 +1586,9 @@ impl Client {
                 (flags, Some(o))
             }
             Reply::Pending => {
+                if let Some(conn) = self.conn.as_mut() {
+                    conn.pending_key_ctx = Some((ctx.id, is_shift_space));
+                }
                 ctx.poller.enter_pending_key(self.now());
                 finish(flags | EAT | POLL, owed)
             }
@@ -910,6 +1596,8 @@ impl Client {
                 if composing {
                     ctx.end();
                     flags |= END;
+                } else {
+                    ctx.last_char_kind = LastCharKind::Unknown;
                 }
                 finish(flags, owed)
             }
@@ -918,8 +1606,22 @@ impl Client {
 
     /// A mouse click on candidate `index`. Never connects: with no connection the click does nothing.
     pub fn pick(&mut self, ctx: &mut Ctx, index: u32, caps: u64, program: &[u8]) -> (u32, Option<Out>) {
+        self.with_status_flags_out(ctx, |c, x| c.pick_inner(x, index, caps, program))
+    }
+
+    fn pick_inner(&mut self, ctx: &mut Ctx, index: u32, caps: u64, program: &[u8]) -> (u32, Option<Out>) {
         let mut flags = self.update(ctx, caps, program);
-        if ctx.gate.passthrough() || self.blocked() || self.conn.as_ref().is_none_or(|c| c.core.pending_key.is_some()) {
+        if ctx.gate.passthrough() || self.blocked() {
+            return (flags, None);
+        }
+        if !self.connected() {
+            if ctx.composing {
+                ctx.end();
+                return (flags | END, None);
+            }
+            return (flags, None);
+        }
+        if self.conn.as_ref().is_some_and(|c| c.core.pending_key.is_some()) {
             return (flags, None);
         }
         // The gate, updated above from this call's capability flags, sampled with the click (§2.2 item 5): a composition that
@@ -930,10 +1632,20 @@ impl Client {
         ctx.poller.key();
         let Some((conn, mut port)) = self.port(hard) else { return (flags, None) };
         match conn.core.call_msg(&mut port, ClientMsg::Pick { ctx: ctx.id, index, allow_learning }) {
-            Ok((o, keep)) => {
-                if !keep {
-                    self.conn = None;
-                }
+            Ok((mut o, keep)) => {
+                let config_synced = if !keep {
+                    self.disconnect();
+                    self.config_gen_matches(o.config_gen)
+                } else {
+                    self.sync_conn_config();
+                    let synced = self.ensure_config_gen_synced(o.config_gen);
+                    if synced {
+                        self.apply_authoritative_full_width(ctx, o.full_width);
+                    }
+                    synced
+                };
+                let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
+                apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, &mut o);
                 flags |= ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (flags, Some(o))
             }
@@ -942,7 +1654,7 @@ impl Client {
                     Step::Write(e) | Step::Read { code: e, .. } => port.on_failed(e),
                     Step::Answer(m) => port.on_refused(&m),
                 }
-                self.conn = None;
+                self.disconnect();
                 if ctx.composing {
                     ctx.end();
                     flags |= END;
@@ -954,6 +1666,10 @@ impl Client {
 
     /// The poll timer of a context: a rerank / prediction poll (40 ms), or the owed key's answer.
     pub fn tick(&mut self, ctx: &mut Ctx) -> (u32, Option<Out>) {
+        self.with_status_flags_out(ctx, |c, x| c.tick_inner(x))
+    }
+
+    fn tick_inner(&mut self, ctx: &mut Ctx) -> (u32, Option<Out>) {
         let now = self.now();
         let comp = ctx.composing.then_some(ctx.id as usize);
         let Some(req) = ctx.poller.tick(now, comp, ctx.window_open) else {
@@ -974,14 +1690,21 @@ impl Client {
         let fd = conn.fd.as_raw_fd();
         let mut p = PollPort { core: &mut conn.core, sock: Port { fd, base, hard_ms: hard, br: &mut self.br }, ctx: ctx.id, comp, out: None, gave_up: false };
         ctx.poller.session(req, &mut p);
-        let (out, gave_up) = (p.out.take(), p.gave_up);
+        let (mut out, gave_up) = (p.out.take(), p.gave_up);
         if gave_up {
-            self.conn = None;
+            self.disconnect();
             ctx.end();
             return (END, None);
         }
+        self.sync_conn_config();
         let mut flags = if ctx.poller.armed() { POLL } else { PASS };
-        if let Some(o) = &out {
+        if let Some(o) = out.as_mut() {
+            let config_synced = self.ensure_config_gen_synced(o.config_gen);
+            if config_synced {
+                self.apply_authoritative_full_width(ctx, o.full_width);
+            }
+            let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, o);
+            apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, o);
             ctx.composing = !o.preedit.is_empty() || o.candidate_selected >= 0;
             ctx.window_open = o.candidate_selected >= 0 && !o.candidates.is_empty();
             flags |= APPLY;
@@ -997,12 +1720,38 @@ impl Client {
             return (PASS, None);
         };
         let (res, close) = client::reap_pending_key_conn(&mut conn.core, &mut port, wait_ms);
+        // Consume `pending_key_ctx` strictly BEFORE `disconnect()` so cross-context mismatch is never bypassed by `close == true`.
+        let pending_ctx = if !matches!(res, ReapResult::StillPending) {
+            self.conn.as_mut().and_then(|c| c.pending_key_ctx.take())
+        } else {
+            None
+        };
         if close {
-            self.conn = None;
+            self.disconnect();
         }
         match res {
-            ReapResult::Out(o) => {
+            ReapResult::Out(mut o) => {
+                if let Some((owner_ctx, _)) = pending_ctx {
+                    if owner_ctx != ctx.id {
+                        self.disconnect();
+                        let was = ctx.composing;
+                        ctx.end();
+                        return (if was { END } else { PASS }, None);
+                    }
+                }
+                let config_synced = if self.connected() {
+                    self.sync_conn_config();
+                    let synced = self.ensure_config_gen_synced(o.config_gen);
+                    if synced {
+                        self.apply_authoritative_full_width(ctx, o.full_width);
+                    }
+                    synced
+                } else {
+                    self.config_gen_matches(o.config_gen)
+                };
                 ctx.poller.clear_pending_key();
+                let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
+                apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, &mut o);
                 let f = ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (f, Some(o))
             }
@@ -1022,12 +1771,18 @@ impl Client {
     /// A Shift key event: only a clean lone tap of the right Shift toggles 中／英 (`ShiftToggle` on, `ShiftSide` both or right;
     /// fcitx5 keeps the left Shift for its own). Shift itself always goes on to fcitx5.
     fn shift_key(&mut self, ctx: &mut Ctx, right: bool, states: u32, release: bool) -> (u32, Option<Out>) {
+        self.with_status_flags_out(ctx, |c, x| c.shift_key_inner(x, right, states, release))
+    }
+
+    fn shift_key_inner(&mut self, ctx: &mut Ctx, right: bool, states: u32, release: bool) -> (u32, Option<Out>) {
         let side = if right { ShiftSide::Right } else { ShiftSide::Left };
         let now = self.now();
         let others = ks::CTRL | ks::ALT | ks::SUPER | ks::SUPER2 | ks::HYPER | ks::HYPER2 | ks::META | ks::MOD5;
         let env = |down: (bool, bool)| ShiftEnv {
             other_mods: states & others != 0,
             caps_lock: states & ks::CAPS != 0,
+            // Linux keeps rejecting every tap while Caps Lock is on (the Windows-only system setting is WIN-CAPS-SHIFT-1).
+            shift_unlocks_caps: true,
             mouse_down: states & ks::MOUSE != 0,
             left_down: down.0,
             right_down: down.1,
@@ -1052,23 +1807,40 @@ impl Client {
             return (PASS, None);
         }
         ctx.ascii = !ctx.ascii;
-        if !ctx.composing || self.blocked() {
+        if self.blocked() {
+            ctx.last_char_kind = LastCharKind::Unknown;
+            return (MODE, None);
+        }
+        if !ctx.composing {
             return (MODE, None);
         }
         // `key` updated the gate from this event's capability flags before calling here; sampled now, with the toggle.
         let (allow_learning, _) = ctx.gate.sample();
         let hard = now + KEY_MS;
-        let Some((conn, mut port)) = self.port(hard) else { return (MODE, None) };
+        let Some((conn, mut port)) = self.port(hard) else {
+            ctx.end();
+            return (MODE | END, None);
+        };
         match conn.core.call_msg(&mut port, ClientMsg::SetAscii { ctx: ctx.id, on: ctx.ascii, allow_learning }) {
-            Ok((o, keep)) => {
-                if !keep {
-                    self.conn = None;
-                }
+            Ok((mut o, keep)) => {
+                let config_synced = if !keep {
+                    self.disconnect();
+                    self.config_gen_matches(o.config_gen)
+                } else {
+                    self.sync_conn_config();
+                    let synced = self.ensure_config_gen_synced(o.config_gen);
+                    if synced {
+                        self.apply_authoritative_full_width(ctx, o.full_width);
+                    }
+                    synced
+                };
+                let _ = apply_cjk_commit(ctx, self.config.cjk_spacing, config_synced, &mut o);
+                apply_browser_first_syllable(&self.config, ctx.is_browser, config_synced, &mut o);
                 let f = ctx.take_out(&o, self.now(), self.base.elapsed().as_micros() as u64);
                 (MODE | f, Some(o))
             }
             Err(_) => {
-                self.conn = None;
+                self.disconnect();
                 ctx.end();
                 (MODE | END, None)
             }
@@ -1182,9 +1954,15 @@ mod tests {
     }
 
     fn client_with_xdg(xdg: &PathBuf) -> Client {
-        let mut c = Client::new(None, PathBuf::from("/nonexistent"), false);
-        c.writer.test_xdg = Some(xdg.clone());
-        c
+        let mut w = SettingsWriter::new();
+        w.xdg_override = Some(xdg.clone());
+        Client::new_inner(None, PathBuf::from("/nonexistent"), false, w)
+    }
+
+    fn client_with_sock_and_xdg(sock: &std::path::Path, engine: PathBuf, dev: bool, xdg: &PathBuf) -> Client {
+        let mut w = SettingsWriter::new();
+        w.xdg_override = Some(xdg.clone());
+        Client::new_inner(Some(sock.to_path_buf()), engine, dev, w)
     }
 
     #[test]
@@ -1353,5 +2131,1948 @@ mod tests {
         let text = std::fs::read_to_string(missing.join("bopomola/settings.conf")).unwrap();
         assert_eq!(QuickSettings::from_settings(&sf::parse(&text)), next);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // ---- FullWidth isolated regression tests (LINUX-W2-FCITX-FULLWIDTH §4 item 1) ----
+
+    const SPACE_SYM: u32 = 0x0020;
+    const SPACE_CODE: u32 = 57 + 8;
+    const H_SYM: u32 = b'h' as u32;
+    const H_CODE: u32 = 35 + 8;
+
+    fn read_sock_frame(s: &mut std::os::unix::net::UnixStream) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let mut h = [0u8; 4];
+        s.read_exact(&mut h).ok()?;
+        let n = proto::frame_len(h)?;
+        let mut f = vec![0u8; n];
+        f[..4].copy_from_slice(&h);
+        s.read_exact(&mut f[4..]).ok()?;
+        Some(f)
+    }
+
+    fn send_sock_msg(s: &mut std::os::unix::net::UnixStream, seq: u64, m: &ServerMsg) {
+        use std::io::Write;
+        s.write_all(&proto::encode_server(seq, m).unwrap()).unwrap();
+    }
+
+    fn send_welcome_cfg(s: &mut std::os::unix::net::UnixStream, build_hash: u64, cfg: ClientConfig) {
+        let (seq, m) = proto::decode_client(&read_sock_frame(s).unwrap()).unwrap();
+        assert!(matches!(m, ClientMsg::Hello { .. }));
+        send_sock_msg(s, seq, &ServerMsg::Welcome { build_hash, config: cfg });
+    }
+
+    fn cfg_for(config_gen: u64, key_scheme: u8, layout: u8) -> ClientConfig {
+        ClientConfig { config_gen, key_scheme, layout, shift_toggle: false, ..ClientConfig::default() }
+    }
+
+    fn out_for(config_gen: u64, preedit: &str) -> Out {
+        out_for_fw(config_gen, preedit, false)
+    }
+
+    fn out_for_fw(config_gen: u64, preedit: &str, full_width: bool) -> Out {
+        let preedit: Vec<u16> = preedit.encode_utf16().collect();
+        Out {
+            config_gen,
+            ran: true,
+            core_error: false,
+            took_over: false,
+            handled: true,
+            pending: false,
+            pred_pending: false,
+            full_width,
+            commit: vec![],
+            cursor_utf16: preedit.len() as u32,
+            preedit,
+            candidate_selected: -1,
+            candidate_first: 0,
+            candidate_total: 0,
+            candidate_vertical: 0,
+            candidate_columns: 0,
+            english_run_utf16_start: 0,
+            english_run_utf16_len: 0,
+            active_span_utf16_start: 0,
+            active_span_utf16_len: 0,
+            unfinished_span_utf16_start: 0,
+            unfinished_span_utf16_len: 0,
+            candidates: vec![],
+        }
+    }
+
+    fn write_conf_xdg(xdg: &std::path::Path, pairs: &[(&str, u32)]) {
+        sf::write_with(Some(xdg.as_os_str()), None, sys::euid(), pairs).unwrap();
+    }
+
+    fn wait_writer_clean(c: &Client) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if c.read_disk_settings().1 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("settings writer did not become clean in time");
+    }
+
+    #[test]
+    fn full_width_gated_by_scheme_1_or_2_and_zhuyin_layouts() {
+        use std::os::unix::net::UnixListener;
+        // Layout >= 2 hides FullWidth even under KeyScheme 1 or 2.
+        for scheme in [1u32, 2u32] {
+            for layout in [2u8, 3u8] {
+                let xdg = temp_xdg(&format!("fw-lay-{scheme}-{layout}"));
+                write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, scheme), (ws::VAL_LAYOUT, u32::from(layout))]);
+                let sock = xdg.join("engine.sock");
+                let l = UnixListener::bind(&sock).unwrap();
+                let server = std::thread::spawn(move || {
+                    let (mut s, _) = l.accept().unwrap();
+                    send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, layout));
+                    while let Some(f) = read_sock_frame(&mut s) {
+                        let (seq, m) = proto::decode_client(&f).unwrap();
+                        if matches!(m, ClientMsg::Key { .. }) {
+                            send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "", false)));
+                        }
+                    }
+                });
+                let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+                let mut ctx = c.new_ctx();
+                assert!(!c.full_width_enabled(), "Layout={layout} must hide FullWidth");
+                assert_eq!(c.toggle_full_width(&mut ctx, 0, b"kate"), PASS);
+                assert!(!c.connected(), "toggle_full_width must not connect when disabled");
+                let (flags, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+                assert_eq!(flags & FULL_WIDTH, 0);
+                assert!(!c.full_width(&ctx), "Shift+Space must not flip FullWidth on Layout={layout}");
+                drop(c);
+                server.join().unwrap();
+                std::fs::remove_dir_all(&xdg).unwrap();
+            }
+        }
+        // KeyScheme=0 hides FullWidth even on Layout=0; KeyScheme=1 and KeyScheme=2 enable it on Layout=0/1.
+        for (scheme, layout, expected) in [(0u32, 0u32, false), (1, 0, true), (1, 1, true), (2, 0, true), (2, 1, true)] {
+            let xdg = temp_xdg(&format!("fw-en-{scheme}-{layout}"));
+            write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, scheme), (ws::VAL_LAYOUT, layout)]);
+            let c = client_with_xdg(&xdg);
+            assert_eq!(c.full_width_enabled(), expected, "scheme={scheme} layout={layout}");
+            drop(c);
+            std::fs::remove_dir_all(&xdg).unwrap();
+        }
+    }
+
+    #[test]
+    fn settings_apply_0_to_1_follows_engine_welcome_and_authoritative_out() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-0to1");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 0)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            // Engine has not reloaded yet: Welcome reports KeyScheme=0 (config_gen=1).
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 0, 0));
+            let mut key_count = 0u32;
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::SetApp { .. } => {}
+                    ClientMsg::Key { .. } => {
+                        key_count += 1;
+                        match key_count {
+                            1 => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "測", false))),
+                            // Mid-composition Shift+Space while engine still on KeyScheme=0 (gen=1): authoritative false.
+                            2 => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "測", false))),
+                            // Next key signals engine reload to config_gen=2 (KeyScheme=1).
+                            3 => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(2, "測", false))),
+                            // Mid-composition Shift+Space under KeyScheme=1: authoritative true.
+                            _ => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(2, "測", true))),
+                        }
+                    }
+                    ClientMsg::GetConfig => send_sock_msg(&mut s, seq, &ServerMsg::Config(cfg_for(2, 1, 0))),
+                    _ => {}
+                }
+            }
+        });
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let prev = QuickSettings { key_scheme: 0, prediction: 1, rerank: 1, candidate_vertical: 1 };
+        let next = QuickSettings { key_scheme: 1, ..prev };
+        assert!(c.settings_apply_async(prev, next));
+        wait_writer_clean(&c);
+
+        // First key connects -> Welcome(gen=1, key_scheme=0) disables FullWidth.
+        let (f1, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(f1 & FULL_WIDTH != 0, "Welcome key_scheme=0 disabled FullWidth");
+        assert!(!c.full_width_enabled());
+
+        // Mid-composition Shift+Space while engine still on KeyScheme=0 stays false.
+        let (f2, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert_eq!(f2 & FULL_WIDTH, 0);
+        assert!(!c.full_width(&ctx));
+
+        // Engine reloads to config_gen=2, key_scheme=1 -> GetConfig sync re-enables FullWidth.
+        let (f3, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(f3 & FULL_WIDTH != 0, "reload to KeyScheme=1 re-enabled FullWidth");
+        assert!(c.full_width_enabled());
+
+        // Mid-composition Shift+Space reads authoritative Out.full_width == true.
+        let (f4, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f4 & FULL_WIDTH != 0);
+        assert!(c.full_width(&ctx));
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn focus_in_external_key_scheme_cross_0_disconnects_and_resets_full_width() {
+        use std::os::unix::net::UnixListener;
+        for start_scheme in [1u32, 2u32] {
+            let xdg = temp_xdg(&format!("fw-ext-{start_scheme}"));
+            write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, start_scheme)]);
+            let sock = xdg.join("engine.sock");
+            let l = UnixListener::bind(&sock).unwrap();
+            let server = std::thread::spawn(move || {
+                // Connection 1: Shift+Space sets authoritative full_width = true, then client disconnects on external -> 0.
+                let (mut s1, _) = l.accept().unwrap();
+                send_welcome_cfg(&mut s1, proto::BUILD_HASH, cfg_for(1, 1, 0));
+                while let Some(f) = read_sock_frame(&mut s1) {
+                    let (seq, m) = proto::decode_client(&f).unwrap();
+                    if matches!(m, ClientMsg::Key { .. }) {
+                        send_sock_msg(&mut s1, seq, &ServerMsg::Out(out_for_fw(1, "", true)));
+                    }
+                }
+                // Connection 2 (after external bounce back to start_scheme): fresh per-connection server_fw starts false.
+                let (mut s2, _) = l.accept().unwrap();
+                send_welcome_cfg(&mut s2, proto::BUILD_HASH, cfg_for(2, 1, 0));
+                let mut server_fw = false;
+                while let Some(f) = read_sock_frame(&mut s2) {
+                    let (seq, m) = proto::decode_client(&f).unwrap();
+                    if matches!(m, ClientMsg::Key { .. }) {
+                        server_fw = !server_fw;
+                        send_sock_msg(&mut s2, seq, &ServerMsg::Out(out_for_fw(2, "", server_fw)));
+                    }
+                }
+                server_fw
+            });
+
+            let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+            let mut ctx = c.new_ctx();
+            let (_, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+            assert!(c.full_width_enabled() && c.full_width(&ctx) && c.connected());
+
+            // External edit start_scheme -> 0, then focus_in past 1s throttle: must disconnect so server drops full_width.
+            write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 0)]);
+            c.base = Instant::now() - Duration::from_secs(2);
+            c.last_scheme_check_ms = 0;
+            c.focus_in(&mut ctx, b"kate");
+            assert!(!c.full_width_enabled());
+            assert!(!c.connected(), "external {start_scheme} -> 0 must disconnect to clear serve.rs full_width");
+            assert!(!c.full_width(&ctx));
+
+            // External edit back to start_scheme while disconnected.
+            write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, start_scheme)]);
+            c.last_scheme_check_ms = 0;
+            c.focus_in(&mut ctx, b"kate");
+            assert!(c.full_width_enabled());
+            assert!(!c.full_width(&ctx));
+
+            // Reconnect on Shift+Space: server_fw flips false -> true and client matches authoritative Out.full_width.
+            let (flags, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+            assert!(flags & FULL_WIDTH != 0);
+            assert!(c.full_width(&ctx), "client must match fresh server connection after external {start_scheme} -> 0 -> {start_scheme} bounce");
+
+            drop(c);
+            let server_fw = server.join().unwrap();
+            assert!(server_fw, "fresh server connection must agree with client full_width == true");
+            std::fs::remove_dir_all(&xdg).unwrap();
+        }
+    }
+
+    #[test]
+    fn retry_reconnect_shift_space_follows_authoritative_out() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-reconn");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let (gone_tx, gone_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            // Connection 1: Shift+Space turns full_width on, then server closes connection.
+            let (mut s1, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s1, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let _ = read_sock_frame(&mut s1).unwrap(); // SetApp
+            let (seq, _) = proto::decode_client(&read_sock_frame(&mut s1).unwrap()).unwrap();
+            send_sock_msg(&mut s1, seq, &ServerMsg::Out(out_for_fw(1, "", true)));
+            drop(s1);
+            gone_tx.send(()).unwrap();
+
+            // Connection 2: fresh connection starts with server full_width = false; Shift+Space toggles server to true.
+            let (mut s2, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s2, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s2) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s2, seq, &ServerMsg::Out(out_for_fw(1, "", true)));
+                    break;
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let (f1, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f1 & FULL_WIDTH != 0 && c.full_width(&ctx));
+
+        gone_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // RetryReconnect drops old conn (bumping fw_gen), reconnects, and applies authoritative full_width == true.
+        let (f2, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f2 & EAT != 0);
+        assert!(c.connected());
+        assert!(c.full_width(&ctx), "RetryReconnect Shift+Space must land at true (matching fresh server)");
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn shift_space_out_with_failed_get_config_disconnects_and_stays_false_on_reconnect() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-getcfg-fail");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            // Conn 1: Shift+Space replies Out(config_gen=2, full_width=true), then closes on GetConfig -> close == true.
+            let (mut s1, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s1, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s1) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::SetApp { .. } => {}
+                    ClientMsg::Key { .. } => send_sock_msg(&mut s1, seq, &ServerMsg::Out(out_for_fw(2, "", true))),
+                    ClientMsg::GetConfig => {
+                        drop(s1);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            // Conn 2: normal reconnect on a regular key.
+            let (mut s2, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s2, proto::BUILD_HASH, cfg_for(2, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s2) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s2, seq, &ServerMsg::Out(out_for_fw(2, "ㄘ", false)));
+                    break;
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let (f1, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f1 & EAT != 0);
+        assert!(!c.connected(), "GetConfig failure must disconnect");
+        assert!(!c.full_width(&ctx), "disconnected Shift+Space must not flip full_width to true");
+
+        // Reconnect on next key: full_width must remain false.
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(c.connected());
+        assert!(!c.full_width(&ctx), "full_width must remain false after reconnect");
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn pending_key_shift_space_survives_still_pending_tick_then_flips_on_reap() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-pending");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let _ = read_sock_frame(&mut s).unwrap(); // SetApp
+            let (seq, m) = proto::decode_client(&read_sock_frame(&mut s).unwrap()).unwrap();
+            assert!(matches!(m, ClientMsg::Key { .. }));
+            rx.recv().unwrap();
+            send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "", true)));
+            let _ = read_sock_frame(&mut s);
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let (f_key, o_key) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert_eq!(f_key & (EAT | POLL | FULL_WIDTH), EAT | POLL);
+        assert!(o_key.is_none());
+        assert!(!c.full_width(&ctx));
+        assert_eq!(c.conn.as_ref().unwrap().pending_key_ctx, Some((ctx.id, true)));
+
+        // At least one tick while StillPending: must NOT consume pending_key_ctx or flip.
+        std::thread::sleep(Duration::from_millis(35));
+        let (f_still, o_still) = c.tick(&mut ctx);
+        assert_eq!(f_still & (POLL | FULL_WIDTH), POLL);
+        assert!(o_still.is_none());
+        assert!(!c.full_width(&ctx));
+        assert_eq!(c.conn.as_ref().unwrap().pending_key_ctx, Some((ctx.id, true)), "StillPending must preserve pending_key_ctx");
+
+        // Now deliver Out(full_width=true) and reap on tick(): must sync full_width and emit APPLY | FULL_WIDTH.
+        tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reaped_flags = 0u32;
+        let mut reaped_out = None;
+        while Instant::now() < deadline && reaped_out.is_none() {
+            std::thread::sleep(Duration::from_millis(35));
+            let (f, o) = c.tick(&mut ctx);
+            if o.is_some() {
+                reaped_flags = f;
+                reaped_out = o;
+            }
+        }
+        assert!(reaped_out.is_some());
+        assert!(reaped_flags & (APPLY | FULL_WIDTH) == (APPLY | FULL_WIDTH), "reap must emit APPLY | FULL_WIDTH, got {reaped_flags}");
+        assert!(c.full_width(&ctx));
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn cross_ctx_reap_out_with_close_true_does_not_apply_to_other_ctx() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-cross-ctx");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let _ = read_sock_frame(&mut s).unwrap(); // SetApp
+            let (seq, _) = proto::decode_client(&read_sock_frame(&mut s).unwrap()).unwrap();
+            rx.recv().unwrap();
+            // Send Out with bumped config_gen=2 and preedit "測", then close on GetConfig so close == true!
+            send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(2, "測", true)));
+            sent_tx.send(()).unwrap();
+            let _ = read_sock_frame(&mut s); // GetConfig
+            drop(s);
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx1 = c.new_ctx();
+        let mut ctx2 = c.new_ctx();
+
+        let (f1, _) = c.key(&mut ctx1, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f1 & POLL != 0);
+        tx.send(()).unwrap();
+        sent_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // ctx2 presses a key: reap_owed runs for ctx2 while pending_key_ctx belongs to ctx1 AND GetConfig fails (close == true).
+        let (f2, o2) = c.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(f2 & EAT != 0);
+        assert!(o2.is_none(), "ctx2 must NOT receive ctx1's Out even when close == true");
+        assert!(!ctx2.composing(), "ctx2 must NOT take_out ctx1's preedit");
+        assert!(!c.connected(), "cross-ctx mismatch must disconnect");
+        assert!(!c.full_width(&ctx1) && !c.full_width(&ctx2));
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn pending_key_shift_space_on_release_disconnects_and_resets_full_width() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-rel-pending");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let _ = read_sock_frame(&mut s).unwrap(); // SetApp
+            // Key 1: Shift+Space -> authoritative full_width = true.
+            let (seq1, _) = proto::decode_client(&read_sock_frame(&mut s).unwrap()).unwrap();
+            send_sock_msg(&mut s, seq1, &ServerMsg::Out(out_for_fw(1, "", true)));
+            // Key 2: Shift+Space -> hold without answering so client enters PendingKey.
+            let _ = read_sock_frame(&mut s).unwrap();
+            // Expect EOF (disconnect), NOT a Release message!
+            let next = read_sock_frame(&mut s);
+            assert!(next.is_none(), "release with pending Shift+Space must disconnect without sending Release");
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let (_, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(c.full_width(&ctx));
+
+        let (f_pend, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f_pend & POLL != 0);
+        assert_eq!(c.conn.as_ref().unwrap().pending_key_ctx, Some((ctx.id, true)));
+
+        let f_rel = c.release(&mut ctx);
+        assert!(f_rel & FULL_WIDTH != 0, "release disconnecting pending Shift+Space must emit FULL_WIDTH, got {f_rel}");
+        assert!(!c.connected(), "release must force disconnect when pending Shift+Space is set");
+        assert!(!c.full_width(&ctx));
+
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn toggle_full_width_spawn_reap_password_clear_and_idle_reconnect() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        // (a) Missing engine -> returns REAP and spawns child.
+        let xdg1 = temp_xdg("fw-tog-reap");
+        write_conf_xdg(&xdg1, &[(ws::VAL_KEY_SCHEME, 1)]);
+        let sock1 = xdg1.join("engine.sock");
+        let fake = xdg1.join("fake-engine");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c1 = client_with_sock_and_xdg(&sock1, fake, true, &xdg1);
+        let mut ctx1 = c1.new_ctx();
+        let f_reap = c1.toggle_full_width(&mut ctx1, 0, b"kate");
+        assert!(f_reap & REAP != 0, "toggle_full_width on absent engine must return REAP");
+        assert!(!c1.full_width(&ctx1));
+        while c1.reap() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(c1);
+        std::fs::remove_dir_all(&xdg1).unwrap();
+
+        // (b) Composing + CAP_PASSWORD -> returns CLEAR, drops composition, does not flip or send SetFullWidth.
+        let xdg2 = temp_xdg("fw-tog-pw");
+        write_conf_xdg(&xdg2, &[(ws::VAL_KEY_SCHEME, 1)]);
+        let sock2 = xdg2.join("engine.sock");
+        let l2 = UnixListener::bind(&sock2).unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut s, _) = l2.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::Key { .. } => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "測", false))),
+                    ClientMsg::Release { .. } => break,
+                    ClientMsg::SetFullWidth { .. } => panic!("SetFullWidth must never be sent under CAP_PASSWORD"),
+                    _ => {}
+                }
+            }
+        });
+        let mut c2 = client_with_sock_and_xdg(&sock2, PathBuf::from("/nonexistent"), false, &xdg2);
+        let mut ctx2 = c2.new_ctx();
+        let (_, _) = c2.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(ctx2.composing());
+        let f_pw = c2.toggle_full_width(&mut ctx2, CAP_PASSWORD, b"kate");
+        assert_eq!(f_pw, CLEAR, "toggle_full_width entering Password mid-composition must return CLEAR");
+        assert!(!ctx2.composing());
+        assert!(!c2.full_width(&ctx2));
+        drop(c2);
+        server2.join().unwrap();
+        std::fs::remove_dir_all(&xdg2).unwrap();
+
+        // (c) Idle disconnect -> toggle_full_width reconnects on Step::Write and sends ClientMsg::SetFullWidth.
+        let xdg3 = temp_xdg("fw-tog-reconn");
+        write_conf_xdg(&xdg3, &[(ws::VAL_KEY_SCHEME, 1)]);
+        let sock3 = xdg3.join("engine.sock");
+        let l3 = UnixListener::bind(&sock3).unwrap();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+        let server3 = std::thread::spawn(move || {
+            // Conn 1: answers one empty key, then closes (idle exit).
+            let (mut s1, _) = l3.accept().unwrap();
+            send_welcome_cfg(&mut s1, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let _ = read_sock_frame(&mut s1).unwrap(); // SetApp
+            let (seq, _) = proto::decode_client(&read_sock_frame(&mut s1).unwrap()).unwrap();
+            send_sock_msg(&mut s1, seq, &ServerMsg::Out(out_for_fw(1, "", false)));
+            drop(s1);
+            closed_tx.send(()).unwrap();
+            // Conn 2: accepts reconnect from toggle_full_width and receives ClientMsg::SetFullWidth { on: true }.
+            let (mut s2, _) = l3.accept().unwrap();
+            send_welcome_cfg(&mut s2, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s2) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if let ClientMsg::SetFullWidth { on, .. } = m {
+                    assert!(on);
+                    send_sock_msg(&mut s2, seq, &ServerMsg::Out(out_for_fw(1, "", true)));
+                    break;
+                }
+            }
+        });
+        let mut c3 = client_with_sock_and_xdg(&sock3, PathBuf::from("/nonexistent"), false, &xdg3);
+        let mut ctx3 = c3.new_ctx();
+        let (_, _) = c3.key(&mut ctx3, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(!ctx3.composing());
+        closed_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let f_tog = c3.toggle_full_width(&mut ctx3, 0, b"kate");
+        assert!(f_tog & FULL_WIDTH != 0, "toggle_full_width after idle disconnect must reconnect and flip");
+        assert!(c3.connected() && c3.full_width(&ctx3));
+        drop(c3);
+        server3.join().unwrap();
+        std::fs::remove_dir_all(&xdg3).unwrap();
+    }
+
+    #[test]
+    fn full_width_isolated_across_contexts_and_authoritative_on_all_out_paths() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-iso");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 1)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let mut fw_set = HashSet::<u64>::new();
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::SetApp { .. } => {}
+                    ClientMsg::SetFullWidth { ctx, on } => {
+                        if on {
+                            fw_set.insert(ctx);
+                        } else {
+                            fw_set.remove(&ctx);
+                        }
+                        send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "", fw_set.contains(&ctx))));
+                    }
+                    ClientMsg::Key { ctx, key, .. } => {
+                        if key.kind == KIND_SPACE && key.modifiers == keys::MOD_SHIFT {
+                            if !fw_set.remove(&ctx) {
+                                fw_set.insert(ctx);
+                            }
+                            send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "", fw_set.contains(&ctx))));
+                        } else {
+                            let mut o = out_for_fw(1, "5", fw_set.contains(&ctx));
+                            o.pending = true;
+                            send_sock_msg(&mut s, seq, &ServerMsg::Out(o));
+                        }
+                    }
+                    ClientMsg::Poll { ctx, .. } => {
+                        // Simulate authoritative Out.full_width == true arriving on Poll Snapshot.
+                        fw_set.insert(ctx);
+                        let polled = proto::Polled {
+                            config_gen: 1,
+                            pending: false,
+                            pred_pending: false,
+                            what: proto::PollResult::Snapshot { snap: 1, out: out_for_fw(1, "之", true) },
+                        };
+                        send_sock_msg(&mut s, seq, &ServerMsg::Polled(polled));
+                    }
+                    ClientMsg::Pick { ctx, .. } => {
+                        // Simulate authoritative Out.full_width == false arriving on Pick.
+                        fw_set.remove(&ctx);
+                        send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "", false)));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx1 = c.new_ctx();
+        let mut ctx2 = c.new_ctx();
+
+        // ctx1 toggles via Shift+Space -> ctx1 true, ctx2 stays false.
+        let (f1, _) = c.key(&mut ctx1, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f1 & FULL_WIDTH != 0);
+        assert!(c.full_width(&ctx1) && !c.full_width(&ctx2));
+
+        // ctx2 toggles via SetFullWidth -> both true.
+        let f2 = c.toggle_full_width(&mut ctx2, 0, b"kate");
+        assert!(f2 & FULL_WIDTH != 0);
+        assert!(c.full_width(&ctx1) && c.full_width(&ctx2));
+
+        // ctx1 toggles back via SetFullWidth -> ctx1 false, ctx2 still true.
+        let f3 = c.toggle_full_width(&mut ctx1, 0, b"kate");
+        assert!(f3 & FULL_WIDTH != 0);
+        assert!(!c.full_width(&ctx1) && c.full_width(&ctx2));
+
+        // ctx1 types "5" (pending=true), tick() receives Snapshot with authoritative full_width=true -> flips to true!
+        let (f4, _) = c.key(&mut ctx1, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(f4 & POLL != 0);
+        std::thread::sleep(Duration::from_millis(35));
+        let (f_tick, o_tick) = c.tick(&mut ctx1);
+        assert!(f_tick & (APPLY | FULL_WIDTH) == (APPLY | FULL_WIDTH) && o_tick.is_some());
+        assert!(c.full_width(&ctx1), "Poll Snapshot must sync authoritative Out.full_width");
+
+        // ctx1 picks candidate with authoritative full_width=false -> flips to false!
+        let (f_pick, o_pick) = c.pick(&mut ctx1, 0, 0, b"kate");
+        assert!(f_pick & (APPLY | FULL_WIDTH) == (APPLY | FULL_WIDTH) && o_pick.is_some());
+        assert!(!c.full_width(&ctx1), "Pick must sync authoritative Out.full_width");
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn config_gen_advance_between_keys_clears_full_width_and_keeps_toggle_in_lockstep() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-cfggen");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let mut key_n = 0u32;
+            let mut srv_gen = 3u64;
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::SetApp { .. } => {}
+                    ClientMsg::Key { .. } => {
+                        key_n += 1;
+                        let (gen, fw) = match key_n {
+                            1 => (1, true),
+                            2 => (3, false),
+                            _ => (3, true),
+                        };
+                        send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(gen, "", fw)));
+                    }
+                    ClientMsg::SetFullWidth { on, .. } => {
+                        // Server received explicit SetFullWidth { on } at gen 5 and echoes authoritative `on`.
+                        srv_gen = 5;
+                        send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(5, "", on)));
+                    }
+                    ClientMsg::GetConfig => {
+                        send_sock_msg(&mut s, seq, &ServerMsg::Config(cfg_for(srv_gen, 1, 0)));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+
+        // Key 1: Shift+Space -> 全.
+        let (f1, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f1 & FULL_WIDTH != 0 && c.full_width(&ctx));
+
+        // Key 2: Space sees config_gen jump 1 -> 3 (authoritative false) -> clears client full_width & emits FULL_WIDTH!
+        let (f2, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, 0, false, 0, b"kate");
+        assert!(f2 & FULL_WIDTH != 0, "config_gen jump 1->3 must emit FULL_WIDTH, got {f2}");
+        assert!(!c.full_width(&ctx), "config_gen jump must clear client full_width in lockstep with serve.rs");
+
+        // Key 3: Shift+Space at gen 3 -> 全.
+        let (f3, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f3 & FULL_WIDTH != 0 && c.full_width(&ctx));
+
+        // Toggle via SetFullWidth { on: false } at gen 5 -> authoritative false AND stays connected at gen 5!
+        let f4 = c.toggle_full_width(&mut ctx, 0, b"kate");
+        assert!(f4 & FULL_WIDTH != 0 && !c.full_width(&ctx));
+        assert!(c.connected(), "SetFullWidth gen 5 must sync cleanly without disconnecting");
+        assert_eq!(c.conn.as_ref().unwrap().core.config.config_gen, 5);
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn full_width_cap_overflow_and_settings_apply_disconnect_emits_end() {
+        use std::os::unix::net::UnixListener;
+        // (a) 4097th context hitting FULL_WIDTH_MAX bumps fw_gen so earlier contexts read false.
+        let xdg = temp_xdg("fw-cap");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "", true)));
+                }
+            }
+        });
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx_first = c.new_ctx();
+        let mut ctx_new = c.new_ctx();
+        let (_, _) = c.key(&mut ctx_first, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(c.full_width(&ctx_first));
+        // Pre-fill conn.fw_ctxs to FULL_WIDTH_MAX (simulating 4096 contexts already toggled).
+        {
+            let set = &mut c.conn.as_mut().unwrap().fw_ctxs;
+            for id in 1000..(1000 + FULL_WIDTH_MAX as u64 - 1) {
+                set.insert(id);
+            }
+            assert_eq!(set.len(), FULL_WIDTH_MAX);
+        }
+        let (f_ov, _) = c.key(&mut ctx_new, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f_ov & FULL_WIDTH != 0);
+        assert!(c.full_width(&ctx_new), "4097th ctx must be true");
+        assert!(!c.full_width(&ctx_first), "overflow at FULL_WIDTH_MAX must invalidate earlier ctxs in lockstep with serve.rs");
+        // Normal release preserves full_width and returns PASS.
+        assert_eq!(c.release(&mut ctx_new), PASS);
+        assert!(c.full_width(&ctx_new));
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+
+        // (b) settings_apply_async KeyScheme switch while composing disconnects and emits END on next key.
+        let xdg2 = temp_xdg("fw-apply-end");
+        write_conf_xdg(&xdg2, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock2 = xdg2.join("engine.sock");
+        let l2 = UnixListener::bind(&sock2).unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut s1, _) = l2.accept().unwrap();
+            send_welcome_cfg(&mut s1, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s1) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s1, seq, &ServerMsg::Out(out_for_fw(1, "測", false)));
+                }
+            }
+            let (mut s2, _) = l2.accept().unwrap();
+            send_welcome_cfg(&mut s2, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s2) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s2, seq, &ServerMsg::Out(out_for_fw(1, "新", false)));
+                    break;
+                }
+            }
+        });
+
+        let mut c2 = client_with_sock_and_xdg(&sock2, PathBuf::from("/nonexistent"), false, &xdg2);
+        let mut ctx2 = c2.new_ctx();
+        let (_, _) = c2.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(ctx2.composing());
+
+        let q2 = QuickSettings { key_scheme: 2, prediction: 1, rerank: 1, candidate_vertical: 1 };
+        let q1 = QuickSettings { key_scheme: 1, ..q2 };
+        assert!(c2.settings_apply_async(q2, q1));
+        assert!(!c2.connected(), "KeyScheme 2 -> 1 must disconnect immediately");
+        assert!(c2.full_width_enabled(), "KeyScheme 1 still enables FullWidth on Layout 0");
+
+        let (f_next, o_next) = c2.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(f_next & END != 0, "next key after out-of-band disconnect while composing must emit END, got {f_next}");
+        assert!(o_next.is_some() && ctx2.composing());
+
+        drop(c2);
+        server2.join().unwrap();
+        std::fs::remove_dir_all(&xdg2).unwrap();
+    }
+
+    #[test]
+    fn post_disconnect_shift_space_and_pick_emit_end() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-p1-snap");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s1, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s1) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s1, seq, &ServerMsg::Out(out_for_fw(1, "測", false)));
+                }
+            }
+            let (mut s2, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s2, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s2) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if let ClientMsg::Key { key, .. } = m {
+                    if key.kind == KIND_SPACE && key.modifiers == keys::MOD_SHIFT {
+                        send_sock_msg(&mut s2, seq, &ServerMsg::Out(out_for_fw(1, "", true)));
+                    } else {
+                        send_sock_msg(&mut s2, seq, &ServerMsg::Out(out_for_fw(1, "測", true)));
+                    }
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(ctx.composing());
+        c.disconnect();
+        let (f_ss, _) = c.key(&mut ctx, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f_ss & END != 0, "post-disconnect Shift+Space while composing must emit END, got {f_ss}");
+        assert!(f_ss & FULL_WIDTH != 0, "post-disconnect Shift+Space must sync authoritative FULL_WIDTH, got {f_ss}");
+        assert!(c.full_width(&ctx), "client must match fresh server connection (true)");
+
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(ctx.composing());
+        c.disconnect();
+        let (f_pick, o_pick) = c.pick(&mut ctx, 0, 0, b"kate");
+        assert!(f_pick & END != 0, "pick on disconnected composing ctx must emit END, got {f_pick}");
+        assert!(o_pick.is_none() && !ctx.composing());
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn owed_out_with_close_folds_preedit_into_commit_without_end() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("fw-p2-owed");
+        write_conf_xdg(&xdg, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            // Conn 1: hold first key to enter PendingKey, then reply Out(commit="舊", preedit="測", gen=2) and close on GetConfig.
+            let (mut s1, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s1, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let _ = read_sock_frame(&mut s1).unwrap(); // SetApp
+            let (seq1, _) = proto::decode_client(&read_sock_frame(&mut s1).unwrap()).unwrap();
+            rx.recv().unwrap();
+            let mut owed_out = out_for(2, "測");
+            owed_out.commit = "舊".encode_utf16().collect();
+            send_sock_msg(&mut s1, seq1, &ServerMsg::Out(owed_out));
+            sent_tx.send(()).unwrap();
+            let _ = read_sock_frame(&mut s1); // GetConfig -> drop socket so close == true
+            drop(s1);
+
+            // Conn 2: reconnect on next key and reply Out(preedit="新").
+            let (mut s2, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s2, proto::BUILD_HASH, cfg_for(2, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s2) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s2, seq, &ServerMsg::Out(out_for(2, "新")));
+                    break;
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let (f1, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(f1 & POLL != 0);
+        tx.send(()).unwrap();
+        sent_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Next key reaps owed Out (close==true), folds "測" into "舊" without END, reconnects, and returns Out(commit="舊測", preedit="新").
+        let (f2, o2) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(f2 & END, 0, "END must never travel alongside an owed+new Out, got flags={f2}");
+        let out = o2.expect("expected reconnected Out");
+        assert_eq!(String::from_utf16(&out.commit).unwrap(), "舊測");
+        assert_eq!(String::from_utf16(&out.preedit).unwrap(), "新");
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn zero_byte_get_config_timeout_disconnects_on_key_and_pick() {
+        use std::os::unix::net::UnixListener;
+        // (a) 0-byte GetConfig timeout (keep==true) on config_gen-advancing Shift+Space must disconnect.
+        let xdg1 = temp_xdg("fw-p2-getcfg-to");
+        write_conf_xdg(&xdg1, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock1 = xdg1.join("engine.sock");
+        let l1 = UnixListener::bind(&sock1).unwrap();
+        let server1 = std::thread::spawn(move || {
+            let (mut s, _) = l1.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            let mut key_n = 0u32;
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::Key { .. } => {
+                        key_n += 1;
+                        let (gen, fw) = if key_n == 1 { (1, true) } else { (2, true) };
+                        send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(gen, "", fw)));
+                    }
+                    ClientMsg::GetConfig => {
+                        std::thread::sleep(Duration::from_millis(80));
+                        if let Some(frame) = proto::encode_server(seq, &ServerMsg::Config(cfg_for(2, 1, 0))) {
+                            let _ = std::io::Write::write_all(&mut s, &frame);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut c1 = client_with_sock_and_xdg(&sock1, PathBuf::from("/nonexistent"), false, &xdg1);
+        let mut ctx1 = c1.new_ctx();
+        let (f_on, _) = c1.key(&mut ctx1, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f_on & FULL_WIDTH != 0 && c1.full_width(&ctx1));
+
+        let (f_to, _) = c1.key(&mut ctx1, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f_to & FULL_WIDTH != 0, "0-byte GetConfig timeout disconnect must emit FULL_WIDTH, got {f_to}");
+        assert!(!c1.connected(), "stale config_gen after 0-byte GetConfig timeout must disconnect");
+        assert!(!c1.full_width(&ctx1));
+
+        drop(c1);
+        server1.join().unwrap();
+        std::fs::remove_dir_all(&xdg1).unwrap();
+
+        // (b) Pick with config_gen jump and 0-byte GetConfig timeout disconnects and emits FULL_WIDTH.
+        let xdg2 = temp_xdg("fw-pick-getcfg-to");
+        write_conf_xdg(&xdg2, &[(ws::VAL_KEY_SCHEME, 2)]);
+        let sock2 = xdg2.join("engine.sock");
+        let l2 = UnixListener::bind(&sock2).unwrap();
+        let server2 = std::thread::spawn(move || {
+            let (mut s, _) = l2.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg_for(1, 1, 0));
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::Key { .. } => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(1, "", true))),
+                    ClientMsg::Pick { .. } => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for_fw(2, "", false))),
+                    ClientMsg::GetConfig => {
+                        std::thread::sleep(Duration::from_millis(80));
+                        if let Some(frame) = proto::encode_server(seq, &ServerMsg::Config(cfg_for(2, 1, 0))) {
+                            let _ = std::io::Write::write_all(&mut s, &frame);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut c2 = client_with_sock_and_xdg(&sock2, PathBuf::from("/nonexistent"), false, &xdg2);
+        let mut ctx2 = c2.new_ctx();
+        let (f_on, _) = c2.key(&mut ctx2, SPACE_SYM, SPACE_CODE, ks::SHIFT, false, 0, b"kate");
+        assert!(f_on & FULL_WIDTH != 0 && c2.full_width(&ctx2));
+        let (f_pick, _) = c2.pick(&mut ctx2, 0, 0, b"kate");
+        assert!(f_pick & FULL_WIDTH != 0, "Pick with stale config_gen after 0-byte GetConfig timeout must emit FULL_WIDTH, got {f_pick}");
+        assert!(!c2.connected() && !c2.full_width(&ctx2));
+        drop(c2);
+        server2.join().unwrap();
+        std::fs::remove_dir_all(&xdg2).unwrap();
+    }
+
+    // ---- CjkSpacing security regression tests (LINUX-PARITY-2 SEC-1, SEC-2, SEC-4, SEC-6) ----
+
+    const A_SYM: u32 = b'a' as u32;
+    const A_CODE: u32 = 30 + 8;
+    const SHIFT_R_CODE: u32 = 54 + 8;
+
+    fn cjk_cfg(config_gen: u64, cjk_spacing: bool, shift_toggle: bool) -> ClientConfig {
+        ClientConfig { config_gen, key_scheme: 1, layout: 0, cjk_spacing, shift_toggle, shift_side: 0, ..ClientConfig::default() }
+    }
+
+    #[test]
+    fn sec1_ctx_starts_fail_closed_and_update_recomputes_exclusion() {
+        let xdg = temp_xdg("cjk-sec1");
+        let mut c = client_with_xdg(&xdg);
+        let mut ctx = c.new_ctx();
+
+        // Pre-focus_in / pre-update: Ctx MUST start fail-closed (both excluded_* == true).
+        assert!(ctx.excluded_commit && ctx.excluded_ascii);
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        let mut o = out_for(1, "");
+        o.commit = "我用GPT寫".encode_utf16().collect();
+        assert!(apply_cjk_commit(&mut ctx, true, true, &mut o));
+        assert_eq!(String::from_utf16(&o.commit).unwrap(), "我用GPT寫");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+
+        // update() with normal app clears both flags.
+        assert_eq!(c.update(&mut ctx, 0, b"kate"), PASS);
+        assert!(!ctx.excluded_commit && !ctx.excluded_ascii);
+        ctx.last_char_kind = LastCharKind::Han;
+
+        // Mid-session update() to excluded terminal/invalid UTF-8/control char recomputes both flags & resets last_char_kind.
+        for bad in [&b"konsole"[..], &b"app.devsuite.ptyxis"[..], &b"\xff"[..], &b"kate\n"[..]] {
+            assert_eq!(c.update(&mut ctx, 0, b"kate"), PASS);
+            ctx.last_char_kind = LastCharKind::Han;
+            assert_eq!(c.update(&mut ctx, 0, bad), PASS);
+            assert!(ctx.excluded_commit && ctx.excluded_ascii, "expected excluded for {bad:?}");
+            assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        }
+
+        // focus_in() resets last_char_kind and recomputes exclusions (empty program: commit allowed, ascii excluded).
+        assert_eq!(c.update(&mut ctx, 0, b"kate"), PASS);
+        ctx.last_char_kind = LastCharKind::Han;
+        c.focus_in(&mut ctx, b"");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        assert!(!ctx.excluded_commit && ctx.excluded_ascii);
+
+        drop(c);
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn sec2_private_to_normal_no_leak_and_rule21_guards() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("cjk-sec2");
+        write_conf_xdg(&xdg, &[(ws::VAL_CJK_SPACING, 1), (ws::VAL_SHIFT_TOGGLE, 1)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cjk_cfg(1, true, true));
+            let mut key_n = 0u32;
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if let ClientMsg::Key { .. } = m {
+                    key_n += 1;
+                    let out = match key_n {
+                        // 1: Normal commit "測試" after PrivateOnly English 'a' -> must NOT have leading space.
+                        1 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測試".encode_utf16().collect();
+                            o
+                        }
+                        // 2: Start composing "測" under CAP_SENSITIVE.
+                        2 => out_for(1, "測"),
+                        // 3: Return to Normal, press 'a' -> Rule 21 (!handled) commits "測" verbatim and must NOT inject " a".
+                        3 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o.handled = false;
+                            o
+                        }
+                        // 4: Normal commit "測" -> sets Han.
+                        4 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o
+                        }
+                        // 5: Rule 21 with core_error=true -> must NOT inject and must reset to Unknown.
+                        5 => {
+                            let mut o = out_for(1, "");
+                            o.core_error = true;
+                            o.handled = false;
+                            o
+                        }
+                        // 6: Normal commit "測" -> sets Han.
+                        6 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o
+                        }
+                        // 7: Rule 21 with non-empty preedit -> must NOT inject and must reset to Unknown.
+                        7 => {
+                            let mut o = out_for(1, "ㄘ");
+                            o.handled = false;
+                            o
+                        }
+                        // 8: Normal commit "測" -> sets Han.
+                        8 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o
+                        }
+                        // 9: Rule 21 with candidate_selected >= 0 -> must NOT inject and must reset to Unknown.
+                        9 => {
+                            let mut o = out_for(1, "ㄘ");
+                            o.candidates = vec!["測".encode_utf16().collect()];
+                            o.candidate_selected = 0;
+                            o.candidate_total = 1;
+                            o.handled = false;
+                            o
+                        }
+                        // 10: Normal commit "測" with empty program -> sets Han.
+                        10 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測".encode_utf16().collect();
+                            o
+                        }
+                        // 11: Rule 21 with empty program -> excluded_ascii blocks injection & resets to Unknown.
+                        _ => {
+                            let mut o = out_for(1, "");
+                            o.handled = false;
+                            o
+                        }
+                    };
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out));
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        c.focus_in(&mut ctx, b"kate");
+        // Connect first via an initial commit so Welcome sets shift_toggle=true, cjk_spacing=true.
+        // Instead, trigger English mode under CAP_SENSITIVE after Welcome:
+        // First connect via key 1? Better: toggle ascii directly after connecting, or do PrivateOnly -> Normal first!
+        ctx.ascii = true;
+        ctx.last_char_kind = LastCharKind::Han;
+        // (a) Under CAP_SENSITIVE: English 'a' must pass through and reset last_char_kind = Unknown (never Ascii).
+        let (f_priv, o_priv) = c.key(&mut ctx, A_SYM, A_CODE, 0, false, CAP_SENSITIVE, b"kate");
+        assert_eq!(f_priv, PASS);
+        assert!(o_priv.is_none());
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        // Return to Normal + Chinese: commit "測試" must have NO leading space (zero cross-privacy leak).
+        ctx.ascii = false;
+        let (_, o1) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(String::from_utf16(&o1.unwrap().commit).unwrap(), "測試");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+
+        // (b) Sticky private composition -> Normal -> Rule 21 (!handled) reuses blocked_before_end.
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, CAP_SENSITIVE, b"kate");
+        assert!(ctx.composing());
+        let (f3, o3) = c.key(&mut ctx, A_SYM, A_CODE, 0, false, 0, b"kate");
+        assert_eq!(f3 & EAT, 0, "sticky-private Rule 21 must not eat/inject");
+        assert_eq!(String::from_utf16(&o3.unwrap().commit).unwrap(), "測");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+
+        // (c) Rule 21 with core_error, non-empty preedit, or candidate_selected >= 0 must fail closed.
+        for _ in 0..3 {
+            let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+            assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+            let (f_r21, o_r21) = c.key(&mut ctx, A_SYM, A_CODE, 0, false, 0, b"kate");
+            assert_eq!(f_r21 & EAT, 0);
+            assert!(o_r21.unwrap().commit.is_empty());
+            assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+            ctx.end();
+        }
+
+        // (d) Empty program allows commit spacing (sets Han) but Rule 21 resets to Unknown without injecting.
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+        let (f_emp, o_emp) = c.key(&mut ctx, A_SYM, A_CODE, 0, false, 0, b"");
+        assert_eq!(f_emp & EAT, 0);
+        assert!(o_emp.unwrap().commit.is_empty());
+        assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn sec4_english_blocked_or_pending_and_unsynced_config_gen_fail_closed() {
+        use std::os::unix::net::UnixListener;
+        // (a) Blocked client or active PendingKey must suppress English-mode synthetic injection and reset to Unknown.
+        let xdg1 = temp_xdg("cjk-sec4-blk");
+        write_conf_xdg(&xdg1, &[(ws::VAL_CJK_SPACING, 1)]);
+        let mut c1 = client_with_xdg(&xdg1);
+        let mut ctx1 = c1.new_ctx();
+        c1.focus_in(&mut ctx1, b"kate");
+        ctx1.ascii = true;
+
+        // Permanent breaker blocks injection.
+        ctx1.last_char_kind = LastCharKind::Han;
+        c1.br.permanent = true;
+        let (f_b, o_b) = c1.key(&mut ctx1, A_SYM, A_CODE, 0, false, 0, b"kate");
+        assert_eq!(f_b, PASS);
+        assert!(o_b.is_none());
+        assert_eq!(ctx1.last_char_kind, LastCharKind::Unknown);
+
+        // PendingKey in poller blocks injection.
+        c1.br.permanent = false;
+        ctx1.last_char_kind = LastCharKind::Han;
+        ctx1.poller.enter_pending_key(c1.now());
+        let (f_p, o_p) = c1.key(&mut ctx1, A_SYM, A_CODE, 0, false, 0, b"kate");
+        assert_eq!(f_p, PASS);
+        assert!(o_p.is_none());
+        assert_eq!(ctx1.last_char_kind, LastCharKind::Unknown);
+        drop(c1);
+        std::fs::remove_dir_all(&xdg1).unwrap();
+
+        // (b) 0-byte GetConfig timeout (keep==true) AND broken-pipe GetConfig (!keep) on bumped config_gen fail closed.
+        for close_on_get_config in [false, true] {
+            let xdg2 = temp_xdg(&format!("cjk-sec4-gen-{close_on_get_config}"));
+            write_conf_xdg(&xdg2, &[(ws::VAL_CJK_SPACING, 1)]);
+            let sock2 = xdg2.join("engine.sock");
+            let l2 = UnixListener::bind(&sock2).unwrap();
+            let server2 = std::thread::spawn(move || {
+                let (mut s, _) = l2.accept().unwrap();
+                send_welcome_cfg(&mut s, proto::BUILD_HASH, cjk_cfg(1, true, false));
+                let mut key_n = 0u32;
+                while let Some(f) = read_sock_frame(&mut s) {
+                    let (seq, m) = proto::decode_client(&f).unwrap();
+                    match m {
+                        ClientMsg::Key { .. } => {
+                            key_n += 1;
+                            let mut o = out_for(if key_n == 1 { 1 } else { 2 }, "");
+                            o.commit = (if key_n == 1 { "測試" } else { "我用GPT寫" }).encode_utf16().collect();
+                            send_sock_msg(&mut s, seq, &ServerMsg::Out(o));
+                        }
+                        ClientMsg::GetConfig => {
+                            if close_on_get_config {
+                                drop(s);
+                                break;
+                            } else {
+                                std::thread::sleep(Duration::from_millis(80));
+                                if let Some(frame) = proto::encode_server(seq, &ServerMsg::Config(cjk_cfg(2, false, false))) {
+                                    let _ = std::io::Write::write_all(&mut s, &frame);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let mut c2 = client_with_sock_and_xdg(&sock2, PathBuf::from("/nonexistent"), false, &xdg2);
+            let mut ctx2 = c2.new_ctx();
+            c2.focus_in(&mut ctx2, b"kate");
+            let (_, o1) = c2.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+            assert_eq!(String::from_utf16(&o1.unwrap().commit).unwrap(), "測試");
+            assert_eq!(ctx2.last_char_kind, LastCharKind::Han);
+
+            // Key 2 returns config_gen=2 with failed/timed-out GetConfig -> MUST fail closed (no spacing, Unknown).
+            let (_, o2) = c2.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+            assert_eq!(String::from_utf16(&o2.unwrap().commit).unwrap(), "我用GPT寫");
+            assert_eq!(ctx2.last_char_kind, LastCharKind::Unknown);
+            assert!(!c2.connected());
+
+            drop(c2);
+            server2.join().unwrap();
+            std::fs::remove_dir_all(&xdg2).unwrap();
+        }
+    }
+
+    #[test]
+    fn sec6_fresh_window_english_to_chinese_took_over_spaces_commit() {
+        use std::os::unix::net::UnixListener;
+        let xdg = temp_xdg("cjk-sec6-to");
+        write_conf_xdg(&xdg, &[(ws::VAL_CJK_SPACING, 1), (ws::VAL_SHIFT_TOGGLE, 1)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cjk_cfg(1, true, true));
+            let mut key_n = 0u32;
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if let ClientMsg::Key { .. } = m {
+                    key_n += 1;
+                    let out = match key_n {
+                        // ctx1 initial connection key
+                        1 => out_for(1, ""),
+                        // ctx2 first Chinese key takes over ownership from ctx1 with empty commit
+                        2 => {
+                            let mut o = out_for(1, "ㄘ");
+                            o.took_over = true;
+                            o
+                        }
+                        // ctx2 Enter commits "測試" -> must see Ascii preserved across took_over and emit " 測試".
+                        _ => {
+                            let mut o = out_for(1, "");
+                            o.commit = "測試".encode_utf16().collect();
+                            o
+                        }
+                    };
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out));
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx1 = c.new_ctx();
+        let (_, _) = c.key(&mut ctx1, H_SYM, H_CODE, 0, false, 0, b"kate");
+
+        // Fresh window (ctx2): right-Shift to English, type 'a' (sets Ascii), right-Shift back to Chinese,
+        // first key returns took_over=true (preserves Ascii), commit "測試" -> " 測試".
+        let mut ctx2 = c.new_ctx();
+        c.focus_in(&mut ctx2, b"kate");
+        let _ = c.key(&mut ctx2, XK_SHIFT_R, SHIFT_R_CODE, 0, false, 0, b"kate");
+        let (fm1, _) = c.key(&mut ctx2, XK_SHIFT_R, SHIFT_R_CODE, 0, true, 0, b"kate");
+        assert!(fm1 & MODE != 0 && ctx2.ascii());
+        let (fa, oa) = c.key(&mut ctx2, A_SYM, A_CODE, 0, false, 0, b"kate");
+        assert_eq!(fa, PASS);
+        assert!(oa.is_none());
+        assert_eq!(ctx2.last_char_kind, LastCharKind::Ascii);
+        let _ = c.key(&mut ctx2, XK_SHIFT_R, SHIFT_R_CODE, 0, false, 0, b"kate");
+        let (fm2, _) = c.key(&mut ctx2, XK_SHIFT_R, SHIFT_R_CODE, 0, true, 0, b"kate");
+        assert!(fm2 & MODE != 0 && !ctx2.ascii());
+
+        let (_, _) = c.key(&mut ctx2, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(ctx2.last_char_kind, LastCharKind::Ascii, "normal took_over with empty commit must preserve Ascii");
+        let (_, oc) = c.key(&mut ctx2, 0xff0d, 28 + 8, 0, false, 0, b"kate");
+        assert_eq!(String::from_utf16(&oc.unwrap().commit).unwrap(), " 測試");
+        assert_eq!(ctx2.last_char_kind, LastCharKind::Han);
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn ctrl_semicolon_clipboard_vs_ctrl_shift_semicolon_and_mid_composition() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        const SEMI_SYM: u32 = b';' as u32;
+        const COLON_SYM: u32 = b':' as u32;
+        const SEMI_CODE: u32 = 39 + 8;
+        const RET_SYM: u32 = 0xff0d;
+        const RET_CODE: u32 = 28 + 8;
+
+        // (a) Disconnected with a spawnable fake engine: idle plain Ctrl+; and idle CapsLock + Ctrl+;
+        //     must stay local passthrough without connecting or spawning, and reset last_char_kind.
+        let xdg_idle = temp_xdg("ctrl-semi-idle");
+        let sock_absent = xdg_idle.join("absent.sock");
+        let fake_engine = xdg_idle.join("fake-engine");
+        std::fs::write(&fake_engine, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut c_idle = client_with_sock_and_xdg(&sock_absent, fake_engine, true, &xdg_idle);
+        let mut ctx_idle = c_idle.new_ctx();
+        for states in [ks::CTRL, ks::CTRL | ks::CAPS] {
+            ctx_idle.last_char_kind = LastCharKind::Han;
+            let (f, o) = c_idle.key(&mut ctx_idle, SEMI_SYM, SEMI_CODE, states, false, 0, b"kate");
+            assert_eq!(f, PASS, "idle Ctrl+; states={states:#x} must pass through locally");
+            assert!(o.is_none());
+            assert!(!c_idle.connected() && c_idle.child().is_none(), "must not connect or spawn");
+            assert_eq!(ctx_idle.last_char_kind, LastCharKind::Unknown);
+        }
+        drop(c_idle);
+        std::fs::remove_dir_all(&xdg_idle).unwrap();
+
+        // (b) Connected to a mock server: idle Ctrl+Shift+; reaches the core, idle plain / CapsLock Ctrl+;
+        //     never reaches the server, mid-composition Ctrl+; reaches the core, and CAP_PASSWORD blocks Ctrl+Shift+;.
+        let xdg = temp_xdg("ctrl-semi-fwd");
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let cfg = ClientConfig { ctrl_punct: true, shift_toggle: false, ..ClientConfig::default() };
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg);
+            let mut seen: Vec<(u32, u32, u32)> = Vec::new();
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if let ClientMsg::Key { key, .. } = m {
+                    seen.push((key.kind, key.ch, key.modifiers));
+                    let out = match seen.len() {
+                        // 1: idle Ctrl+Shift+; -> preedit "："
+                        1 => out_for(1, "："),
+                        // 2: Return -> commit "："
+                        2 => {
+                            let mut o = out_for(1, "");
+                            o.commit = "：".encode_utf16().collect();
+                            o
+                        }
+                        // 3: 'h' -> composing "測"
+                        3 => out_for(1, "測"),
+                        // 4: mid-composition Ctrl+; -> preedit "測；"
+                        _ => out_for(1, "測；"),
+                    };
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out));
+                }
+            }
+            seen
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+
+        // Idle Ctrl+Shift+; forwards to core.
+        let (f1, o1) = c.key(&mut ctx, COLON_SYM, SEMI_CODE, ks::CTRL | ks::SHIFT, false, 0, b"kate");
+        assert_eq!(f1 & (EAT | APPLY), EAT | APPLY);
+        assert_eq!(String::from_utf16(&o1.unwrap().preedit).unwrap(), "：");
+        assert!(ctx.composing());
+
+        // Return commits and returns to idle.
+        let (f2, o2) = c.key(&mut ctx, RET_SYM, RET_CODE, 0, false, 0, b"kate");
+        assert_eq!(f2 & (EAT | APPLY), EAT | APPLY);
+        assert_eq!(String::from_utf16(&o2.unwrap().commit).unwrap(), "：");
+        assert!(!ctx.composing());
+
+        // While connected and idle: plain Ctrl+; and CapsLock + Ctrl+; stay local (never sent to server).
+        for states in [ks::CTRL, ks::CTRL | ks::CAPS] {
+            ctx.last_char_kind = LastCharKind::Han;
+            let (f, o) = c.key(&mut ctx, SEMI_SYM, SEMI_CODE, states, false, 0, b"kate");
+            assert_eq!(f, PASS);
+            assert!(o.is_none());
+            assert_eq!(ctx.last_char_kind, LastCharKind::Unknown);
+        }
+
+        // Under CAP_PASSWORD: even Ctrl+Shift+; must stay passthrough and never reach the server.
+        let (fpw, opw) = c.key(&mut ctx, COLON_SYM, SEMI_CODE, ks::CTRL | ks::SHIFT, false, CAP_PASSWORD, b"kate");
+        assert_eq!(fpw, PASS);
+        assert!(opw.is_none());
+
+        // Mid-composition Ctrl+; forwards to core.
+        let (f3, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(f3 & (EAT | APPLY), EAT | APPLY);
+        assert!(ctx.composing());
+        let (f4, o4) = c.key(&mut ctx, SEMI_SYM, SEMI_CODE, ks::CTRL, false, 0, b"kate");
+        assert_eq!(f4 & (EAT | APPLY), EAT | APPLY);
+        assert_eq!(String::from_utf16(&o4.unwrap().preedit).unwrap(), "測；");
+
+        drop(c);
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (keys::KIND_CHAR, u32::from(';'), keys::MOD_CONTROL | keys::MOD_SHIFT),
+                (3, 0, 0),
+                (keys::KIND_CHAR, u32::from('h'), 0),
+                (keys::KIND_CHAR, u32::from(';'), keys::MOD_CONTROL),
+            ]
+        );
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    // ---- SimplifiedOutput regression tests (LINUX-PARITY-4, SEC-02 & SEC-05) ----
+
+    #[test]
+    fn simplified_slot4_failure_rolls_back_immediately_and_does_not_spin_quick_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let xdg = temp_xdg("simp-fail");
+        let bdir = xdg.join("bopomola");
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::set_permissions(&bdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real = xdg.join("real.conf");
+        std::fs::write(&real, "SimplifiedOutput=0\n").unwrap();
+        let conf = bdir.join("settings.conf");
+        std::os::unix::fs::symlink(&real, &conf).unwrap();
+
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let cfg = ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() };
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg);
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(1, "")));
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let (tx_cleared, rx_cleared) = mpsc::channel();
+        let cleared_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cc = Arc::clone(&cleared_count);
+        *c.writer.hooks.on_in_flight_cleared.lock().unwrap() = Some(Box::new(move || {
+            cc.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _ = tx_cleared.send(());
+        }));
+
+        let mut ctx = c.new_ctx();
+        // Connect first (config_gen = 1, simplified_output = false).
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(c.connected() && !c.simplified_output());
+
+        // (1) Toggle -> optimistic true; background write fails on symlink settings.conf -> failed_slots[4] = true.
+        let ft = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft & SIMPLIFIED != 0 && c.simplified_output());
+        rx_cleared.recv_timeout(Duration::from_secs(5)).expect("slot 4 write finished");
+        assert_eq!(cleared_count.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // (3) settings_apply_async(prev, prev) must NOT wake the writer on failed_slots[4] (`failed_slots[..4]`).
+        let qs = c.settings_read();
+        assert!(c.settings_apply_async(qs, qs));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cleared_count.load(std::sync::atomic::Ordering::Acquire), 1, "failed_slots[4] must not spin quick settings");
+
+        // (1) Next tick / key / release while connected with unchanged config_gen rolls back immediately and emits SIMPLIFIED.
+        let (ftick, _) = c.tick(&mut ctx);
+        assert!(ftick & SIMPLIFIED != 0, "tick must emit SIMPLIFIED on failed slot 4 rollback");
+        assert!(!c.simplified_output(), "simplified_output rolled back to false");
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        // Same test for key() path: toggle again -> fails -> key() rolls back with SIMPLIFIED.
+        let ft2 = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft2 & SIMPLIFIED != 0 && c.simplified_output());
+        rx_cleared.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (fkey, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(fkey & SIMPLIFIED != 0 && !c.simplified_output());
+
+        // (2) Click 1 fails -> replace symlink with regular writable file -> Click 2 retries `1` (not `0`)!
+        let ft3 = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft3 & SIMPLIFIED != 0 && c.simplified_output());
+        rx_cleared.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Fix settings.conf before Click 2 (without calling tick/key in between).
+        std::fs::remove_file(&conf).unwrap();
+        std::fs::write(&conf, "SimplifiedOutput=0\n").unwrap();
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ft4 = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft4 & SIMPLIFIED != 0 && c.simplified_output());
+        rx_cleared.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(c);
+        server.join().unwrap();
+
+        let persisted = sf::parse(&std::fs::read_to_string(&conf).unwrap());
+        assert!(persisted.simplified_output, "second click after failure must retry 1, not write 0");
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn simplified_settle_window_prevents_flicker_and_expiry_reconciles() {
+        use std::os::unix::net::UnixListener;
+
+        let xdg = temp_xdg("simp-settle");
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let cfg = ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() };
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg);
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                if matches!(m, ClientMsg::Key { .. }) {
+                    send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(1, "")));
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        let mut ctx = c.new_ctx();
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(c.connected() && !c.simplified_output());
+
+        // Toggle on -> settle window active; stale ClientConfig { simplified_output: false } must NOT flicker back.
+        let ft = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(ft & SIMPLIFIED != 0 && c.simplified_output());
+        let (f_mid, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert_eq!(f_mid & SIMPLIFIED, 0, "stale engine config during settle window must not flicker");
+        assert!(c.simplified_output());
+
+        // Expire the 3 s settle window while engine still reports simplified_output = false: next key reconciles.
+        c.simplified_settle_until_ms = Some(0);
+        let (f_exp, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(f_exp & SIMPLIFIED != 0, "settle expiry must emit SIMPLIFIED and reconcile");
+        assert!(!c.simplified_output());
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn simplified_external_edit_synced_on_connected_focus_in_and_password_rejected() {
+        use std::os::unix::net::UnixListener;
+
+        let xdg = temp_xdg("simp-focus-pw");
+        write_conf_xdg(&xdg, &[(ws::VAL_SIMPLIFIED_OUTPUT, 0)]);
+        let sock = xdg.join("engine.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let cfg = ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() };
+            send_welcome_cfg(&mut s, proto::BUILD_HASH, cfg);
+            while let Some(f) = read_sock_frame(&mut s) {
+                let (seq, m) = proto::decode_client(&f).unwrap();
+                match m {
+                    ClientMsg::Key { .. } => send_sock_msg(&mut s, seq, &ServerMsg::Out(out_for(1, "測"))),
+                    ClientMsg::Release { .. } => {}
+                    _ => {}
+                }
+            }
+        });
+
+        let mut c = client_with_sock_and_xdg(&sock, PathBuf::from("/nonexistent"), false, &xdg);
+        assert!(!c.simplified_output() && !c.config.simplified_output);
+        let mut ctx = c.new_ctx();
+        let (_, _) = c.key(&mut ctx, H_SYM, H_CODE, 0, false, 0, b"kate");
+        assert!(c.connected() && ctx.composing());
+
+        // (6) CAP_PASSWORD mid-composition: returns CLEAR, drops composition, does NOT flip or write settings.conf.
+        let f_pw = c.toggle_simplified_output(&mut ctx, CAP_PASSWORD, b"kate");
+        assert_eq!(f_pw & CLEAR, CLEAR);
+        assert_eq!(f_pw & SIMPLIFIED, 0);
+        assert!(!ctx.composing() && !c.simplified_output());
+
+        // (6) Password manager (KeePassXC): returns PASS, does NOT flip or write settings.conf.
+        let f_pm = c.toggle_simplified_output(&mut ctx, 0, b"org.keepassxc.KeePassXC");
+        assert_eq!(f_pm, PASS);
+        assert!(!c.simplified_output());
+        assert!(!sf::parse(&std::fs::read_to_string(xdg.join("bopomola/settings.conf")).unwrap()).simplified_output);
+
+        // (5) External edit SimplifiedOutput=1 while connected: focus_in picks it up before any key event (`SEC-05`).
+        write_conf_xdg(&xdg, &[(ws::VAL_SIMPLIFIED_OUTPUT, 1)]);
+        c.base = Instant::now() - Duration::from_secs(2);
+        c.last_scheme_check_ms = 0;
+        c.focus_in(&mut ctx, b"kate");
+        assert!(c.connected(), "focus_in keeps connection alive");
+        assert!(c.simplified_output(), "connected focus_in must sync external SimplifiedOutput=1 from disk");
+
+        // Fresh Client::new_inner initializes both simplified_output and config.simplified_output from disk (`SEC-05`).
+        let c2 = client_with_xdg(&xdg);
+        assert!(c2.simplified_output() && c2.config.simplified_output);
+
+        drop(c2);
+        drop(c);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn browser_program_classification_matches_binaries_desktop_and_flatpak_and_rejects_bad() {
+        for ok in [
+            b"chrome".as_slice(),
+            b"google-chrome",
+            b"google-chrome-stable",
+            b"google-chrome-beta",
+            b"google-chrome-unstable",
+            b"chromium",
+            b"chromium-browser",
+            b"microsoft-edge",
+            b"microsoft-edge-stable",
+            b"microsoft-edge-beta",
+            b"microsoft-edge-dev",
+            b"brave",
+            b"brave-browser",
+            b"vivaldi",
+            b"vivaldi-bin",
+            b"opera",
+            b"firefox",
+            b"firefox-esr",
+            b"zen",
+            b"zen-bin",
+            b"zen-browser",
+            b"arc",
+            b"com.google.chrome",
+            b"org.chromium.chromium",
+            b"com.brave.browser",
+            b"com.microsoft.edge",
+            b"com.vivaldi.vivaldi",
+            b"com.opera.opera",
+            b"org.mozilla.firefox",
+            b"app.zen_browser.zen",
+            b"/usr/bin/google-chrome",
+            b"C:\\Program Files\\firefox.desktop",
+            b"firefox.desktop",
+            b"ORG.MOZILLA.FIREFOX.DESKTOP",
+            b"Com.Google.Chrome",
+        ] {
+            assert!(is_browser_program(ok), "expected browser: {:?}", String::from_utf8_lossy(ok));
+        }
+
+        for bad in [
+            b"".as_slice(),
+            b"kate",
+            b"konsole",
+            b"code",
+            b".desktop",
+            b"/usr/bin/firefox/",
+            b"firefox\x00",
+            b"firefox\n",
+            "firefox\u{2028}".as_bytes(),
+            "firefox\u{2029}".as_bytes(),
+            "火狐.desktop".as_bytes(),
+            "火狐".as_bytes(),
+            b"\xff\xfe",
+            b"firefox\xff",
+        ] {
+            assert!(!is_browser_program(bad), "expected non-browser: {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn simplified_hotkey_toggles_suppresses_repeat_preserves_state_and_rolls_back_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CTRL_L: (u32, u32) = (0xffe3, 29 + 8);
+        const ALT_L: (u32, u32) = (0xffe9, 56 + 8);
+        const META_L: (u32, u32) = (0xffe7, 56 + 8);
+        const G_KEY: (u32, u32) = (0x0067, 34 + 8);
+        const SHIFT_L: (u32, u32) = (0xffe1, 42 + 8);
+        const CA: u32 = ks::CTRL | ks::ALT;
+
+        let xdg = temp_xdg("simp-hotkey");
+        let mut c = client_with_xdg(&xdg);
+        let mut ctx = c.new_ctx();
+        c.focus_in(&mut ctx, b"kate");
+        assert!(!c.simplified_output());
+
+        // Set up CjkSpacing `Han` state and English mode to confirm both are preserved across `Control_L -> Alt_L -> g`.
+        ctx.last_char_kind = LastCharKind::Han;
+        ctx.ascii = true;
+
+        let (f_ctrl, _) = c.key(&mut ctx, CTRL_L.0, CTRL_L.1, 0, false, 0, b"kate");
+        assert_eq!(f_ctrl, PASS);
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+        let (f_alt, _) = c.key(&mut ctx, ALT_L.0, ALT_L.1, ks::CTRL, false, 0, b"kate");
+        assert_eq!(f_alt, PASS);
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+
+        // Initial Ctrl+Alt+G press: toggles `false -> true`, emits `EAT | SIMPLIFIED`, keeps `config.simplified_output == false` (`SEC-05`).
+        let (f1, o1) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(f1 & (EAT | SIMPLIFIED), EAT | SIMPLIFIED);
+        assert!(o1.is_none());
+        assert!(c.simplified_output());
+        assert!(!c.config.simplified_output, "config.simplified_output must stay intact for rollback (SEC-05)");
+        assert_eq!(ctx.last_char_kind, LastCharKind::Han);
+        assert!(ctx.ascii);
+
+        // Repeat while held (both without and with ks::REPEAT): eats key without double-toggling.
+        let (f_rep1, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(f_rep1, EAT);
+        assert!(c.simplified_output());
+        let (f_rep2, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA | ks::REPEAT, false, 0, b"kate");
+        assert_eq!(f_rep2, EAT);
+        assert!(c.simplified_output());
+
+        // Release Meta_L clears held latch (`SEC-05`), allowing next press to toggle back off.
+        let (f_rel, _) = c.key(&mut ctx, META_L.0, META_L.1, CA, true, 0, b"kate");
+        assert_eq!(f_rel, PASS);
+        assert!(!ctx.simplified_hotkey_held);
+        let (f2, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(f2 & (EAT | SIMPLIFIED), EAT | SIMPLIFIED);
+        assert!(!c.simplified_output());
+
+        // CAP_PASSWORD clears held latch and passes through untouched without flipping.
+        assert!(ctx.simplified_hotkey_held);
+        let (f_pw, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, CAP_PASSWORD, b"kate");
+        assert_eq!(f_pw, PASS);
+        assert!(!ctx.simplified_hotkey_held);
+        assert!(!c.simplified_output());
+
+        // Password manager KeePassXC also passes through untouched.
+        let (f_pm, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"org.keepassxc.KeePassXC");
+        assert_eq!(f_pm, PASS);
+        assert!(!c.simplified_output());
+
+        // Shift press clears held latch (`SEC-05`).
+        let (f3, _) = c.key(&mut ctx, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(f3 & (EAT | SIMPLIFIED), EAT | SIMPLIFIED);
+        assert!(ctx.simplified_hotkey_held);
+        let _ = c.key(&mut ctx, SHIFT_L.0, SHIFT_L.1, 0, false, 0, b"kate");
+        assert!(!ctx.simplified_hotkey_held);
+        let _ = c.key(&mut ctx, SHIFT_L.0, SHIFT_L.1, 0, true, 0, b"kate");
+
+        // Flush settings.conf by dropping `c`, verify persisted SimplifiedOutput=1.
+        drop(c);
+        let conf_path = xdg.join("bopomola/settings.conf");
+        assert!(sf::parse(&std::fs::read_to_string(&conf_path).unwrap()).simplified_output);
+
+        // Rollback on slot-4 write failure: make `bopomola` dir group-writable (`0o770`) so `sf::write_with` refuses it.
+        std::fs::set_permissions(xdg.join("bopomola"), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let mut c2 = client_with_xdg(&xdg);
+        let mut ctx2 = c2.new_ctx();
+        c2.focus_in(&mut ctx2, b"kate");
+        assert!(c2.simplified_output());
+        let (ft, _) = c2.key(&mut ctx2, G_KEY.0, G_KEY.1, CA, false, 0, b"kate");
+        assert_eq!(ft & (EAT | SIMPLIFIED), EAT | SIMPLIFIED);
+        assert!(!c2.simplified_output());
+        // Wait until worker records failure on slot 4.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let g = c2.writer.shared.0.lock().unwrap();
+            if g.failed_slots[SLOT_SIMPLIFIED] && g.in_flight[SLOT_SIMPLIFIED].is_none() {
+                break;
+            }
+            drop(g);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let f_reconcile = c2.update(&mut ctx2, 0, b"kate");
+        assert!(f_reconcile & SIMPLIFIED != 0, "failed slot-4 write must roll back and emit SIMPLIFIED");
+        assert!(c2.simplified_output(), "rolled back to persisted true");
+        drop(c2);
+        std::fs::set_permissions(xdg.join("bopomola"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn simplified_rapid_double_toggle_ignores_stale_intermediate_gen_and_converges() {
+        let xdg = temp_xdg("simp-dbl");
+        let mut c = client_with_xdg(&xdg);
+        let mut ctx = c.new_ctx();
+        c.focus_in(&mut ctx, b"kate");
+        c.sync_engine_config(ClientConfig { config_gen: 1, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+
+        // Rapid double-toggle: false -> true -> false before client receives gen 2 (true).
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(c.simplified_output());
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(!c.simplified_output());
+
+        // Wait until writer drains slot 4 so we exercise engine-side reload lag specifically.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && c.simplified_slot_busy() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!c.simplified_slot_busy());
+
+        // Stale intermediate engine reload (`gen=2, simplified_output=true` from toggle #1) must NOT clobber `false`.
+        c.sync_engine_config(ClientConfig { config_gen: 2, simplified_output: true, ..ClientConfig::default() });
+        assert!(!c.simplified_output(), "stale intermediate gen=2 must not overwrite pending local false");
+        assert!(c.simplified_settle_until_ms.is_some());
+
+        // Final reload (`gen=3, simplified_output=false`) converges and clears settle window.
+        c.sync_engine_config(ClientConfig { config_gen: 3, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        // If an external editor genuinely overrides during settle window, expiry still converges to engine truth.
+        let _ = c.toggle_simplified_output(&mut ctx, 0, b"kate");
+        assert!(c.simplified_output());
+        c.simplified_settle_until_ms = Some(0);
+        c.sync_engine_config(ClientConfig { config_gen: 4, simplified_output: false, ..ClientConfig::default() });
+        assert!(!c.simplified_output());
+        assert!(c.simplified_settle_until_ms.is_none());
+
+        drop(c);
+        std::fs::remove_dir_all(&xdg).unwrap();
+    }
+
+    #[test]
+    fn browser_first_syllable_hides_passive_one_syllable_row_only() {
+        let mut cfg = ClientConfig {
+            layout: 0,
+            prediction: true,
+            browser_first_syllable: true,
+            abbreviation: false,
+            ..ClientConfig::default()
+        };
+        let passive_one = || Out {
+            preedit: "測".encode_utf16().collect(),
+            candidate_selected: -1,
+            candidate_total: 2,
+            candidates: vec!["測試".encode_utf16().collect(), "測驗".encode_utf16().collect()],
+            ..out_for(1, "測")
+        };
+
+        // 1-syllable passive row on browser -> hidden.
+        let mut o = passive_one();
+        apply_browser_first_syllable(&cfg, true, true, &mut o);
+        assert!(o.candidates.is_empty() && o.candidate_total == 0);
+
+        // Non-browser -> kept.
+        let mut o = passive_one();
+        apply_browser_first_syllable(&cfg, false, true, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+        assert_eq!(o.candidate_total, 2);
+
+        // Unsynced config -> kept.
+        let mut o = passive_one();
+        apply_browser_first_syllable(&cfg, true, false, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+
+        // Open candidate window (candidate_selected >= 0) -> kept.
+        let mut o = passive_one();
+        o.candidate_selected = 0;
+        apply_browser_first_syllable(&cfg, true, true, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+
+        // 2-syllable passive row -> kept.
+        let mut o = passive_one();
+        o.preedit = "測試".encode_utf16().collect();
+        apply_browser_first_syllable(&cfg, true, true, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+
+        // Abbreviation=1 -> kept.
+        cfg.abbreviation = true;
+        let mut o = passive_one();
+        apply_browser_first_syllable(&cfg, true, true, &mut o);
+        assert_eq!(o.candidates.len(), 2);
+        cfg.abbreviation = false;
+
+        // Layout >= 2 -> kept.
+        for layout in [2u8, 3] {
+            cfg.layout = layout;
+            let mut o = passive_one();
+            apply_browser_first_syllable(&cfg, true, true, &mut o);
+            assert_eq!(o.candidates.len(), 2);
+        }
     }
 }

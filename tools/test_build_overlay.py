@@ -14,6 +14,16 @@ SCORES = {2: -7.0, 3: -7.04116568, 4: -6.6, 5: -6.17843815}
 SYLLABLES = {"ㄐㄧㄚˇ", "ㄧˇ", "ㄅㄧㄥˇ", "ㄉㄧㄥ", "ㄨˋ", "ㄧ", "ㄧˋ", "ㄒㄧㄡ", "ㄍㄜ"}
 
 
+def char_only_refill(tc):
+    """Builds on mocked dumps lack most overlay words, so a twin row of the committed reading-refill.tsv would stop them (its word is not there):
+    point B.REFILL at a copy without the twin rows for the test. Twin rows are covered by RefillRows and ShippedOverlay."""
+    d = tempfile.mkdtemp(); tc.addCleanup(__import__("shutil").rmtree, d)
+    p = os.path.join(d, "reading-refill.tsv")
+    with open(B.REFILL, encoding="utf-8") as f, open(p, "w", encoding="utf-8") as g:
+        g.write("".join(l for l in f if not l.startswith("twin\t")))
+    patch = mock.patch.object(B, "REFILL", p); patch.start(); tc.addCleanup(patch.stop)
+
+
 def manual(text, taken=frozenset(), encoding="utf-8", tag="manual", refill=None, fixed=frozenset()):
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "m.tsv")
@@ -68,6 +78,47 @@ class ManualRefill(unittest.TestCase):
             manual("甲\tㄐㄧㄚˇ\tx\n", taken={"甲"}, refill={"甲": -7.90389321}, fixed=fixed)
         with self.assertRaises(SystemExit):     # slang never takes a 1-char refill
             manual("甲\tㄧˇ\tx\n", taken={"甲"}, tag="slang", refill={"甲": -7.90389321}, fixed=fixed)
+
+    def test_is_valid_single_refill_syllable_and_scope(self):
+        # Valid same-rime new syllables pass for single-char manual refills only.
+        base_syls = {"ㄛ", "ㄟ", "ㄣ", "ㄏㄟ", "ˊ", "ˋ", "ˇ", "˙"}
+        base_rimes = {r for s in base_syls if (r := B.rime(s))}
+        for ok_syl in ("ㄛ", "ㄛˋ", "ㄛ˙", "ㄣˊ", "ㄟˊ", "ㄟˇ", "ㄟ˙", "ㄏㄟˋ"):
+            self.assertTrue(B.is_valid_single_refill_syllable(ok_syl, base_syls, base_rimes), ok_syl)
+        for bad_syl in ("", "ㄛˊˋ", "ㄟˇˋ", "˙ㄛ", "ㄏˊㄟ", "ˊ", "ˋ", "ˇ", "˙", "ㄛx", "ㄝˋ", "ㄇㄚ"):
+            self.assertFalse(B.is_valid_single_refill_syllable(bad_syl, base_syls, base_rimes), bad_syl)
+
+        # Through manual_rows(): single_refill accepts valid same-rime new syllables and rejects malformed or foreign-rime ones.
+        with mock.patch.object(sys.modules[__name__], "SYLLABLES", base_syls):
+            fixed = {("ㄛ", "喔"): -4.39549818, ("ㄛ-ㄛ", "喔喔"): -7.0}
+            self.assertEqual(manual("喔\tㄛˋ\tx\n", taken={"喔"}, refill={"喔": -4.39549818}, fixed=fixed),
+                             ["ㄛˋ\t喔\t-4.39549818\tmanual\n"])
+            for bad_syl in ("ㄛˊˋ", "ㄟˇˋ", "˙ㄛ", "ㄏˊㄟ", "ˊ", "ㄛx", "ㄝˋ"):
+                with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: bad manual row", msg=bad_syl):
+                    manual(f"喔\t{bad_syl}\tx\n", taken={"喔"}, refill={"喔": -4.39549818}, fixed=fixed)
+            # Multi-char base word refill (len >= 2 and in refill) stays strict: a new same-rime syllable is refused.
+            with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: bad manual row"):
+                manual("喔喔\tㄛ ㄛˋ\tx\n", taken={"喔喔"}, refill={"喔喔": -7.0}, fixed=fixed)
+            # Regular multi-char manual word with a new same-rime syllable is refused.
+            with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: bad manual row"):
+                manual("甲乙\tㄛ ㄛˋ\tx\n", taken=set(), refill={}, fixed=fixed)
+            # slang with a new same-rime syllable is refused.
+            with self.assertRaisesRegex(SystemExit, r"m\.tsv:1: bad manual row"):
+                manual("喔\tㄛˋ\tx\n", taken={"喔"}, tag="slang", refill={"喔": -4.39549818}, fixed=fixed)
+            # lexgap with a new same-rime syllable is refused.
+            with tempfile.TemporaryDirectory() as d:
+                lg = os.path.join(d, "lg.tsv")
+                with open(lg, "w", encoding="utf-8") as f:
+                    f.write("ㄛ-ㄛˋ\t喔喔\t-7.0\tlexgap\n")
+                with self.assertRaisesRegex(SystemExit, r"lg\.tsv:1: bad lexgap row"):
+                    B.lexgap_rows(lg, set(), SCORES, base_syls, {}, lambda x: x, [])
+            # refill_rows() with a new same-rime syllable is refused.
+            with tempfile.TemporaryDirectory() as d:
+                rf = os.path.join(d, "r.tsv")
+                with open(rf, "w", encoding="utf-8") as f:
+                    f.write("char\t喔\tㄛˋ\tprimary\tyes\tnote\t\n")
+                with self.assertRaisesRegex(SystemExit, r"new syllables are not refilled here"):
+                    B.refill_rows(rf, fixed, [], base_syls, set(), set())
 
     def test_slang_never_takes_a_base_word(self):
         with tempfile.TemporaryDirectory() as d:
@@ -154,7 +205,7 @@ class ColloqRows(unittest.TestCase):
             lines = f.readlines()
         tags = [l.rstrip("\n").split("\t")[3] for l in lines]
         at = [i for i, t in enumerate(tags) if t == "colloq"]
-        self.assertTrue(at and at == list(range(at[0], at[-1] + 1)) and all(t in ("manual", "slang") for t in tags[at[-1] + 1:]))
+        self.assertTrue(at and at == list(range(at[0], at[-1] + 1)) and all(t in ("manual", "slang", *B.REFILL_TAGS) for t in tags[at[-1] + 1:]))
         self.assertEqual([lines[i] for i in at], B.colloq_rows(lines[:at[0]]))
 
 
@@ -214,6 +265,7 @@ class OtherLayersAndMoedictSupplement(unittest.TestCase):
 
     def setUp(self):
         self.d = tempfile.TemporaryDirectory(); self.addCleanup(self.d.cleanup)
+        char_only_refill(self)
 
     def test_tails_only_keeps_the_moedict_rows_in_place(self):
         base = ime.Lexicon(B.BASE)
@@ -264,6 +316,9 @@ class OtherLayersAndMoedictSupplement(unittest.TestCase):
 
 class Supplement(unittest.TestCase):
     """docs/spec/lexicon-and-packs.md §2.14 `補詞`: supplement() on synthetic title pools and counts over the committed base; the real dumps, CC-CEDICT and corpora are not read."""
+    def setUp(self):
+        char_only_refill(self)
+
     @classmethod
     def setUpClass(cls):
         cls.base = ime.Lexicon(B.BASE)
@@ -467,6 +522,9 @@ class Supplement(unittest.TestCase):
 
 class BuildFlags(unittest.TestCase):
     """build() on synthetic dumps over the committed base: the default output is the old method's, the new flags change only what they say."""
+    def setUp(self):
+        char_only_refill(self)
+
     @classmethod
     def setUpClass(cls):
         cls.base = ime.Lexicon(B.BASE)
@@ -520,7 +578,7 @@ class BuildFlags(unittest.TestCase):
         self.assertTrue(self.row(rows, self.other))                              # a word outside Moedict is written too
         tags = [r.rstrip("\n").split("\t")[3] for r in rows]
         tail = tags[tags.index("manual"):]
-        self.assertEqual(tail, sorted(tail, key=("manual", "slang").index))   # the tail is the manual rows, then the slang rows (docs/spec/lexicon-and-packs.md §2.10)
+        self.assertEqual(tail, sorted(tail, key=lambda t: ("manual", "slang", B.REFILL_TAG).index(B.REFILL_TAG if t in B.REFILL_TAGS else t)))   # the tail is the manual rows, then the slang rows (docs/spec/lexicon-and-packs.md §2.10), then the refill rows (§2.15)
 
     def lexgap_file(self, text):
         d = tempfile.mkdtemp(); self.addCleanup(__import__("shutil").rmtree, d)
@@ -965,11 +1023,13 @@ class ShippedOverlay(unittest.TestCase):
         with open(B.OUT, encoding="utf-8") as f:
             lines = f.readlines()
         tags = [l.rstrip("\n").split("\t")[3] for l in lines]
-        tail = next((i for i, t in enumerate(tags) if t in ("manual", "slang")), len(lines))
-        self.assertEqual(tags[tail:], sorted(tags[tail:], key=("manual", "slang").index), "manual rows, then slang rows, are the tail")
+        tail = next((i for i, t in enumerate(tags) if t in ("manual", "slang", *B.REFILL_TAGS)), len(lines))
+        rank = lambda t: ("manual", "slang", B.REFILL_TAG).index(B.REFILL_TAG if t in B.REFILL_TAGS else t)   # the two refill tags share one run, in table order
+        self.assertEqual(tags[tail:], sorted(tags[tail:], key=rank), "manual rows, then slang rows, then refill rows are the tail")
         base = ime.Lexicon(B.BASE)
         taken = set(base.by_word) | {l.split("\t")[1] for l in lines[:tail]}
-        self.assertEqual(lines[tail:], B.tail_rows(taken, B.length_scores(base), B.base_syllables(base), fixed=B.fixed_pairs(base)))
+        self.assertEqual(lines[tail:], B.tail_rows(taken, B.length_scores(base), B.base_syllables(base), fixed=B.fixed_pairs(base),
+                                                   refill_path=B.REFILL, earlier=lines[:tail]))
         self.assertEqual(lines, B.rebuild_tails())
         self.assertEqual(tags.count("萌典補詞"), 19607, "the fixed 萌典補詞 rows stay, minus 濕濕 (a manual word now; docs/spec/lexicon-and-packs.md §2.7)")
         first, last = tags.index("萌典補詞"), len(tags) - 1 - tags[::-1].index("萌典補詞")
@@ -991,6 +1051,108 @@ class ShippedOverlay(unittest.TestCase):
         self.assertNotIn("slang", {r.rstrip("\n").split("\t")[3] for r in without})
 
 
+def refill(text, fixed=None, earlier=(), layers=frozenset(), names=frozenset()):
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "r.tsv")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return B.refill_rows(p, fixed or {}, list(earlier), SYLLABLES, set(layers), set(names))
+
+
+class RefillRows(unittest.TestCase):
+    """docs/spec/lexicon-and-packs.md §2.15: data/lexicon/reading-refill.tsv adds readings, tag refill, at the very end of overlay-add.tsv."""
+    FIXED = {("ㄐㄧㄚˇ", "甲"): -5.0, ("ㄐㄧㄚˇ-ㄧˇ", "甲乙"): -7.2}
+    WIKT = "ㄐㄧㄚˇ-ㄧˇ\t乙甲\t-7.0\twikt\n"
+
+    def test_a_secondary_reading_is_capped_at_the_floor_and_a_primary_takes_the_best_score(self):
+        self.assertEqual(refill("char\t甲\tㄧˇ\tsecondary\tyes\t簡編本\t\n", self.FIXED), ["ㄧˇ\t甲\t-6.8\trefill\n"])
+        self.assertEqual(refill("char\t甲\tㄧˇ\tprimary\tyes\t盲核:1\t\n", self.FIXED), ["ㄧˇ\t甲\t-5.0\trefill\n"], "a primary of a character the lexicon has stays out of the prediction list too")
+        low = {("ㄐㄧㄚˇ", "甲"): -7.6}
+        self.assertEqual(refill("char\t甲\tㄧˇ\tsecondary\tyes\t簡編本\t\n", low), ["ㄧˇ\t甲\t-7.6\trefill\n"], "never above the character's best")
+
+    def test_the_score_cap_column_lowers_the_score_only(self):
+        self.assertEqual(refill("char\t甲\tㄧˇ\tsecondary\tyes\t簡編本\t-7.12574196\n", self.FIXED), ["ㄧˇ\t甲\t-7.12574196\trefill\n"])
+        self.assertEqual(refill("char\t甲\tㄧˇ\tprimary\tyes\t盲核:1\t-6.5\n", self.FIXED), ["ㄧˇ\t甲\t-6.5\trefill\n"])
+        self.assertEqual(refill("char\t甲\tㄧˇ\tsecondary\tyes\t簡編本\t-6.5\n", self.FIXED), ["ㄧˇ\t甲\t-6.8\trefill\n"], "a cap above the score changes nothing")
+
+    def test_an_overlay_single_counts_as_the_characters_score(self):
+        self.assertEqual(refill("char\t乙\tㄧˋ\tprimary\tyes\t盲核:1\t\n", {}, earlier=["ㄧˇ\t乙\t-5.5\tmanual\n"]), ["ㄧˋ\t乙\t-5.5\trefill\n"])
+
+    def test_a_character_the_lexicon_lacks_takes_the_new_character_score(self):
+        self.assertEqual(refill("char\t丁\tㄉㄧㄥ\tsecondary\tyes\tUnihan\t\n", self.FIXED), [f"ㄉㄧㄥ\t丁\t{B.REFILL_NEW_CHAR!r}\trefill-pred\n"], "the only reading of a new character is predicted, whatever the policy says")
+
+    def test_a_reject_row_is_a_record_only(self):
+        self.assertEqual(refill("# c\n\nchar\t甲\tㄧˇ\treject\tyes\t盲核:1 古音\t\n", self.FIXED), [])
+        self.assertEqual(refill("char\t甲\tㄧˇ\theld\tyes\t簡編本 閘門:G7\t\n", self.FIXED), [], "a held row is a record only too")
+
+    def test_a_twin_copies_the_score_of_the_reading_it_differs_from_in_one_place(self):
+        self.assertEqual(refill("twin\t甲乙\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\t簡編本\t\n", self.FIXED), ["ㄐㄧㄚˇ-ㄧˋ\t甲乙\t-7.2\trefill\n"])
+        self.assertEqual(refill("twin\t乙甲\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\t簡編本\t\n", {}, earlier=[self.WIKT]), ["ㄐㄧㄚˇ-ㄧˋ\t乙甲\t-7.0\trefill\n"],
+                         "a generated overlay word: the twin is tagged refill, not wikt, so rebuild_tails drops and remakes it")
+
+    def test_a_twin_with_the_one_sandhi_gets_its_sandhi_row(self):
+        rows = refill("twin\t一休哥\tㄧ ㄒㄧㄡ ㄍㄜ\ttwin\tno\tx\t\n", {("ㄧ-ㄒㄧㄡ-ㄐㄧㄚˇ", "一休哥"): -7.0})
+        self.assertEqual([r.split("\t")[0] for r in rows], ["ㄧ-ㄒㄧㄡ-ㄍㄜ", "ㄧˋ-ㄒㄧㄡ-ㄍㄜ"])
+
+    def test_a_names_twin_is_left_to_build_names_and_a_pack_word_stops_the_build(self):
+        self.assertEqual(refill("twin\t甲乙\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\tx\t\n", self.FIXED, names={"甲乙"}), [])
+        with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: twin '甲乙' is not a base or overlay word"):
+            refill("twin\t甲乙\tㄐㄧㄚˇ ㄧˋ\ttwin\tno\tx\t\n", self.FIXED, layers={"甲乙"})
+
+    def test_bad_rows_stop_the_build_with_the_line(self):
+        for text, what in (("char\t甲\tㄧˇ\tsecondary\tyes\n", "five fields"),
+                           ("char\t甲\tㄧˇ\tsecondary\tyes\tx\n", "six fields"),
+                           ("char\t甲\tㄧˇ\theld\tyes\tx 閘門:G7\t-7.3\n", "a cap on a row that writes nothing"),
+                           ("char\t甲\tㄧˇ\theld\tyes\tx\t-7.3\n", "a cap on a held row"),
+                           ("char\t甲\tㄧˇ\tsecondary\tyes\tx\t7.3\n", "a cap that is no negative decimal"),
+                           ("char\t甲\tㄧˇ\ttwin\tyes\tx\t\n", "a policy of the other kind"),
+                           ("twin\t甲乙\tㄐㄧㄚˇ ㄧˋ\ttwin\tyes\tx\t\n", "a twin marked clean"),
+                           ("char\t甲乙\tㄐㄧㄚˇ ㄧˋ\tsecondary\tyes\tx\t\n", "a char row of two characters"),
+                           ("char\t甲\tㄧˇ ㄧˋ\tsecondary\tyes\tx\t\n", "two syllables for one character"),
+                           ("char\t甲\tㄧˇ\tsecondary\tmaybe\tx\t\n", "clean neither yes nor no"),
+                           ("char\t甲\tㄧˇ\tsecondary\tyes\t \t\n", "no evidence")):
+            with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: bad refill row", msg=what):
+                refill(text, self.FIXED)
+
+    def test_a_new_syllable_a_reading_already_there_and_a_twin_off_by_two_stop_the_build(self):
+        with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: '甲' has syllables the base lacks \(ㄇㄥ\)"):
+            refill("char\t甲\tㄇㄥ\tsecondary\tyes\tx\t\n", self.FIXED)
+        with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: '甲' has syllables the base lacks", msg="a reject row with a new syllable is refused too"):
+            refill("char\t甲\tㄇㄥ\treject\tyes\tx\t\n", self.FIXED)
+        with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: '甲' already has the reading ㄐㄧㄚˇ"):
+            refill("char\t甲\tㄐㄧㄚˇ\tsecondary\tyes\tx\t\n", self.FIXED)
+        with self.assertRaisesRegex(SystemExit, r"r\.tsv:2: '甲' already has the reading ㄧˇ"):
+            refill("char\t甲\tㄧˇ\tsecondary\tyes\tx\t\nchar\t甲\tㄧˇ\tprimary\tyes\tx\t\n", self.FIXED)
+        with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: '甲乙' already has the reading ㄐㄧㄚˇ-ㄧˇ"):
+            refill("twin\t甲乙\tㄐㄧㄚˇ ㄧˇ\ttwin\tno\tx\t\n", self.FIXED)
+
+    def test_a_twin_off_by_two_takes_the_nearest_readings_best_score_and_a_cap(self):
+        """S2 (§2.15): a dictionary reading or a multi-place swap may differ in two places; the score is the best of the readings fewest places away."""
+        fixed = {("ㄐㄧㄚˇ-ㄧˇ", "甲乙"): -7.2, ("ㄐㄧㄚˇ-ㄐㄧㄚˇ", "甲乙"): -6.5}
+        self.assertEqual(refill("twin\t甲乙\tㄧˇ ㄐㄧㄚˇ\ttwin\tno\tx\t\n", fixed), ["ㄧˇ-ㄐㄧㄚˇ\t甲乙\t-6.5\trefill\n"],
+                         "ㄐㄧㄚˇ ㄐㄧㄚˇ is one place away, ㄐㄧㄚˇ ㄧˇ two: the score comes from the nearer one")
+        self.assertEqual(refill("twin\t甲乙\tㄧˇ ㄐㄧㄚˇ\ttwin\tno\tx\t\n", {("ㄐㄧㄚˇ-ㄧˇ", "甲乙"): -7.2}), ["ㄧˇ-ㄐㄧㄚˇ\t甲乙\t-7.2\trefill\n"],
+                         "two places away from the only reading: that reading's score")
+        self.assertEqual(refill("twin\t甲乙\tㄧˇ ㄐㄧㄚˇ\ttwin\tno\tx\t-7.30000000\n", fixed), ["ㄧˇ-ㄐㄧㄚˇ\t甲乙\t-7.3\trefill\n"], "a twin takes its cap")
+        with self.assertRaisesRegex(SystemExit, r"r\.tsv:1: bad refill row", msg="reject rows carry no cap"):
+            refill("char\t甲\tㄧˇ\treject\tyes\tx\t-7.3\n", self.FIXED)
+
+    def test_tail_rows_puts_refill_rows_last_and_only_with_a_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            m, r = os.path.join(d, "m.tsv"), os.path.join(d, "r.tsv")
+            with open(m, "w", encoding="utf-8") as f:
+                f.write("乙甲\tㄧˇ ㄐㄧㄚˇ\tx\n")
+            with open(r, "w", encoding="utf-8") as f:
+                f.write("char\t甲\tㄧˇ\tsecondary\tyes\tx\t\n")
+            args = ({"甲", "甲乙"}, SCORES, SYLLABLES)
+            with mock.patch.object(B, "other_layers", lambda: set()), mock.patch.object(B, "names_words", lambda: set()):
+                plain = B.tail_rows(*args, manual=m, slang=os.path.join(d, "absent.tsv"), fixed=self.FIXED)
+                full = B.tail_rows(*args, manual=m, slang=os.path.join(d, "absent.tsv"), fixed=self.FIXED, refill_path=r)
+                gone = B.tail_rows(*args, manual=m, slang=os.path.join(d, "absent.tsv"), fixed=self.FIXED, refill_path=os.path.join(d, "absent.tsv"))
+        self.assertEqual(full, plain + ["ㄧˇ\t甲\t-6.8\trefill\n"])
+        self.assertEqual(gone, plain)
+
+
 class SlangBehind(unittest.TestCase):
     def test_later_words_on_a_reading_drop_by_their_rank(self):
         rows = ["a\t甲\t-5.0\tslang\n", "a\t乙\t-5.0\tslang\n", "b\t丙\t-5.0\tslang\n", "a\t丁\t-5.0\tslang\n"]
@@ -1002,6 +1164,9 @@ class LateRemovals(unittest.TestCase):
     """docs/spec/lexicon-and-packs.md §2.3: whole-word Simplified forms written with characters Taiwan also uses (松散, with overlay-twin-keep.tsv
     exempting valid Taiwan words like 系上 and 挨到), and the reviewed drop list of typo forms (好高鶩遠). Neither was caught before: the sentence
     test only counts S and marker characters, and no table pairs 鶩 with 騖."""
+    def setUp(self):
+        char_only_refill(self)
+
     def test_phrase_twin(self):
         phrase = {"松散": "鬆散", "系上": "繫上", "挨到": "捱到", "干涉": "干涉", "花卷": "花捲", "谷城": "穀城", "面條": "麵條"}
         words, heads, keep = {"鬆散", "繫上", "捱到", "干涉", "花捲", "麵條"}, {"面條"}, {"系上", "挨到"}
@@ -1120,7 +1285,7 @@ class LateRemovals(unittest.TestCase):
                 f.write(f"# test\n{w_base_drop}\t{target}\tvariant_or_typo\n{w_dash_drop}\t-\trare_classical\n")
             with mock.patch.object(B, "DROP", drop_path):
                 first = B.rebuild_tails(out=out_path)
-                gen_words = {r.split("\t")[1] for r in first if r.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq")}
+                gen_words = {r.split("\t")[1] for r in first if r.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq", *B.REFILL_TAGS)}
                 self.assertEqual(gen_words, {w_keep})
                 with open(out_path, "w", encoding="utf-8") as f:
                     f.writelines(first)
@@ -1157,7 +1322,7 @@ class LateRemovals(unittest.TestCase):
         lex = ime.Lexicon(B.BASE)
         base, syllables = set(lex.by_word), B.base_syllables(lex)
         with open(B.OUT, encoding="utf-8") as f:
-            gen = {l.split("\t")[1] for l in f if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq")}
+            gen = {l.split("\t")[1] for l in f if l.rstrip("\n").split("\t")[3] not in ("manual", "slang", "colloq", *B.REFILL_TAGS)}
         drop = B.drop_list(base)
         keep = B.twin_keep_list(base, syllables)
         self.assertEqual(drop.get("好高鶩遠"), "好高騖遠")

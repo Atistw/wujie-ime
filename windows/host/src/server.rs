@@ -24,7 +24,7 @@ use crate::token::{self, Facts};
 use shanjie_win_proto::ids::IDS;
 use shanjie_win_proto::settings;
 use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, MenuAction, ServerMsg};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -33,7 +33,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
@@ -45,7 +47,8 @@ use windows::Win32::System::ErrorReporting::WerAddExcludedApplication;
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, PrefetchVirtualMemory, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY, WIN32_MEMORY_RANGE_ENTRY,
+    CreateFileMappingW, CreateMemoryResourceNotification, LowMemoryResourceNotification, MapViewOfFile, PrefetchVirtualMemory, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    WIN32_MEMORY_RANGE_ENTRY,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
@@ -396,6 +399,9 @@ pub fn run(launch: Launch) -> ! {
     timing::record(timing::EV_RERANK_SETTING, u64::from(initial.settings.rerank), initial.rerank_source);
     diag::init(initial.settings.diag_log);
     diag::set_startup_priority(prio.prio_class, prio.mem_prio, prio.mem_ok, prio.eco_ctrl, prio.eco_state, prio.eco_err);
+    engine::init_data_dir(&dir);
+    // OPENCC-PIN-1: dropped right after `install_with_learning` publishes the setting (this function never returns).
+    let simplified_pin = engine::preload_simplified(initial.settings.simplified_output);
 
     // SHUANGPIN-SCHEME-2: the custom Double Pinyin file is read once here, before any lock exists; both loads carry it.
     let shuangpin = engine::load_shuangpin_payload(&initial.settings);
@@ -404,6 +410,10 @@ pub fn run(launch: Launch) -> ! {
     let t1 = timing::now_us();
     let e = engine::warmed_with_settings_with_payload(&dir, &initial.settings, e, &shuangpin).unwrap_or_else(|| exit(EXIT_LOAD));
     drop(shuangpin);
+    // MEM-MODE-SWITCH-1: the load mode the start-up engine took, for measurements (`asset_mode_sink`).
+    engine::set_asset_mode_sink(asset_mode_sink);
+    // SAFETY: `e` is live and used by this thread only, not installed yet.
+    unsafe { engine::report_asset_mode(e, &initial.settings, "startup") };
     // Acquire the process's sole `ShanjieShared` before installing `e` (held exclusively by the watcher thread).
     // SAFETY: `e` is live and not yet shared with any other thread.
     let shared = unsafe { engine::share(e) };
@@ -419,13 +429,120 @@ pub fn run(launch: Launch) -> ! {
         LockOutcome::AlreadyHeld | LockOutcome::Failed => (None, None),
     };
     engine::install_with_learning_in_dir(e, &initial.settings, learning_dir, Some(&dir));
+    drop(simplified_pin);
     let _ = engine::set_update_avail(initial_update_avail);
     timing::record(timing::EV_LOAD, t0, t1);
+    engine::trim_process_working_set();
     spawn_prefetch_models(dir.clone(), initial.settings.profile_mode);
     crate::update_sched::spawn(dir.clone());
     settings_reg::spawn_watcher(dir, shared, initial.settings, initial_update_avail);
+    run_memory_trim_loop();
+}
+
+const IDLE_TRIM_POLL_MS: u32 = 30_000;
+const IDLE_TRIM_AFTER_SECS: u64 = 60;
+const LOW_MEM_COOLDOWN: Duration = Duration::from_secs(10);
+/// LOWMEM-DEFER-1: a low-memory trim waits until the last activity is more than this many whole seconds old (so at least 5 s).
+const LOW_MEM_QUIET_SECS: u64 = 5;
+/// LOWMEM-DEFER-1: how often an owed low-memory trim is retried. The notification is a persistent signal, so the owed loop
+/// sleeps instead of waiting on it (waiting would return at once for as long as memory stays low).
+const LOW_MEM_OWED_POLL: Duration = Duration::from_secs(1);
+
+/// Resident memory-trim loop (`SEC-3B-06`): handles Win32 `LowMemoryResourceNotification` (deferred while the user is typing and
+/// retried once a second, LOWMEM-DEFER-1) and 60 s idle trim (`30 s` poll), wrapping each iteration in `guard::run`. Never unwraps
+/// or busy-spins.
+fn run_memory_trim_loop() -> ! {
+    // SAFETY: Win32 `CreateMemoryResourceNotification` returns an owned kernel handle on success
+    // (wrapped in RAII `OwnedHandle`) or an error (clean fallback to periodic sleep loop).
+    let low_mem = unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) }
+        .ok()
+        .filter(|h| !h.is_invalid())
+        .map(learn_lock::OwnedHandle);
+    let mut last_trimmed_activity: Option<u64> = None;
+    // LOWMEM-DEFER-1: `Some(since)` while a low-memory trim is owed (since: the first notification that found the user typing, µs).
+    let mut owed: Option<u64> = None;
+
     loop {
-        std::thread::park();
+        guard::run((), || {
+            if owed.is_some() {
+                // Owed even if memory is no longer low: the notification came and the trim has not run yet.
+                std::thread::sleep(LOW_MEM_OWED_POLL);
+                low_mem_check(&mut owed, &mut last_trimmed_activity);
+            } else if let Some(ref handle) = low_mem {
+                // SAFETY: `handle.0` is a valid kernel handle owned by `low_mem` for the loop lifetime.
+                let wait = unsafe { WaitForSingleObject(handle.0, IDLE_TRIM_POLL_MS) };
+                match wait {
+                    WAIT_OBJECT_0 => low_mem_check(&mut owed, &mut last_trimmed_activity),
+                    WAIT_TIMEOUT => idle_trim_tick(&mut last_trimmed_activity),
+                    _ => {
+                        // `WAIT_FAILED` or unexpected status: sleep rather than busy-spinning (`SEC-3B-06`).
+                        std::thread::sleep(Duration::from_millis(u64::from(IDLE_TRIM_POLL_MS)));
+                    }
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(u64::from(IDLE_TRIM_POLL_MS)));
+                idle_trim_tick(&mut last_trimmed_activity);
+            }
+        });
+    }
+}
+
+/// LOWMEM-DEFER-1: what one low-memory check did.
+#[derive(Debug, PartialEq, Eq)]
+enum LowMemStep {
+    /// Not trimmed (the user is typing, or `trim_memory(false)` refused): owed since this time, µs.
+    Owed(u64),
+    /// Trimmed. `Some(since)` when it had been owed since `since` (event 85), `None` when it ran at the first notification.
+    Trimmed(Option<u64>),
+}
+
+/// LOWMEM-DEFER-1: the low-memory trim runs only after more than `LOW_MEM_QUIET_SECS` whole seconds without activity, and only if
+/// `try_trim` (`trim_memory(false)`: not composing, no parked engine, rerank and prediction quiet) agrees; otherwise it stays owed
+/// from the first time it was refused. `quiet_secs` is the whole-second gap since the last activity.
+fn low_mem_step(owed: Option<u64>, now_us: u64, quiet_secs: u64, try_trim: impl FnOnce() -> bool) -> LowMemStep {
+    if quiet_secs > LOW_MEM_QUIET_SECS && try_trim() {
+        LowMemStep::Trimmed(owed)
+    } else {
+        LowMemStep::Owed(owed.unwrap_or(now_us))
+    }
+}
+
+/// One low-memory check (a notification, or a retry while owed). A trim that ran empties the working set, records 85 (if it had
+/// been owed) and then 84, both keyed on the same `t0`, and cools down. The activity sequence number is read before the trim:
+/// activity after it rebuilds caches and keeps its own idle trim; an activity between this read and the trim only costs a redundant
+/// one. Recorded by sequence number, not seconds: an activity in the same second as the trim stays untrimmed.
+fn low_mem_check(owed: &mut Option<u64>, last_trimmed_activity: &mut Option<u64>) {
+    let covered = engine::activity_seq();
+    let quiet_secs = engine::now_secs().saturating_sub(engine::last_activity_secs());
+    let t0 = timing::now_us();
+    match low_mem_step(*owed, t0, quiet_secs, || engine::trim_memory(false)) {
+        LowMemStep::Owed(since) => *owed = Some(since),
+        LowMemStep::Trimmed(deferred) => {
+            engine::trim_process_working_set();
+            if let Some(since) = deferred {
+                timing::record(timing::EV_TRIM_LOW_MEM_DEFERRED, since, t0);
+            }
+            timing::record(timing::EV_TRIM_LOW_MEM, t0, timing::now_us());
+            *last_trimmed_activity = Some(covered);
+            *owed = None;
+            std::thread::sleep(LOW_MEM_COOLDOWN);
+        }
+    }
+}
+
+/// One idle-trim check: trims once per activity after `IDLE_TRIM_AFTER_SECS` of quiet. The sequence number is read before
+/// the stamp, so an activity between the two reads makes the stamp new and this check skips (`SEC-3B-06`).
+fn idle_trim_tick(last_trimmed_activity: &mut Option<u64>) {
+    let seq = engine::activity_seq();
+    let last = engine::last_activity_secs();
+    let t0 = timing::now_us();
+    if engine::now_secs().saturating_sub(last) >= IDLE_TRIM_AFTER_SECS
+        && *last_trimmed_activity != Some(seq)
+        && engine::trim_memory(false)
+    {
+        engine::trim_process_working_set();
+        timing::record(timing::EV_TRIM_IDLE, t0, timing::now_us());
+        *last_trimmed_activity = Some(seq);
     }
 }
 
@@ -681,6 +798,7 @@ fn handle_menu_action(client: &Client, sctx: &ServerCtx, action: MenuAction) {
         | MenuAction::SetLayoutEten
         | MenuAction::SetLayoutFlypy
         | MenuAction::SetLayoutPinyin
+        | MenuAction::ToggleSimplifiedOutput
         | MenuAction::ToggleDemoteSensitive
         | MenuAction::TogglePrediction
         | MenuAction::ToggleAbbreviation
@@ -717,6 +835,12 @@ fn handle_menu_action(client: &Client, sctx: &ServerCtx, action: MenuAction) {
                 }
                 MenuAction::SetLayoutPinyin => {
                     let _ = settings_reg::write_dword(settings::VAL_LAYOUT, 3);
+                }
+                MenuAction::ToggleSimplifiedOutput => {
+                    let next = !cfg.simplified_output;
+                    if settings_reg::write_dword(settings::VAL_SIMPLIFIED_OUTPUT, u32::from(next)).is_ok() {
+                        engine::update_in_place_field(|s| s.simplified_output = next);
+                    }
                 }
                 MenuAction::ToggleDemoteSensitive => {
                     let next = !cfg.demote_sensitive;
@@ -766,6 +890,63 @@ fn handle_menu_action(client: &Client, sctx: &ServerCtx, action: MenuAction) {
     }
 }
 
+/// Per-connection cap on tracked `ctx` full-width entries (`WIN-S1-FW-CAPSHIFT-1`, SEC-03).
+const FULL_WIDTH_MAX: usize = 4096;
+
+/// Clears per-connection `full_width` when `out_gen` advances past `fw_cfg_gen`, and returns
+/// whether the live configuration allows full-width (`key_scheme ∈ {1, 2} && layout <= 1`).
+fn sync_full_width_gen(full_width: &mut HashSet<u64>, fw_cfg_gen: &mut u64, out_gen: u64) -> bool {
+    if out_gen != 0 && out_gen != *fw_cfg_gen {
+        full_width.clear();
+        *fw_cfg_gen = out_gen;
+    }
+    engine::full_width_allowed()
+}
+
+/// Stamps authoritative `Out.full_width` for `ctx` on any `Out`-bearing reply (`SEC-06`).
+fn stamp_out_full_width(full_width: &mut HashSet<u64>, fw_cfg_gen: &mut u64, ctx: u64, out: &mut proto::Out) {
+    let allowed = sync_full_width_gen(full_width, fw_cfg_gen, out.config_gen);
+    if !allowed {
+        full_width.remove(&ctx);
+    }
+    out.full_width = allowed && full_width.contains(&ctx);
+}
+
+/// Updates per-connection `full_width` after `engine::key_with_full_width` returns `(ans, fw)`
+/// and returns the authoritative post-key full-width flag for `ctx`.
+#[allow(clippy::too_many_arguments)]
+fn apply_post_key_full_width(
+    full_width: &mut HashSet<u64>,
+    fw_cfg_gen: &mut u64,
+    ctx: u64,
+    fw_in: bool,
+    fw: bool,
+    layout_ok: bool,
+    out_config_gen: Option<u64>,
+    post_layout_ok: impl FnOnce() -> bool,
+) -> bool {
+    let mut post_fw_ok = layout_ok;
+    let mut post_fw = fw;
+    if let Some(out_gen) = out_config_gen {
+        if out_gen != 0 && out_gen != *fw_cfg_gen {
+            full_width.clear();
+            *fw_cfg_gen = out_gen;
+            post_fw_ok = post_layout_ok();
+            post_fw = fw != fw_in;
+        }
+    }
+    if post_fw_ok && post_fw {
+        if full_width.len() >= FULL_WIDTH_MAX && !full_width.contains(&ctx) {
+            full_width.clear();
+        }
+        full_width.insert(ctx);
+        true
+    } else {
+        full_width.remove(&ctx);
+        false
+    }
+}
+
 fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
     let Ok(first) = p.read_frame(soon(HELLO)) else { return };
     let mut session = HostSession::default();
@@ -803,6 +984,8 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
     // may only narrow write authority, never widen it.
     let may_learn_write = startup::may_learn_write(client.app_container, client.restricted, client.elevated, client.integrity);
     let may_learn_read = startup::may_learn_read(client.app_container, client.restricted, client.integrity);
+    let mut full_width: HashSet<u64> = HashSet::new();
+    let mut fw_cfg_gen: u64 = engine::config_gen();
     loop {
         let Ok(f) = p.read_frame(None) else { return };
         let t0 = timing::now_us();
@@ -810,8 +993,29 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
             Accept::Msg(seq, ClientMsg::Key { ctx, key, allow_learning, mut left_context }) => {
                 let auth = LearnAuth { write: may_learn_write && allow_learning, read: may_learn_read };
                 let sanitized = proto::Key { modifiers: startup::sanitize_modifiers(key.modifiers), ..key };
-                let m = match engine::key_with_context_and_auth(Owner { conn, ctx }, sanitized, policy, &left_context, auth) {
-                    Answer::Out(o) => ServerMsg::Out(o),
+                let cur_gen = engine::config_gen();
+                if cur_gen != fw_cfg_gen {
+                    full_width.clear();
+                    fw_cfg_gen = cur_gen;
+                }
+                let fw_ok = engine::full_width_allowed();
+                let fw_in = fw_ok && full_width.contains(&ctx);
+                let (ans, fw_out) = engine::key_with_full_width(Owner { conn, ctx }, sanitized, policy, &left_context, auth, fw_in);
+                let m = match ans {
+                    Answer::Out(mut o) => {
+                        let eff = apply_post_key_full_width(
+                            &mut full_width,
+                            &mut fw_cfg_gen,
+                            ctx,
+                            fw_in,
+                            fw_out,
+                            fw_ok,
+                            Some(o.config_gen),
+                            engine::full_width_allowed,
+                        );
+                        o.full_width = eff;
+                        ServerMsg::Out(o)
+                    }
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
@@ -824,7 +1028,11 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
             }
             Accept::Msg(seq, ClientMsg::Poll { ctx, snap }) => {
-                if !send(p, seq, &ServerMsg::Polled(engine::poll(Owner { conn, ctx }, snap))) {
+                let mut polled = engine::poll(Owner { conn, ctx }, snap);
+                if let proto::PollResult::Snapshot { ref mut out, .. } = polled.what {
+                    stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, out);
+                }
+                if !send(p, seq, &ServerMsg::Polled(polled)) {
                     return;
                 }
             }
@@ -837,7 +1045,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 // PROTO 10: the client's flag only narrows the token's gate (the text service sends `true`).
                 let auth = LearnAuth { write: may_learn_write && allow_learning, read: may_learn_read };
                 let m = match engine::pick_with_auth(Owner { conn, ctx }, index, auth) {
-                    Answer::Out(o) => ServerMsg::Out(o),
+                    Answer::Out(mut o) => {
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, &mut o);
+                        ServerMsg::Out(o)
+                    }
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
@@ -849,7 +1060,10 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
             Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => {
                 let auth = LearnAuth { write: may_learn_write, read: may_learn_read };
                 let m = match engine::page_with_auth(Owner { conn, ctx }, delta, auth) {
-                    Answer::Out(o) => ServerMsg::Out(o),
+                    Answer::Out(mut o) => {
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, &mut o);
+                        ServerMsg::Out(o)
+                    }
                     Answer::Busy => ServerMsg::Busy,
                     Answer::NotReady => ServerMsg::NotReady,
                 };
@@ -861,10 +1075,35 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
             Accept::Msg(seq, ClientMsg::SetAscii { ctx, on, allow_learning }) => {
                 let auth = LearnAuth { write: may_learn_write && allow_learning, read: may_learn_read };
                 let m = match engine::set_ascii_with_auth(Owner { conn, ctx }, on, auth) {
-                    Answer::Out(o) => {
+                    Answer::Out(mut o) => {
                         if !o.core_error && !o.took_over {
                             diag::record_ascii(if on { "ascii_on" } else { "ascii_off" });
                         }
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, &mut o);
+                        ServerMsg::Out(o)
+                    }
+                    Answer::Busy => ServerMsg::Busy,
+                    Answer::NotReady => ServerMsg::NotReady,
+                };
+                if !send(p, seq, &m) {
+                    return;
+                }
+            }
+            Accept::Msg(seq, ClientMsg::SetFullWidth { ctx, on }) => {
+                // SEC-03: per-context volatile input state; zero learning/disk/diag writes; allowed for all authenticated clients.
+                let m = match engine::set_full_width(Owner { conn, ctx }, on) {
+                    Answer::Out(mut o) => {
+                        let allowed = sync_full_width_gen(&mut full_width, &mut fw_cfg_gen, o.config_gen);
+                        let eff = allowed && !o.core_error && o.full_width;
+                        if eff {
+                            if full_width.len() >= FULL_WIDTH_MAX && !full_width.contains(&ctx) {
+                                full_width.clear();
+                            }
+                            full_width.insert(ctx);
+                        } else {
+                            full_width.remove(&ctx);
+                        }
+                        o.full_width = eff;
                         ServerMsg::Out(o)
                     }
                     Answer::Busy => ServerMsg::Busy,
@@ -910,8 +1149,91 @@ fn serve(p: &Pipe, conn: u64, sctx: &ServerCtx) {
                 }
             }
             Accept::Msg(_, ClientMsg::Release { ctx }) => engine::release(Owner { conn, ctx }),
-            Accept::Msg(_, ClientMsg::Reset { .. }) => engine::drop_connection(conn),
+            Accept::Msg(_, ClientMsg::Reset { .. }) => {
+                full_width.clear();
+                engine::drop_connection(conn);
+            }
             _ => return,
         }
+    }
+}
+
+/// MEM-MODE-SWITCH-1 (docs/spec/windows-tip.md §5.8): appends one `ASSET-MODE` line to
+/// `%LOCALAPPDATA%\<IDS.timing_dir>\timing\asset-mode-<pid>.txt`, only when that folder exists (a measurement driver makes it, as for the
+/// timing files; the host never creates it, so a user's machine gets no file). ASCII and numbers only (R2); any failure is skipped.
+fn asset_mode_sink(line: &str) {
+    use std::io::Write;
+    let Some(base) = crate::learn_lock::local_app_data() else { return };
+    let dir = base.join(shanjie_win_proto::ids::IDS.timing_dir).join("timing");
+    if !dir.is_dir() {
+        return;
+    }
+    let path = dir.join(format!("asset-mode-{}.txt", std::process::id()));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+#[cfg(test)]
+mod low_mem_tests {
+    use super::{low_mem_step, LowMemStep};
+    use std::cell::Cell;
+
+    /// A `try_trim` that answers `ok` and counts its calls.
+    fn trim(calls: &Cell<u32>, ok: bool) -> impl FnOnce() -> bool + '_ {
+        move || {
+            calls.set(calls.get() + 1);
+            ok
+        }
+    }
+
+    #[test]
+    fn a_low_memory_trim_waits_while_the_user_is_typing() {
+        let calls = Cell::new(0);
+        // (a) 2 s since the last key: owed from now, the trim is not even tried.
+        assert_eq!(low_mem_step(None, 100, 2, trim(&calls, true)), LowMemStep::Owed(100));
+        // (a2) exactly 5 whole seconds is not quiet yet (the threshold is "more than 5").
+        assert_eq!(low_mem_step(None, 100, 5, trim(&calls, true)), LowMemStep::Owed(100));
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn a_refused_trim_stays_owed_from_its_first_time() {
+        let calls = Cell::new(0);
+        // (b) quiet, but `trim_memory(false)` refuses (composing, parked engine, rerank or prediction busy).
+        assert_eq!(low_mem_step(None, 100, 6, trim(&calls, false)), LowMemStep::Owed(100));
+        assert_eq!(low_mem_step(Some(100), 200, 6, trim(&calls, false)), LowMemStep::Owed(100));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_quiet_notification_trims_at_once_without_event_85() {
+        let calls = Cell::new(0);
+        // (c), (e) quiet and allowed: trimmed, never owed, so only 84 is written.
+        assert_eq!(low_mem_step(None, 100, 6, trim(&calls, true)), LowMemStep::Trimmed(None));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn an_owed_trim_runs_once_when_quiet_and_reports_when_it_was_first_owed() {
+        // (d) the notification comes 1 s after a key, then one retry a second: the trim runs once, at the first quiet check, and
+        // 85 starts at the first notification.
+        let calls = Cell::new(0);
+        let mut owed = None;
+        let mut trimmed = Vec::new();
+        for (i, quiet) in (1..=8u64).enumerate() {
+            let now = 1_000 + i as u64 * 1_000_000;
+            match low_mem_step(owed, now, quiet, trim(&calls, true)) {
+                LowMemStep::Owed(since) => owed = Some(since),
+                LowMemStep::Trimmed(since) => {
+                    trimmed.push((quiet, since));
+                    owed = None;
+                    break;
+                }
+            }
+        }
+        assert_eq!(trimmed, vec![(6, Some(1_000))]);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(owed, None);
     }
 }

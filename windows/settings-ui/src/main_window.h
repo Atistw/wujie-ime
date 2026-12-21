@@ -132,6 +132,12 @@ private:
         winrt::Microsoft::UI::Xaml::Controls::ComboBox punctLayoutCombo{nullptr};
         int punctLayoutComboMode = -1;
         winrt::Microsoft::UI::Xaml::Controls::TextBlock punctSubtitle{nullptr};
+        ToggleBinding ctrlPunctToggle{};
+        winrt::Microsoft::UI::Xaml::Controls::TextBlock ctrlPunctSubtitle{nullptr};
+        winrt::Microsoft::UI::Xaml::Controls::ComboBox spaceBehaviorCombo{nullptr};
+        winrt::Microsoft::UI::Xaml::Controls::TextBlock spaceBehaviorSubtitle{nullptr};
+        ToggleBinding shiftEnterCommitOnlyToggle{};
+        winrt::Microsoft::UI::Xaml::Controls::TextBlock shiftEnterCommitOnlySubtitle{nullptr};
         ToggleBinding halfPunctToggle{};
         winrt::Microsoft::UI::Xaml::Controls::Button halfPunctResetBtn{nullptr};
         winrt::Microsoft::UI::Xaml::Controls::TextBlock etenNote{nullptr};

@@ -1,21 +1,27 @@
 //! Settings (LINUX-C2S §2.3; docs/spec/linux.md §4.1): the file, its path, its line rule, its hardened reader and the Linux
-//! defaults (`KeyScheme` / `PunctLayout` 0..=2 default 2 per LINUX-C8, `ShiftToggle` default false) are the shared
+//! defaults (`KeyScheme` 0..=2 default 2 per LINUX-C8, `PunctLayout` 0..=3 default 2, `ShiftToggle` default false) are the shared
 //! `bopomola-settings-file` crate's (one implementation for the engine and the settings program, LINUX-C7 §2.3 item 1).
 //! Startup and every hot reload (`reload`) read the file through the same reader ([`read_hardened`]) and [`parse`]; a missing,
 //! refused or empty file gives the Linux defaults at startup and keeps the current settings on a reload.
 
 #[cfg(unix)]
 pub use bopomola_settings_file::read_hardened;
-pub use bopomola_settings_file::{parse, path, Refused, FILE_MAX, LINE_MAX};
+pub use bopomola_settings_file::{parse, parse_all, path, LinuxExtras, Refused, FILE_MAX, LINE_MAX, VAL_SHIFT_ENTER_COMMIT_ONLY};
 #[cfg(unix)]
 use shanjie_win_proto::settings::Settings;
 
-/// The settings for this run and the stamp of the file that gave them (`None`: the defaults, nothing read). Startup only.
+/// The settings and Linux-only extras for this run and the stamp of the file that gave them (`None`: the defaults, nothing read). Startup only.
 #[cfg(unix)]
-pub fn load() -> (Settings, Option<crate::reload::Stamp>) {
+pub fn load() -> (Settings, LinuxExtras, Option<crate::reload::Stamp>) {
     match path().map(|p| read_hardened(&p)) {
-        Some(Ok((text, stamp))) => (parse(&text), Some(stamp)),
-        _ => (parse(""), None),
+        Some(Ok((text, stamp))) => {
+            let (s, extras) = parse_all(&text);
+            (s, extras, Some(stamp))
+        }
+        _ => {
+            let (s, extras) = parse_all("");
+            (s, extras, None)
+        }
     }
 }
 
@@ -41,7 +47,10 @@ mod tests {
     #[test]
     fn no_file_gives_the_linux_defaults() {
         let s = parse("");
-        assert_eq!((s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle), (2, 2, true, false));
+        assert_eq!(
+            (s.key_scheme, s.punct_layout, s.prediction, s.shift_toggle, s.candidate_forward, s.ctrl_punct, s.space_behavior, s.simplified_output),
+            (2, 2, true, false, false, false, 0, false)
+        );
         assert!(s.rerank && s.candidate_vertical);
     }
 
@@ -52,11 +61,47 @@ mod tests {
         // Out of range falls back to the Linux default for Linux-specific values, to the shared default for the rest.
         let s = parse("KeyScheme=7\nPunctLayout=9\nShiftToggle=5\nRerankLevel=9\nRerank=5\n");
         assert_eq!((s.key_scheme, s.punct_layout, s.shift_toggle, s.rerank_level, s.rerank), (2, 2, false, 1, true));
-        // 0 to 2 are taken as written (the shared clamp would turn 2 into the Windows default).
+        // 0 to 2 (KeyScheme) and 0 to 3 (PunctLayout) are taken as written (the shared clamp rejects 2).
         let s = parse("KeyScheme=2\nPunctLayout=1\n");
         assert_eq!((s.key_scheme, s.punct_layout), (2, 1));
         let s = parse("KeyScheme=0\nPunctLayout=2\n");
         assert_eq!((s.key_scheme, s.punct_layout), (0, 2));
+        let s = parse("KeyScheme=2\nPunctLayout=3\n");
+        assert_eq!((s.key_scheme, s.punct_layout), (2, 3));
+        assert_eq!(parse("PunctLayout=4\n").punct_layout, 2);
+        // CandidateForward defaults to false; 1 enables, 0 and out-of-range (2, 7) clamp to false.
+        assert!(!parse("").candidate_forward);
+        assert!(parse("CandidateForward=1\n").candidate_forward);
+        assert!(!parse("CandidateForward=0\n").candidate_forward);
+        assert!(!parse("CandidateForward=2\n").candidate_forward);
+        assert!(!parse("CandidateForward=7\n").candidate_forward);
+        // CtrlPunct defaults to false; 1 enables, 0 and out-of-range (2, 7) clamp to false.
+        assert!(!parse("").ctrl_punct);
+        assert!(!parse("CtrlPunct=0\n").ctrl_punct);
+        assert!(parse("CtrlPunct=1\n").ctrl_punct);
+        assert!(!parse("CtrlPunct=2\n").ctrl_punct);
+        assert!(!parse("CtrlPunct=7\n").ctrl_punct);
+        // SpaceBehavior defaults to 0; 0..=2 taken as written, out-of-range (3, 9) clamp to 0.
+        assert_eq!(parse("").space_behavior, 0);
+        assert_eq!(parse("SpaceBehavior=0\n").space_behavior, 0);
+        assert_eq!(parse("SpaceBehavior=1\n").space_behavior, 1);
+        assert_eq!(parse("SpaceBehavior=2\n").space_behavior, 2);
+        assert_eq!(parse("SpaceBehavior=3\n").space_behavior, 0);
+        assert_eq!(parse("SpaceBehavior=9\n").space_behavior, 0);
+        // SimplifiedOutput defaults to false; 1 enables, 0 and out-of-range (2, 7) clamp to false.
+        assert!(!parse("").simplified_output);
+        assert!(!parse("SimplifiedOutput=0\n").simplified_output);
+        assert!(parse("SimplifiedOutput=1\n").simplified_output);
+        assert!(!parse("SimplifiedOutput=2\n").simplified_output);
+        assert!(!parse("SimplifiedOutput=7\n").simplified_output);
+        // ShiftEnterCommitOnly defaults to false; 1 enables, 0 and out-of-range (2, 7) clamp to false; repeated last-wins.
+        assert!(!parse_all("").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=0\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=1\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=2\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=7\n").1.shift_enter_commit_only);
+        assert!(!parse_all("ShiftEnterCommitOnly=1\nShiftEnterCommitOnly=0\n").1.shift_enter_commit_only);
+        assert!(parse_all("ShiftEnterCommitOnly=0\nShiftEnterCommitOnly=1\n").1.shift_enter_commit_only);
     }
 
     #[test]

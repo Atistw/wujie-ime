@@ -32,14 +32,14 @@ with open(os.path.join(ROOT, "windows", "proto", "src", "lib.rs"), encoding="utf
     PROTO = int(re.search(r"pub const PROTO: u16 = (\d+);", f.read()).group(1))
 
 T_HELLO, T_KEY, T_RELEASE, T_POLL, T_GET_CONFIG, T_PICK, T_SET_ASCII = 1, 2, 3, 5, 6, 7, 8
-T_GET_DIAG, T_CLEAR_LEARNING, T_MENU_ACTION, T_SET_APP = 9, 10, 12, 13
-T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG, T_CLEARED = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88, 0x8A
+T_GET_DIAG, T_CLEAR_LEARNING, T_PAGE, T_MENU_ACTION, T_SET_APP, T_SET_FULL_WIDTH = 9, 10, 11, 12, 13, 14
+T_WELCOME, T_REFUSE, T_NOT_READY, T_BUSY, T_OUT, T_CONFIG, T_DIAG, T_CLEARED = 0x81, 0x82, 0x83, 0x84, 0x85, 0x88, 0x89, 0x8A
 
 # Standard layout keycaps of the zhuyin symbols; first tone is the space key (kind 2).
 ZHUYIN = dict(zip("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦˊˇˋ˙",
                   "1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-6347"))
-KIND_CHAR, KIND_SPACE, KIND_ENTER, KIND_ESC, KIND_DOWN = 1, 2, 3, 6, 10
-MOD_SHIFT = 1
+KIND_CHAR, KIND_SPACE, KIND_ENTER, KIND_ESC, KIND_LEFT, KIND_DOWN = 1, 2, 3, 6, 7, 10
+MOD_SHIFT, MOD_CONTROL, MOD_CAPS = 1, 2, 16
 
 failures = 0
 started = []  # engine PIDs this test learned through SO_PEERCRED
@@ -109,8 +109,8 @@ def utext(b, i):
 def parse_out(b):
     """(handled, commit, preedit, selected, candidates) of an Out body."""
     handled = b[11]
-    (selected,) = struct.unpack_from("<i", b, 18)
-    i = 8 + 6 + 4 * 4 + 2 + 6 * 4
+    (selected,) = struct.unpack_from("<i", b, 19)
+    i = 8 + 7 + 4 * 4 + 2 + 6 * 4
     commit, i = utext(b, i)
     preedit, i = utext(b, i)
     (n,) = struct.unpack_from("<I", b, i)
@@ -137,6 +137,10 @@ def peer_pid(s):
     if LINUX:
         return struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))[0]
     return struct.unpack("i", s.getsockopt(0, 2, 4))[0]  # SOL_LOCAL, LOCAL_PEERPID
+
+
+# eval/dev/acgmeme/examples.txt row 3: first only with the acgmeme pack (bit 256) under the App's default packs.
+ACGMEME_QUOTE_READING = "ㄌㄧㄡˊ ㄓㄜ˙ ㄖㄣˊ ㄌㄟˋ ㄉㄜ˙ ㄒㄧㄝˇ ㄇㄚ"
 
 
 class Engine:
@@ -223,6 +227,15 @@ class Typist:
 
     def __init__(self, s, ctx=1, seq=10):
         self.s, self.ctx, self.seq = s, ctx, seq
+        self.last_cursor = None
+
+    def _out(self, ty, body):
+        if ty != T_OUT:
+            self.last_cursor = None
+            return None
+        # `Out.cursor_utf16` is u32 at byte offset 15 (PROTO 18: after `Out.full_width` at offset 14).
+        (self.last_cursor,) = struct.unpack_from("<I", body, 15)
+        return parse_out(body)
 
     def send(self, data):
         self.s.sendall(data)
@@ -237,7 +250,7 @@ class Typist:
     def key(self, kind, ch=0, learn=True, mods=0):
         self.seq += 1
         ty, body = self.call(key(self.seq, self.ctx, kind, ch, mods=mods, learn=learn))
-        return parse_out(body) if ty == T_OUT else None
+        return self._out(ty, body)
 
     def type(self, keys, learn=True):
         last = None
@@ -254,21 +267,39 @@ class Typist:
     def pick(self, index, learn):
         self.seq += 1
         ty, body = self.call(frame(T_PICK, self.seq, struct.pack("<QIB", self.ctx, index, 1 if learn else 0)))
-        return parse_out(body) if ty == T_OUT else None
+        return self._out(ty, body)
+
+    def page(self, delta):
+        self.seq += 1
+        ty, body = self.call(frame(T_PAGE, self.seq, struct.pack("<Qb", self.ctx, delta)))
+        return self._out(ty, body)
 
     def set_ascii(self, on, learn):
         self.seq += 1
         ty, body = self.call(frame(T_SET_ASCII, self.seq, struct.pack("<QBB", self.ctx, 1 if on else 0, 1 if learn else 0)))
-        return parse_out(body) if ty == T_OUT else None
+        return self._out(ty, body)
 
     def get_config(self):
-        """Returns (config_gen, layout, loaded_packs_mask) from T_GET_CONFIG."""
+        """Returns (config_gen, layout, loaded_packs_mask) from T_GET_CONFIG (PROTO 17: exactly 44 body bytes, u32 LE mask at 29)."""
         self.seq += 1
         ty, body = self.call(frame(T_GET_CONFIG, self.seq))
-        if ty != T_CONFIG or len(body) < 38:
+        if ty != T_CONFIG or len(body) != 44:
             return None
         (gen,) = struct.unpack_from("<Q", body, 0)
-        return gen, body[9], body[29]
+        (packs,) = struct.unpack_from("<I", body, 29)
+        return gen, body[9], packs
+
+    def get_diag(self):
+        """Returns (clear_gen, empty, text) from T_GET_DIAG."""
+        self.seq += 1
+        ty, body = self.call(frame(T_GET_DIAG, self.seq))
+        if ty != T_DIAG or len(body) < 13:
+            return None
+        (clear_gen, empty_b) = struct.unpack_from("<QB", body, 0)
+        if empty_b not in (0, 1):
+            return None
+        diag_text, _ = utext(body, 9)
+        return clear_gen, empty_b == 1, diag_text
 
     def type_letters_commit(self, letters, learn=False):
         """Layout 2/3: types raw ASCII letters then Space to commit the top Chinese candidate; returns (candidates, commit)."""
@@ -332,7 +363,7 @@ def malformed(e):
     s.sendall(frame(99, 1))
     cases.append(("unknown type first", closed_without_answer(s)))
     for name, data in [("second Hello", hello(2)), ("unknown type", frame(99, 2)),
-                       ("MenuAction", frame(T_MENU_ACTION, 2, b"\x03")), ("GetDiag", frame(T_GET_DIAG, 2)),
+                       ("MenuAction", frame(T_MENU_ACTION, 2, b"\x03")),
                        ("left context over 256", key(2, 1, KIND_CHAR, ord("h"), left="字" * 257))]:
         s = fresh()
         s.settimeout(5)
@@ -424,6 +455,9 @@ def main():
         clear_learning_checks(e, data)
         full_width_isolation(e)
         parity_w2_checks()
+        candidate_forward_checks()
+        shift_enter_commit_only_checks()
+        diag_checks()
 
         other_uid(data)
         sandbox(e)
@@ -442,7 +476,7 @@ def main():
         for e in engines:
             e.stop()
         err = b"".join(open(os.path.join(TMP, n), "rb").read() for n in os.listdir(TMP) if n.endswith(".err"))
-        typed = [w for w in ["測", "試", "你", "電", "誓", "散熱", "大雨", "病歷", "罪刑", "kate", "telegram", "shuangpin-custom"] if w.encode() in err]
+        typed = [w for w in ["測", "試", "你", "好", "電", "誓", "散熱", "大雨", "病歷", "罪刑", "kate", "telegram", "shuangpin-custom"] if w.encode() in err]
         check("engine stderr holds no typed text or app name", not typed, repr(typed))
         shutil.rmtree(TMP, ignore_errors=True)
     return 1 if failures else 0
@@ -556,7 +590,7 @@ def clear_learning_checks(e, data):
                 sm.sendall(frame(T_GET_CONFIG, 2))
                 ty_c, seq_c, body_c = read_msg(sm)
                 # learning_status_flags is at byte offset 26 in ClientConfig (bit 0 = LEARNING_STATUS_UNAVAILABLE).
-                unavailable = ty_c == T_CONFIG and seq_c == 2 and len(body_c) >= 38 and (body_c[26] & 1) != 0
+                unavailable = ty_c == T_CONFIG and seq_c == 2 and len(body_c) == 44 and (body_c[26] & 1) != 0
                 sm.sendall(frame(T_CLEAR_LEARNING, 3))
                 ty_r, seq_r, body_r = read_msg(sm)
                 check("ClearLearning on memory-only engine returns Cleared{ok: false}",
@@ -703,10 +737,10 @@ def parity_w2_checks():
     finally:
         sp.stop()
 
-    # 2. PackMedical=1, PackLegal=1, PackAstro=1, and EnglishRawPreedit=1 on standard layout engine.
+    # 2. PackMedical=1, PackLegal=1, PackAstro=1, PackAcgmeme=1, and EnglishRawPreedit=1 on standard layout engine.
     d_pk = os.path.join(TMP, "data-w2-packs")
     os.makedirs(d_pk)
-    pk = Engine("w2-packs", d_pk, settings="PackMedical=1\nPackLegal=1\nPackAstro=1\nEnglishRawPreedit=1\n")
+    pk = Engine("w2-packs", d_pk, settings="PackMedical=1\nPackLegal=1\nPackAstro=1\nPackAcgmeme=1\nEnglishRawPreedit=1\n")
     try:
         s = pk.wait_ready()
         if not s:
@@ -715,8 +749,8 @@ def parity_w2_checks():
         t = Typist(s)
         conf_path = os.path.join(pk.config, "bopomola", "settings.conf")
         cfg = t.get_config()
-        check("PackMedical=1, PackLegal=1, PackAstro=1 load bits 32, 64, 128 in ClientConfig.loaded_packs_mask",
-              cfg is not None and (cfg[2] & 32) != 0 and (cfg[2] & 64) != 0 and (cfg[2] & 128) != 0, repr(cfg))
+        check("PackMedical=1, PackLegal=1, PackAstro=1, PackAcgmeme=1 load bits 32, 64, 128, 256 in ClientConfig.loaded_packs_mask",
+              cfg is not None and (cfg[2] & 32) != 0 and (cfg[2] & 64) != 0 and (cfg[2] & 128) != 0 and (cfg[2] & 256) != 0, repr(cfg))
 
         # Verify actual medical, legal, and astro pack words decode on the engine.
         med_out = t.sentence("ㄅㄧㄥˋ ㄌㄧˋ ㄓㄞ ㄧㄠˋ", learn=False)
@@ -725,6 +759,8 @@ def parity_w2_checks():
         check("PackMedical=1 decodes medical pack term 病歷摘要", med_out == "病歷摘要", repr(med_out))
         check("PackLegal=1 decodes legal pack term 罪刑法定", leg_out == "罪刑法定", repr(leg_out))
         check("PackAstro=1 decodes astro pack term 大阿爾克那", ast_out == "大阿爾克那", repr(ast_out))
+        acg_out = t.sentence(ACGMEME_QUOTE_READING, learn=False)
+        check("PackAcgmeme=1 decodes acgmeme pack quote 流著人類的血嗎", acg_out == "流著人類的血嗎", repr(acg_out))
 
         # EnglishRawPreedit=1 shows raw ASCII keycap 'h' instead of zhuyin 'ㄘ' for an incomplete syllable.
         o_raw = t.key(KIND_CHAR, ord("h"), learn=False)
@@ -732,16 +768,370 @@ def parity_w2_checks():
         check("EnglishRawPreedit=1 shows raw keycap 'h' in preedit for unfinished syllable",
               o_raw is not None and o_raw[2] == "h", repr(o_raw))
 
-        # Hot-reload off: PackMedical=0, PackLegal=0, PackAstro=0, EnglishRawPreedit=0.
-        write_atomic(conf_path, "PackMedical=0\nPackLegal=0\nPackAstro=0\nEnglishRawPreedit=0\n")
-        ok_off, cfg_off = wait_until(lambda: (lambda c: (c is not None and (c[2] & (32 | 64 | 128)) == 0, c))(t.get_config()))
+        # Hot-reload off: PackMedical=0, PackLegal=0, PackAstro=0, PackAcgmeme=0, EnglishRawPreedit=0.
+        write_atomic(conf_path, "PackMedical=0\nPackLegal=0\nPackAstro=0\nPackAcgmeme=0\nEnglishRawPreedit=0\n")
+        ok_off, cfg_off = wait_until(lambda: (lambda c: (c is not None and (c[2] & (32 | 64 | 128 | 256)) == 0, c))(t.get_config()))
         o_bopo = t.key(KIND_CHAR, ord("h"), learn=False)
         t.key(KIND_ESC, 0, learn=False)
-        check("Hot-reload PackMedical=0 PackLegal=0 PackAstro=0 EnglishRawPreedit=0 clears pack bits and restores zhuyin preedit 'ㄘ'",
+        check("Hot-reload PackMedical=0 PackLegal=0 PackAstro=0 PackAcgmeme=0 EnglishRawPreedit=0 clears pack bits and restores zhuyin preedit 'ㄘ'",
               ok_off and o_bopo is not None and o_bopo[2] == "ㄘ", repr((cfg_off, o_bopo)))
+        acg_off = t.sentence(ACGMEME_QUOTE_READING, learn=False)
+        check("Hot-reload PackAcgmeme=0 no longer decodes the acgmeme quote 流著人類的血嗎", acg_off is not None and len(acg_off) == 7 and acg_off != "流著人類的血嗎", repr(acg_off))
         t.s.close()
     finally:
         pk.stop()
+
+
+def candidate_forward_checks():
+    """LINUX-PARITY-1: real-engine E2E for CandidateForward across KeyScheme 2 (default), 0 (Mac), 1 (MS), and Layout=2."""
+    def clear_comp(t):
+        for _ in range(3):
+            o = t.key(KIND_ESC, 0, learn=False)
+            if o is not None and o[2] == "" and not o[4]:
+                break
+
+    def open_window(t, back, opener):
+        t.type(keys_of("ㄋㄧˇ ㄏㄠˇ"), learn=False)
+        for _ in range(back):
+            t.key(KIND_LEFT, 0, learn=False)
+        return t.key(opener, 0, learn=False)
+
+    def reload_conf(t, conf_path, content, extra_pred=None):
+        gen_before = t.get_config()[0]
+        write_atomic(conf_path, content)
+        return wait_until(
+            lambda: (lambda c: (c is not None and c[0] > gen_before and (extra_pred is None or extra_pred(c)), c))(t.get_config()),
+            limit=15.0,
+        )
+
+    d_cf = os.path.join(TMP, "data-cf")
+    os.makedirs(d_cf)
+    cf = Engine("cf", d_cf, settings="")
+    try:
+        s = cf.wait_ready()
+        if not s:
+            check("cf engine becomes ready within 90 s", False)
+            return
+        t = Typist(s)
+        conf_path = os.path.join(cf.config, "bopomola", "settings.conf")
+        try:
+            # 1. Cold-start default (KeyScheme=2, Layout=0, CandidateForward=0): targets left of cursor.
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 1, opener)
+                clear_comp(t)
+                check(f"KeyScheme=2 default CandidateForward=0 {opener_name} at 你｜好 targets 你",
+                      o is not None and o[3] == 0 and bool(o[4]) and o[4][0] == "你" and "好" not in o[4], repr(o))
+            o_end = open_window(t, 0, KIND_SPACE)
+            clear_comp(t)
+            check("KeyScheme=2 default CandidateForward=0 Space at 你好｜ lists multi-char candidates, not single-char 好",
+                  o_end is not None and o_end[3] == 0 and bool(o_end[4]) and len(o_end[4][0]) >= 2 and o_end[4][0] != "好",
+                  repr(o_end))
+
+            # 2. Hot-reload CandidateForward=1 under KeyScheme=2: Space & Down target 好 at 你｜好 (pick moves cursor to 2) and at 你好｜.
+            ok_on, cfg_on = reload_conf(t, conf_path, "CandidateForward=1\n")
+            check("KeyScheme=2 hot-reload CandidateForward=1 bumps config_gen", ok_on, repr(cfg_on))
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 1, opener)
+                cur_open = t.last_cursor
+                p = t.pick(1, learn=False)
+                cur_pick = t.last_cursor
+                clear_comp(t)
+                check(f"KeyScheme=2 CandidateForward=1 {opener_name} at 你｜好 targets 好 and pick moves cursor to 2",
+                      o is not None and o[3] == 0 and len(o[4]) >= 2 and o[4][0] == "好" and "你" not in o[4]
+                      and cur_open == 1 and p is not None and len(p[2]) == 2 and cur_pick == 2,
+                      repr((o, cur_open, p, cur_pick)))
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 0, opener)
+                clear_comp(t)
+                check(f"KeyScheme=2 CandidateForward=1 {opener_name} at 你好｜ targets last char 好",
+                      o is not None and o[3] == 0 and bool(o[4]) and o[4][0] == "好" and "你好" not in o[4] and "妳好" not in o[4], repr(o))
+
+            # 3. Hot-reload CandidateForward=0 under KeyScheme=2 restores left-of-cursor selection.
+            ok_off, cfg_off = reload_conf(t, conf_path, "CandidateForward=0\n")
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 1, opener)
+                clear_comp(t)
+                check(f"KeyScheme=2 hot-reload CandidateForward=0 {opener_name} at 你｜好 restores 你",
+                      ok_off and o is not None and o[3] == 0 and bool(o[4]) and o[4][0] == "你" and "好" not in o[4],
+                      repr((cfg_off, o)))
+
+            # 4. KeyScheme=0 (Mac) + CandidateForward=1: Space & Down at 你｜好 target 好 and pick moves cursor to 2.
+            ok_mac, cfg_mac = reload_conf(t, conf_path, "KeyScheme=0\nCandidateForward=1\n")
+            for opener_name, opener in [("Space", KIND_SPACE), ("Down", KIND_DOWN)]:
+                o = open_window(t, 1, opener)
+                p = t.pick(1, learn=False)
+                cur_pick = t.last_cursor
+                clear_comp(t)
+                check(f"KeyScheme=0 CandidateForward=1 {opener_name} at 你｜好 targets 好 and pick moves cursor to 2",
+                      ok_mac and o is not None and o[3] == 0 and len(o[4]) >= 2 and o[4][0] == "好" and "你" not in o[4]
+                      and p is not None and len(p[2]) == 2 and cur_pick == 2,
+                      repr((cfg_mac, o, p, cur_pick)))
+
+            # 5. KeyScheme=1 (MS): Down targets 好 regardless of CandidateForward (0 or 1), Space still inserts half-width space.
+            ok_ms0, cfg_ms0 = reload_conf(t, conf_path, "KeyScheme=1\nCandidateForward=0\n")
+            o_ms0 = open_window(t, 1, KIND_DOWN)
+            clear_comp(t)
+            ok_ms1, cfg_ms1 = reload_conf(t, conf_path, "KeyScheme=1\nCandidateForward=1\n")
+            o_ms1 = open_window(t, 1, KIND_DOWN)
+            clear_comp(t)
+            o_ms1_sp = open_window(t, 1, KIND_SPACE)
+            clear_comp(t)
+            check("KeyScheme=1 Down targets 好 regardless of CandidateForward and Space inserts space",
+                  ok_ms0 and o_ms0 is not None and o_ms0[3] == 0 and bool(o_ms0[4]) and o_ms0[4][0] == "好"
+                  and ok_ms1 and o_ms1 is not None and o_ms1[3] == 0 and bool(o_ms1[4]) and o_ms1[4][0] == "好"
+                  and o_ms1_sp is not None and o_ms1_sp[3] < 0 and o_ms1_sp[2] == "你 好",
+                  repr((cfg_ms0, o_ms0, cfg_ms1, o_ms1, o_ms1_sp)))
+
+            # 6. Layout=2 (Shuangpin) + CandidateForward=1: unaffected (nihk -> 你好).
+            ok_sp, cfg_sp = reload_conf(t, conf_path, "KeyScheme=2\nLayout=2\nCandidateForward=1\n", extra_pred=lambda c: c[1] == 2)
+            _, got_sp = t.type_letters_commit("nihk", learn=False)
+            check("Layout=2 CandidateForward=1 is unaffected (nihk->你好)",
+                  ok_sp and got_sp == "你好", repr((cfg_sp, got_sp)))
+        finally:
+            t.s.close()
+    finally:
+        cf.stop()
+
+
+def shift_enter_commit_only_checks():
+    """LINUX-PARITY-5: real-engine --socket E2E for ShiftEnterCommitOnly across Zhuyin (KeyScheme=2/1),
+    modifiers, empty passthrough, multi-context SEC-01 & rc==2 SEC-02 soundness, Hanyu Pinyin (Layout=3), and restore."""
+    def clear_comp(t):
+        for _ in range(3):
+            o = t.key(KIND_ESC, 0, learn=False)
+            if o is not None and o[2] == "" and not o[4]:
+                break
+
+    def hk4g4_shift_enter(t):
+        clear_comp(t)
+        t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+        o = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+        if o is None or o[2] != "":
+            clear_comp(t)
+        return o
+
+    def pinyin_ni_shift_enter(t):
+        clear_comp(t)
+        t.type([(KIND_CHAR, ord("n")), (KIND_CHAR, ord("i"))], learn=False)
+        o = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+        if o is None or o[2] != "":
+            clear_comp(t)
+        return o
+
+    def reload_conf(t, conf_path, content, extra_pred=None):
+        gen_before = t.get_config()[0]
+        write_atomic(conf_path, content)
+        return wait_until(
+            lambda: (lambda c: (c is not None and c[0] > gen_before and (extra_pred is None or extra_pred(c)), c))(t.get_config()),
+            limit=15.0,
+        )
+
+    d_se = os.path.join(TMP, "data-se")
+    os.makedirs(d_se)
+    se = Engine("se", d_se, settings="")
+    try:
+        s = se.wait_ready()
+        if not s:
+            check("se engine becomes ready within 90 s", False)
+            return
+        t = Typist(s, ctx=1, seq=10)
+        t2 = Typist(s, ctx=2, seq=50000)
+        conf_path = os.path.join(se.config, "bopomola", "settings.conf")
+        try:
+            # 1. Default (ShiftEnterCommitOnly=0, Layout=0): hk4g4 + Shift+Enter -> handled=False, commit="測試".
+            o0 = hk4g4_shift_enter(t)
+            check("ShiftEnterCommitOnly=0 default: hk4g4 + Shift+Enter commits 測試 with handled=False",
+                  o0 is not None and o0[0] == 0 and o0[1] == "測試" and o0[2] == "", repr(o0))
+
+            # 2. Hot-reload ONLY ShiftEnterCommitOnly=1 (no Settings field changed).
+            write_atomic(conf_path, "ShiftEnterCommitOnly=1\n")
+            ok_on, o1 = wait_until(
+                lambda: (lambda o: (o is not None and o[0] == 1 and o[1] == "測試" and o[2] == "", o))(hk4g4_shift_enter(t)),
+                limit=10.0,
+            )
+            check("ShiftEnterCommitOnly=1 hot-reload (only setting changed): hk4g4 + Shift+Enter commits 測試 with handled=True",
+                  ok_on, repr(o1))
+
+            # 3. Empty composition Shift+Enter passes through untouched.
+            o_empty = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            check("ShiftEnterCommitOnly=1: empty composition Shift+Enter passes through (handled=False)",
+                  o_empty is not None and o_empty[0] == 0 and o_empty[1] == "" and o_empty[2] == "", repr(o_empty))
+
+            # 4. Candidate window open under KeyScheme=2: Shift+Enter picks without corrupting behavior.
+            clear_comp(t)
+            t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+            o_down = t.key(KIND_DOWN, 0, learn=False)
+            o_cand_se = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            clear_comp(t)
+            check("ShiftEnterCommitOnly=1 KeyScheme=2: candidate window Shift+Enter picks cleanly (no commit, window closes)",
+                  o_down is not None and o_down[3] >= 0 and bool(o_down[4])
+                  and o_cand_se is not None and o_cand_se[0] == 1 and o_cand_se[1] == ""
+                  and o_cand_se[2] != "" and o_cand_se[3] < 0,
+                  repr((o_down, o_cand_se)))
+
+            # 5. CapsLock+Shift+Enter and Ctrl+Shift+Enter are not hijacked.
+            for mod_name, mod_bits in [("CapsLock+Shift+Enter", MOD_SHIFT | MOD_CAPS), ("Ctrl+Shift+Enter", MOD_SHIFT | MOD_CONTROL)]:
+                clear_comp(t)
+                t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+                o_mod = t.key(KIND_ENTER, 0, learn=False, mods=mod_bits)
+                clear_comp(t)
+                check(f"ShiftEnterCommitOnly=1: {mod_name} is not hijacked (handled=False, preedit intact)",
+                      o_mod is not None and o_mod[0] == 0 and o_mod[1] == "" and o_mod[2] == "測試", repr(o_mod))
+
+            # 6. Multi-context (SEC-01) and owner rc==2 Pick (SEC-02) preserve composing_ctx=Some(1).
+            clear_comp(t)
+            t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+            o_other_pick = t2.pick(0, learn=False)
+            o_other_page = t2.page(1)
+            o_other_ascii = t2.set_ascii(True, learn=False)
+            # First out-of-range Pick may catch up owed prediction; second is guaranteed rc==2 (core_error, preedit=[]).
+            _ = t.pick(999, learn=False)
+            o_rc2 = t.pick(999, learn=False)
+            o_after_sec = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            clear_comp(t)
+            check("ShiftEnterCommitOnly=1 SEC-01/SEC-02: non-owner Pick/Page/SetAscii and owner rc==2 Pick preserve composing_ctx",
+                  o_other_pick is not None and o_other_pick[2] == ""
+                  and o_other_page is not None and o_other_page[2] == ""
+                  and o_other_ascii is not None and o_other_ascii[2] == ""
+                  and o_rc2 is not None and o_rc2[0] == 0 and o_rc2[2] == ""
+                  and o_after_sec is not None and o_after_sec[0] == 1 and o_after_sec[1] == "測試" and o_after_sec[2] == "",
+                  repr((o_other_pick, o_other_page, o_other_ascii, o_rc2, o_after_sec)))
+
+            # 7. Candidate window open under KeyScheme=1 (K23): closes candidate window without picking (preedit preserved).
+            ok_ks1, cfg_ks1 = reload_conf(t, conf_path, "KeyScheme=1\nShiftEnterCommitOnly=1\n")
+            clear_comp(t)
+            t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+            o_down_ms = t.key(KIND_DOWN, 0, learn=False)
+            o_k23 = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            clear_comp(t)
+            check("ShiftEnterCommitOnly=1 KeyScheme=1 (K23): candidate window Shift+Enter closes window without picking",
+                  ok_ks1 and o_down_ms is not None and o_down_ms[3] >= 0
+                  and o_k23 is not None and o_k23[0] == 1 and o_k23[1] == "" and o_k23[2] == "測試" and o_k23[3] < 0,
+                  repr((cfg_ks1, o_down_ms, o_k23)))
+
+            # 8. Layout=3 (Hanyu Pinyin): ShiftEnterCommitOnly=0 preserves preedit; ShiftEnterCommitOnly=1 commits "ni".
+            ok_py0, cfg_py0 = reload_conf(t, conf_path, "Layout=3\nKeyScheme=2\nShiftEnterCommitOnly=0\n", extra_pred=lambda c: c[1] == 3)
+            clear_comp(t)
+            t.type([(KIND_CHAR, ord("n")), (KIND_CHAR, ord("i"))], learn=False)
+            o_py0 = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            clear_comp(t)
+            check("Layout=3 ShiftEnterCommitOnly=0: ni + Shift+Enter keeps preedit intact (handled=True, commit='')",
+                  ok_py0 and o_py0 is not None and o_py0[0] == 1 and o_py0[1] == "" and o_py0[2] != "",
+                  repr((cfg_py0, o_py0)))
+
+            write_atomic(conf_path, "Layout=3\nKeyScheme=2\nShiftEnterCommitOnly=1\n")
+            ok_py1, o_py1 = wait_until(
+                lambda: (lambda o: (o is not None and o[0] == 1 and o[1] == "ni" and o[2] == "", o))(pinyin_ni_shift_enter(t)),
+                limit=10.0,
+            )
+            check("Layout=3 ShiftEnterCommitOnly=1: ni + Shift+Enter commits 'ni' with handled=True",
+                  ok_py1, repr(o_py1))
+            o_py_empty = t.key(KIND_ENTER, 0, learn=False, mods=MOD_SHIFT)
+            check("Layout=3 ShiftEnterCommitOnly=1: empty Shift+Enter passes through (handled=False)",
+                  o_py_empty is not None and o_py_empty[0] == 0 and o_py_empty[1] == "" and o_py_empty[2] == "",
+                  repr(o_py_empty))
+
+            # 9. Restore Layout=0, KeyScheme=2, ShiftEnterCommitOnly=0.
+            ok_rest, cfg_rest = reload_conf(t, conf_path, "Layout=0\nKeyScheme=2\nShiftEnterCommitOnly=0\n", extra_pred=lambda c: c[1] == 0)
+            o_rest = hk4g4_shift_enter(t)
+            check("Restore Layout=0 KeyScheme=2 ShiftEnterCommitOnly=0: hk4g4 + Shift+Enter returns handled=False",
+                  ok_rest and o_rest is not None and o_rest[0] == 0 and o_rest[1] == "測試" and o_rest[2] == "",
+                  repr((cfg_rest, o_rest)))
+        finally:
+            t.s.close()
+    finally:
+        se.stop()
+
+
+def diag_checks():
+    """LINUX-PARITY-6: real-engine --socket E2E for T_GET_DIAG (initial empty, non-owner SetAscii ignored,
+    owner SetAscii + settings_reload recorded R2-cleanly, DiagLog=0/1 clear_gen bumps)."""
+    diag_line_re = re.compile(
+        r"^(?:t=\d+ event=ascii tag=(?:ascii_on|ascii_off)"
+        r"|t=\d+ event=settings_reload gen=\d+ scheme=[012] rerank=[01] packs=\d+ rebuild_ok=[01]"
+        r"|t=\d+ event=opencc_load ok=0)$"
+    )
+
+    def valid_linux_diag_text(s):
+        if not s or not s.endswith("\n"):
+            return False
+        if not all(ch == "\n" or (0x20 <= ord(ch) <= 0x7E) for ch in s):
+            return False
+        lines = s.splitlines()
+        return len(lines) >= 2 and lines[0] == "shanjie-host diag" and all(diag_line_re.match(ln) for ln in lines[1:])
+
+    d_dg = os.path.join(TMP, "data-diag")
+    os.makedirs(d_dg)
+    dg = Engine("diag", d_dg, settings="DiagLog=1\n")
+    try:
+        s = dg.wait_ready()
+        if not s:
+            check("diag engine becomes ready within 90 s", False)
+            return
+        t = Typist(s, ctx=1, seq=10)
+        t2 = Typist(s, ctx=2, seq=2000)
+        conf_path = os.path.join(dg.config, "bopomola", "settings.conf")
+        try:
+            # 1. Initial DiagLog=1 has empty buffer.
+            d0 = t.get_diag()
+            check("T_GET_DIAG initial DiagLog=1 returns empty=True",
+                  d0 is not None and d0[1] is True and d0[2] == "", repr(d0))
+            if d0 is None:
+                return
+            g0 = d0[0]
+
+            # 2. Non-owner SetAscii does not record event=ascii (SEC-04).
+            t.type(keys_of("ㄘㄜˋ ㄕˋ"), learn=False)
+            _ = t2.set_ascii(True, learn=False)
+            d_nonowner = t.get_diag()
+            check("T_GET_DIAG: non-owner SetAscii does not record event=ascii",
+                  d_nonowner is not None and d_nonowner[1] is True and d_nonowner[2] == "", repr(d_nonowner))
+
+            # 3. Owner SetAscii records event=ascii R2-cleanly with zero typed text.
+            _ = t.set_ascii(True, learn=False)
+            _ = t.set_ascii(False, learn=False)
+            _ = t.key(KIND_ENTER, 0, learn=False)
+            d_ascii = t.get_diag()
+            check("T_GET_DIAG: owner SetAscii records printable ASCII event=ascii with zero typed text",
+                  d_ascii is not None and d_ascii[0] == g0 and d_ascii[1] is False
+                  and valid_linux_diag_text(d_ascii[2])
+                  and "event=ascii" in d_ascii[2] and "tag=ascii_on" in d_ascii[2] and "tag=ascii_off" in d_ascii[2]
+                  and "測" not in d_ascii[2] and "試" not in d_ascii[2] and "hk4" not in d_ascii[2],
+                  repr(d_ascii))
+
+            # 4. Settings reload records event=settings_reload R2-cleanly.
+            write_atomic(conf_path, "DiagLog=1\nPrediction=0\n")
+            ok_rel, d_rel = wait_until(
+                lambda: (lambda d: (d is not None and d[1] is False and "event=settings_reload" in d[2], d))(t.get_diag()),
+                limit=10.0,
+            )
+            check("T_GET_DIAG: settings reload records printable ASCII event=settings_reload with zero typed text",
+                  ok_rel and valid_linux_diag_text(d_rel[2])
+                  and "測" not in d_rel[2] and "試" not in d_rel[2] and "hk4" not in d_rel[2],
+                  repr(d_rel))
+
+            # 5. Toggling DiagLog=0 clears buffer and bumps clear_gen.
+            write_atomic(conf_path, "DiagLog=0\nPrediction=0\n")
+            ok_off, d_off = wait_until(
+                lambda: (lambda d: (d is not None and d[0] > g0 and d[1] is True and d[2] == "", d))(t.get_diag()),
+                limit=10.0,
+            )
+            check("T_GET_DIAG: DiagLog=0 clears buffer and bumps clear_gen", ok_off, repr(d_off))
+            if not ok_off:
+                return
+            g1 = d_off[0]
+
+            # 6. Toggling DiagLog=1 bumps clear_gen again.
+            write_atomic(conf_path, "DiagLog=1\nPrediction=0\n")
+            ok_on, d_on = wait_until(
+                lambda: (lambda d: (d is not None and d[0] > g1, d))(t.get_diag()),
+                limit=10.0,
+            )
+            check("T_GET_DIAG: DiagLog=1 bumps clear_gen again", ok_on, repr(d_on))
+        finally:
+            t.s.close()
+    finally:
+        dg.stop()
 
 
 def other_uid(data):

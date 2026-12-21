@@ -476,18 +476,24 @@ void MainWindow::UpdateDynamicControls() {
 
     // Page 0
     const bool msScheme = (s.key_scheme == 1);
+    const bool pinyinLayout = (s.layout == 2 || s.layout == 3);
     if (m_ctrls.punctLayoutCombo) {
-        const int wantMode = msScheme ? 1 : 0;
+        const int wantMode = msScheme ? 1 : (pinyinLayout ? 2 : 0);
         if (m_ctrls.punctLayoutComboMode != wantMode) {
             SyncGuard guard(m_syncing);
             m_ctrls.punctLayoutCombo.Items().Clear();
-            if (msScheme) {
+            if (wantMode == 1) {
                 m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"微軟注音（原廠）"));
                 m_ctrls.punctLayoutCombo.SelectedIndex(0);
+            } else if (wantMode == 2) {
+                m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"蘋果"));
+                m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"小麥"));
+                m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"拼音／雙拼"));
+                m_ctrls.punctLayoutCombo.SelectedIndex(s.punct_layout == 3 ? 2 : (s.punct_layout == 1 ? 1 : 0));
             } else {
                 m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"蘋果"));
                 m_ctrls.punctLayoutCombo.Items().Append(winrt::box_value(L"小麥"));
-                m_ctrls.punctLayoutCombo.SelectedIndex(std::clamp<int>(s.punct_layout, 0, 1));
+                m_ctrls.punctLayoutCombo.SelectedIndex(s.punct_layout == 1 ? 1 : 0);
             }
             m_ctrls.punctLayoutComboMode = wantMode;
         }
@@ -496,9 +502,45 @@ void MainWindow::UpdateDynamicControls() {
     if (m_ctrls.punctSubtitle) {
         if (msScheme) {
             m_ctrls.punctSubtitle.Text(
-                L"微軟注音模式一律採用原廠標點；按鍵習慣切回 Mac 可選擇蘋果或小麥");
+                L"微軟注音模式一律採用原廠標點；按鍵習慣切回 Mac 可選擇蘋果或小麥（雙拼／拼音可另選拼音／雙拼）");
+        } else if (!pinyinLayout && s.punct_layout == 3) {
+            m_ctrls.punctSubtitle.Text(
+                L"已保留拼音／雙拼標點設定，切回雙拼或漢語拼音時自動恢復");
         } else {
             m_ctrls.punctSubtitle.Text(L"選擇全形標點符號的按鍵組合");
+        }
+    }
+    const bool ctrlPunctEnabled = (s.key_scheme == 0);
+    setToggleEnabled(m_ctrls.ctrlPunctToggle, ctrlPunctEnabled);
+    if (m_ctrls.ctrlPunctSubtitle) {
+        if (ctrlPunctEnabled) {
+            m_ctrls.ctrlPunctSubtitle.Text(
+                L"Ctrl 加 , . ; ' [ ] 打出「，。；、【】」，Ctrl+Shift 加 1 / ; [ ] 打出「！？：｛｝」（同微軟注音習慣）。開啟後中文狀態下這些組合鍵不再交給 App。");
+        } else {
+            m_ctrls.ctrlPunctSubtitle.Text(
+                L"微軟注音按鍵習慣已內建這 11 組 Ctrl 全形標點（切回 Mac 習慣時套用此設定）。");
+        }
+    }
+    const bool spaceBehEnabled = (s.layout == 0 || s.layout == 1);
+    if (m_ctrls.spaceBehaviorCombo) {
+        m_ctrls.spaceBehaviorCombo.IsEnabled(spaceBehEnabled);
+    }
+    if (m_ctrls.spaceBehaviorSubtitle) {
+        if (spaceBehEnabled) {
+            m_ctrls.spaceBehaviorSubtitle.Text(
+                L"「句尾送出並加空格」在句尾把整句送出再加空格，句中則插入空格；「插入空格」留在組字區可再編輯（兩者皆改用 ↓ 選字，注音一聲與候選窗照舊）。");
+        } else {
+            m_ctrls.spaceBehaviorSubtitle.Text(
+                L"雙拼與漢語拼音以空白鍵選字，不適用此設定（已保留設定值）。");
+        }
+    }
+    if (m_ctrls.shiftEnterCommitOnlySubtitle) {
+        if (s.layout == 3) {
+            m_ctrls.shiftEnterCommitOnlySubtitle.Text(
+                L"關閉時，按下會保留組字。開啟後，會把已選字和還沒轉換的拼音字母輸入到 App。組字區空白時，按鍵照常交給 App。");
+        } else {
+            m_ctrls.shiftEnterCommitOnlySubtitle.Text(
+                L"關閉時，確認組字後，App 仍可能換行。開啟後，嘸界會攔下這次按鍵，讓你留在同一行繼續輸入。組字區空白時，按鍵照常交給 App。");
         }
     }
     if (m_ctrls.halfPunctResetBtn) {
@@ -562,10 +604,10 @@ void MainWindow::UpdateDynamicControls() {
     if (m_ctrls.engRawPreeditSubtitle) {
         if (msScheme) {
             m_ctrls.engRawPreeditSubtitle.Text(
-                L"先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字與刪除規則。離開輸入欄位時送出畫面上的文字（微軟注音按鍵習慣下按 Enter 不送出未完成音節；切回 Mac 時按 Enter 亦可送出）。");
+                L"先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字；Backspace 一次刪一個畫面上的按鍵。離開輸入欄位時送出畫面上的文字（微軟注音按鍵習慣下按 Enter 不送出未完成音節；切回 Mac 時按 Enter 亦可送出）。");
         } else {
             m_ctrls.engRawPreeditSubtitle.Text(
-                L"先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字與刪除規則。Enter 或離開輸入欄位時送出畫面上的文字。");
+                L"先顯示英文字母，聲調鍵與空白鍵仍照原規則判斷中英文；不改變選字；Backspace 一次刪一個畫面上的按鍵。Enter 或離開輸入欄位時送出畫面上的文字。");
         }
     }
     setToggleEnabled(m_ctrls.engKeyOrderToggle, stdLayout && s.english);
@@ -994,20 +1036,105 @@ mux::UIElement MainWindow::BuildPage0General() {
         RepopulateShuangpinCombo();
     }
     {
-        auto punctCombo = MakeCombo(203, L"標點排列", {L"蘋果", L"小麥"}, s.punct_layout, [&s](int idx) {
+        const bool pinyinLayout = (s.layout == 2 || s.layout == 3);
+        const std::vector<std::wstring_view> initialItems = pinyinLayout
+            ? std::vector<std::wstring_view>{L"蘋果", L"小麥", L"拼音／雙拼"}
+            : std::vector<std::wstring_view>{L"蘋果", L"小麥"};
+        const int initialIdx = (pinyinLayout && s.punct_layout == 3)
+            ? 2
+            : (s.punct_layout == 1 ? 1 : 0);
+        auto punctCombo = MakeCombo(203, L"標點排列", initialItems, initialIdx, [&s](int idx) {
             if (s.key_scheme == 1) {
                 return;
             }
-            s.punct_layout = static_cast<uint8_t>(std::clamp(idx, 0, 1));
+            const bool isPinyin = (s.layout == 2 || s.layout == 3);
+            if (isPinyin && idx == 2) {
+                s.punct_layout = 3;
+            } else if (idx == 1) {
+                s.punct_layout = 1;
+            } else {
+                s.punct_layout = 0;
+            }
             sj_settings_write_dword("PunctLayout", s.punct_layout);
         });
         m_ctrls.punctLayoutCombo = punctCombo;
-        m_ctrls.punctLayoutComboMode = 0;
+        m_ctrls.punctLayoutComboMode = -1;
         root.Children().Append(MakeSettingCard(
             L"標點排列",
             L"選擇全形標點符號的按鍵組合",
             punctCombo,
             &m_ctrls.punctSubtitle));
+    }
+    {
+        auto ctrlPunctBinding = MakeToggle(
+            247,
+            L"用 Ctrl 打全形標點",
+            s.ctrl_punct,
+            [this](bool on) {
+                if (m_syncing || m_state.settings.key_scheme == 1) {
+                    return;
+                }
+                m_state.settings.ctrl_punct = on;
+                sj_settings_write_dword("CtrlPunct", on ? 1u : 0u);
+            });
+        m_ctrls.ctrlPunctToggle = ctrlPunctBinding;
+
+        muxc::StackPanel rightPanel;
+        rightPanel.Orientation(muxc::Orientation::Horizontal);
+        rightPanel.Spacing(12.0);
+        rightPanel.Children().Append(ctrlPunctBinding.stateLabel);
+        rightPanel.Children().Append(ctrlPunctBinding.toggle);
+
+        root.Children().Append(MakeSettingCard(
+            L"用 Ctrl 打全形標點",
+            L"",
+            rightPanel,
+            &m_ctrls.ctrlPunctSubtitle));
+    }
+    {
+        auto spaceBehCombo = MakeCombo(
+            248,
+            L"空白鍵",
+            {L"選字（原有規則）", L"句尾送出並加空格", L"插入空格"},
+            s.space_behavior <= 2 ? static_cast<int>(s.space_behavior) : 0,
+            [this](int idx) {
+                if (m_syncing || m_state.settings.layout == 2 || m_state.settings.layout == 3) {
+                    return;
+                }
+                const int clamped = std::clamp(idx, 0, 2);
+                m_state.settings.space_behavior = static_cast<uint8_t>(clamped);
+                sj_settings_write_dword("SpaceBehavior", static_cast<uint32_t>(clamped));
+            });
+        m_ctrls.spaceBehaviorCombo = spaceBehCombo;
+
+        root.Children().Append(MakeSettingCard(
+            L"空白鍵",
+            L"",
+            spaceBehCombo,
+            &m_ctrls.spaceBehaviorSubtitle));
+    }
+    {
+        auto shiftEnterBinding = MakeToggle(
+            249,
+            L"Shift + Enter 只確認組字",
+            s.shift_enter_commit_only,
+            [&s](bool on) {
+                s.shift_enter_commit_only = on;
+                sj_settings_write_dword("ShiftEnterCommitOnly", on ? 1u : 0u);
+            });
+        m_ctrls.shiftEnterCommitOnlyToggle = shiftEnterBinding;
+
+        muxc::StackPanel rightPanel;
+        rightPanel.Orientation(muxc::Orientation::Horizontal);
+        rightPanel.Spacing(12.0);
+        rightPanel.Children().Append(shiftEnterBinding.stateLabel);
+        rightPanel.Children().Append(shiftEnterBinding.toggle);
+
+        root.Children().Append(MakeSettingCard(
+            L"Shift + Enter 只確認組字",
+            L"",
+            rightPanel,
+            &m_ctrls.shiftEnterCommitOnlySubtitle));
     }
 
     // Section: 半形符號
@@ -1291,6 +1418,14 @@ mux::UIElement MainWindow::BuildPage0General() {
 
         root.Children().Append(MakeCard(cardStack));
     }
+
+    // MEM-MODE-SWITCH-1: registry `AssetMode` (0 memory first, the default; 1 speed first); the host rebuilds its engine on a change.
+    root.Children().Append(MakeBoolToggleCard(
+        L"速度優先",
+        L"開啟後，詞庫與模型檔在輸入法執行期間留在記憶體裡；關閉時用到才讀取。切換後輸入法會重新載入。",
+        250,  // 220–246 are the half-width punctuation checkboxes on this page.
+        s.asset_mode_speed,
+        "AssetMode"));
 
     return root;
 }
@@ -1675,6 +1810,12 @@ mux::UIElement MainWindow::BuildPage1Candidates() {
         310,
         s.cjk_spacing,
         "CjkSpacing"));
+    root.Children().Append(MakeBoolToggleCard(
+        L"簡體中文輸出",
+        L"送出文字時以 OpenCC 詞組表轉成簡體中文（快捷鍵 Ctrl+Alt+G）；組字、候選字與選字記憶維持繁體。",
+        334,
+        s.simplified_output,
+        "SimplifiedOutput"));
 
     // Section: 候選詞排序與語意
     root.Children().Append(MakeSectionHeader(L"候選詞排序與語意"));
@@ -1737,6 +1878,7 @@ mux::UIElement MainWindow::BuildPage1Candidates() {
     root.Children().Append(MakeBoolToggleCard(L"醫學與藥品詞", L"收錄常見疾病、醫療術語與藥品名稱", 331, s.pack_medical, "PackMedical"));
     root.Children().Append(MakeBoolToggleCard(L"法律與法規詞", L"收錄臺灣現行法規名稱與常見法律用語", 332, s.pack_legal, "PackLegal"));
     root.Children().Append(MakeBoolToggleCard(L"命理與占星詞", L"收錄紫微斗數、八字、易經、西洋占星與塔羅常用詞", 333, s.pack_astro, "PackAstro"));
+    root.Children().Append(MakeBoolToggleCard(L"動畫迷因台詞", L"收錄 MyGO、海綿寶寶等社群投稿迷因與動畫台詞", 335, s.pack_acgmeme, "PackAcgmeme"));
 
     // Section: 模糊輸入
     root.Children().Append(MakeSectionHeader(L"模糊輸入"));

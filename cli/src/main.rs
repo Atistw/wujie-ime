@@ -1,6 +1,6 @@
 use cli::common::{dev_rows, dev_rows_raw, fmt_load_error, format_rowstats, levenshtein, load_accept, load_forms, load_forms_v2, load_lenient, read_rows, read_rows_raw, root, three_field_rows};
 use core::colloquial::{self, Colloquial};
-use core::engine::{Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_curated_mask, load_lexicon_extra_detailed, load_reading_decode, load_word_boosts, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_ASTRO, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_OOV, PACK_QUOTES};
+use core::engine::{AssetMode, Engine, Key, KeyKind, Layout, ResetMode, capping_overlay_detailed, load_curated_mask, load_lexicon_extra_mode, load_reading_decode, load_word_boosts, load_lexicon_packs_detailed, read_packs_detailed, PACK_ACG, PACK_ACGMEME, PACK_ASTRO, PACK_BEAUTY, PACK_FILES, PACK_IT, PACK_LEGAL, PACK_MEDICAL, PACK_MEME, PACK_OOV, PACK_QUOTES};
 use core::eval::*;
 use core::learn::{context_key, SENTINEL};
 use core::fuzzy::FUZZY_ALL;
@@ -162,7 +162,7 @@ fn load_judge(accept: Option<&str>, raw: Option<&[String]>) -> Result<JudgeV2, S
     Ok(JudgeV2 { forms, accept, tag: format!("+jv2:{a}:{b}:{c}") })
 }
 
-/// `--packs acg|quotes|it|meme|beauty|medical|legal|astro` or a comma list of them: sets the pack bits; anything else is refused.
+/// `--packs acg|quotes|it|meme|beauty|medical|legal|astro|acgmeme` or a comma list of them: sets the pack bits; anything else is refused.
 fn pack_flag(v: &str) -> Result<u32, String> {
     v.split(',').try_fold(0, |bits, name| match name {
         "acg" => Ok(bits | PACK_ACG),
@@ -173,14 +173,15 @@ fn pack_flag(v: &str) -> Result<u32, String> {
         "medical" => Ok(bits | PACK_MEDICAL),
         "legal" => Ok(bits | PACK_LEGAL),
         "astro" => Ok(bits | PACK_ASTRO),
-        _ => Err("--packs takes acg, quotes, it, meme, beauty, medical, legal, astro or a comma list of them".to_string()),
+        "acgmeme" => Ok(bits | PACK_ACGMEME),
+        _ => Err("--packs takes acg, quotes, it, meme, beauty, medical, legal, astro, acgmeme or a comma list of them".to_string()),
     })
 }
 
-/// The summary line's pack marker: `+acg`, `+quotes`, `+it`, `+meme`, `+beauty`, `+medical`, `+legal`, `+astro` in that order; nothing with no pack (the existing golden lines are untouched).
+/// The summary line's pack marker: `+acg`, `+quotes`, `+it`, `+meme`, `+beauty`, `+medical`, `+legal`, `+astro`, `+acgmeme` in that order; nothing with no pack (the existing golden lines are untouched).
 fn pack_tag(packs: u32) -> String {
     format!(
-        "{}{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}{}",
         if packs & PACK_ACG != 0 { "+acg" } else { "" },
         if packs & PACK_QUOTES != 0 { "+quotes" } else { "" },
         if packs & PACK_IT != 0 { "+it" } else { "" },
@@ -188,7 +189,8 @@ fn pack_tag(packs: u32) -> String {
         if packs & PACK_BEAUTY != 0 { "+beauty" } else { "" },
         if packs & PACK_MEDICAL != 0 { "+medical" } else { "" },
         if packs & PACK_LEGAL != 0 { "+legal" } else { "" },
-        if packs & PACK_ASTRO != 0 { "+astro" } else { "" }
+        if packs & PACK_ASTRO != 0 { "+astro" } else { "" },
+        if packs & PACK_ACGMEME != 0 { "+acgmeme" } else { "" }
     )
 }
 
@@ -227,9 +229,9 @@ fn colloquial_checked(path: Option<String>) -> Result<Option<PathBuf>, String> {
 /// The lexicon with the chosen packs and the `--extra-overlay` rows, and the overlay text that caps the LM scores (the
 /// same helpers as the engine's `new` and `load_lm`). The extra rows travel with the pack rows, so they are capped too.
 /// `names` false is `--no-names`: names-add.tsv stays out of the lexicon (its words are then in no lexicon entry, so capping them changes nothing).
-fn load_with_packs(dir: &Path, packs: u32, pdir: &Path, extra: Option<&Path>, lexicon_bin: Option<&Path>, names: bool) -> Result<(std::sync::Arc<Lexicon>, String), String> {
+fn load_with_packs(dir: &Path, packs: u32, pdir: &Path, extra: Option<&Path>, lexicon_bin: Option<&Path>, names: bool, mode: AssetMode) -> Result<(std::sync::Arc<Lexicon>, String), String> {
     // The pack rows are read once and reused for the cap; overlay-add.tsv is read again by capping_overlay, as load_lm does.
-    let (lex, pack_text) = load_lexicon_extra_detailed(dir, Some((pdir, packs)), extra, names).map_err(|e| fmt_load_error(e, dir, Some(pdir), extra, lexicon_bin))?;
+    let (lex, pack_text) = load_lexicon_extra_mode(dir, Some((pdir, packs)), extra, names, mode).map_err(|e| fmt_load_error(e, dir, Some(pdir), extra, lexicon_bin))?;
     eprintln!("lexicon: source={}", lex.core_source());
     let overlay = capping_overlay_detailed(dir, &pack_text).map_err(|e| fmt_load_error(e, dir, None, None, None))?;
     Ok((lex, overlay))
@@ -239,12 +241,12 @@ fn load_with_packs(dir: &Path, packs: u32, pdir: &Path, extra: Option<&Path>, le
 /// table on, and the Kneser-Ney side file it records, or none: docs/spec/models.md §3.5, §8.1). A different model hash, another side file
 /// state, `--no-classes` or `--no-demote` is refused before anything is printed. The file is read, checked and paired by the
 /// engine's loader (`TinyLm::load_paired`, S7c-2a). Returns the model, the load time (read + parse + the pairing checks and the file's hash) and the sha8 of the bytes it parsed.
-fn load_tinylm(path: &str, lm: &Lm, classes: bool, demote: bool) -> Result<(TinyLm, Duration, String), String> {
+fn load_tinylm(path: &str, lm: &Lm, classes: bool, demote: bool, mode: AssetMode) -> Result<(TinyLm, Duration, String), String> {
     if !classes || !demote {
         return Err("--tinylm: this .sjtl was tuned with the class term and the demotion table on (drop --no-classes / --no-demote)".into());
     }
     let t0 = Instant::now();
-    let tl = TinyLm::load_paired(Path::new(path), lm).map_err(|e| match e {
+    let tl = TinyLm::load_paired_mode(Path::new(path), lm, mode).map_err(|e| match e {
         // docs/spec/models.md §3.5, §8.1: each mismatch has its own remedy; --no-kn helps only when the file was tuned without KN.
         TinyLmError::KneserNey(KnPairing::TunedWithout) => {
             format!("--tinylm: {e} (use --no-kn, or a .sjtl exported with --kn-side for this kn.sjkn)")
@@ -428,6 +430,11 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // docs/spec/lexicon-and-packs.md §1.1, §3: the names layer is always on; `--no-names` (evaluation only: the per-layer breakdown, and
     // tools/build_names.py, which passes its own candidate list as --extra-overlay) leaves it out.
     let mut names = true;
+    // `--asset-mode memory|speed` (docs/spec/c-abi.md §5.6, MEM-MODE-SWITCH-1, SPEEDFIRST-FULLMAP): how the model files this run loads (--lm with
+    // classes.sjc, kn.sjkn and the trigram table, --colloquial-core), lexicon-core.sjlx and the --tinylm file are read; the
+    // output is the same in both modes, stderr says `asset_mode: …`. Do not rewrite data/lm or data/lexicon in place while a speed-first run
+    // is going: its mapping makes that a SIGBUS (docs/spec/models.md §2.2).
+    let mut asset_mode = AssetMode::MemoryFirst;
     // `--lexicon-bin FILE` (evaluation only, docs/spec/lexicon-binary.md §5): the always-on lexicon mapped from this `.sjlx` instead of built from
     // the text, its source files' SHA-256 held against data/lexicon; the output is unchanged, stderr says `lexicon: source=mmap`.
     let mut lexicon_bin = None::<String>;
@@ -537,6 +544,13 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             "--no-kn" => kn = false,
             "--no-tri" => tri = false,
             "--no-names" => names = false,
+            "--asset-mode" => {
+                asset_mode = match val()?.as_str() {
+                    "memory" => AssetMode::MemoryFirst,
+                    "speed" => AssetMode::SpeedFirst,
+                    _ => return Err("--asset-mode must be memory or speed".into()),
+                }
+            }
             "--lexicon-bin" => lexicon_bin = Some(val()?),
             "--packs" => packs |= pack_flag(&val()?)?,
             "--packs-dir" => packs_dir = Some(val()?),
@@ -699,10 +713,11 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     // (docs/spec/decoder.md §3.6) is the profile's own, read unless --no-tri: `trigram.sjt3` for formal, `trigram-chat.sjt3` for chat
     // (the other profile's file is not read, so a bad one does not matter here). Both profiles score with Kneser-Ney and their table.
     let tri_profiles: &[Profile] = if tri { std::slice::from_ref(&prof) } else { &[] };
-    let lm = Lm::load_opts(std::path::Path::new(&lm_path), classes, kn, tri_profiles).map_err(|e| e.to_string())?;
+    let lm = Lm::load_opts_mode(std::path::Path::new(&lm_path), classes, kn, tri_profiles, asset_mode).map_err(|e| e.to_string())?;
     let scoring = lm.scoring(prof);
     let rss_before = tinylm.is_some().then(rss_kb).flatten();
-    let tl = tinylm.as_deref().map(|p| load_tinylm(p, &lm, classes, demote)).transpose()?;
+    eprintln!("asset_mode: {}", if asset_mode == AssetMode::SpeedFirst { "speed" } else { "memory" });
+    let tl = tinylm.as_deref().map(|p| load_tinylm(p, &lm, classes, demote, asset_mode)).transpose()?;
     // docs/spec/semantic-rerank.md §2.1: a version 1 or 2 file has only the standard set; another level would silently measure the standard one.
     if level != RerankLevel::Standard && tl.as_ref().is_some_and(|(m, _, _)| !m.has_levels()) {
         eprintln!("error: --rerank-level: this .sjtl (version 1 or 2) has only the standard set; use a version 3 or 4 file or --rerank-level standard");
@@ -710,12 +725,12 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
     }
     let rss_after = tinylm.is_some().then(rss_kb).flatten();
     let dir = root().join("data/lexicon");
-    let (lex, overlay) = load_with_packs(&dir, packs, &pdir, extra_overlay.as_deref(), lexicon_bin.as_deref(), names)?;
+    let (lex, overlay) = load_with_packs(&dir, packs, &pdir, extra_overlay.as_deref(), lexicon_bin.as_deref(), names, asset_mode)?;
     // The colloquial table and the word sets of its k term, read off the lexicon just built (the engine's own way: its pack rows are the `--packs` rows,
     // `--extra-overlay` rows do not count).
     let colloq = match &colloquial_core {
         Some(f) => {
-            let mut co = Colloquial::load_with_lexicon(f, lex.clone()).map_err(|e| format!("--colloquial-core: {e}"))?;
+            let mut co = Colloquial::load_with_lexicon_mode(f, lex.clone(), asset_mode).map_err(|e| format!("--colloquial-core: {e}"))?;
             co.set_first_unigram(first_unigram);
             co.set_unseen_start_unigram(!no_unseen_start);
             Some(co)
@@ -884,7 +899,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             }
             Err(e) => return Err(e.to_string()),
         };
-        let mut surf: Vec<String> = scored.iter().map(|(_, ws)| ws.iter().map(|w| w.0).collect()).collect();
+        let mut surf: Vec<String> = scored.iter().map(|(_, ws)| ws.iter().map(|w| w.0.as_str()).collect()).collect();
         let t = len.apply(truth);
         // The judgment of a candidate: v1 is the lenient comparison, v2 the judge of docs/spec/evaluation.md §3.5.
         let judge = v2.as_ref().map(|j| Judge2::new(&j.forms, len, truth, syls, j.accept.as_ref().map_or(&[][..], |a| a.get(i))));
@@ -908,7 +923,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             let key = key.as_str();
             // The manual mask, once, in the decoder's order with its first path as the base (the engine's `Stretch::masked`; docs/spec/decoder.md §7):
             // `manual_mask` matches the manual words against the readings that path used.
-            let used = if lex.manual().is_empty() { Vec::new() } else { lex.path_readings_with_fuzzy(syls, scored[pool[0]].1.iter().map(|w| (w.0, w.3)), &t3, fuzzy.unwrap_or(0)) };
+            let used = if lex.manual().is_empty() { Vec::new() } else { lex.path_readings_with_fuzzy(syls, scored[pool[0]].1.iter().map(|w| (w.0.as_str(), w.3)), &t3, fuzzy.unwrap_or(0)) };
             let masked0 = manual_mask(&used, &top0, lex.manual());
             // docs/spec/semantic-rerank.md §3.1.1: the pool weight and the order it gives (`lm::pool_order`, the engine's function); `view` holds the
             // pool positions in the order the rerank sees them (the pool's own when the weight does not apply).
@@ -916,7 +931,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             let reordered = pool_order(&ng0, &bonus, &masked0);
             if want_mask_diff && pool_on {
                 out.mask_diff = mask_differs(&reordered, pool_order(&ng0, &bonus, &[]).is_some(), &masked0, &top0, || {
-                    lex.path_readings_with_fuzzy(syls, scored[pool[reordered.as_ref().map_or(0, |r| r.0[0])]].1.iter().map(|w| (w.0, w.3)), &t3, fuzzy.unwrap_or(0))
+                    lex.path_readings_with_fuzzy(syls, scored[pool[reordered.as_ref().map_or(0, |r| r.0[0])]].1.iter().map(|w| (w.0.as_str(), w.3)), &t3, fuzzy.unwrap_or(0))
                 }, lex.manual());
             }
             let (view, ng): (Vec<usize>, Vec<f64>) = match &reordered {
@@ -927,7 +942,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             let nbest: Vec<usize> = view.iter().map(|&k| pool[k]).collect();
             let top: Vec<&str> = view.iter().map(|&k| top0[k]).collect();
             let masked: Vec<bool> = view.iter().map(|&k| masked0[k]).collect();
-            let words: Vec<Vec<&str>> = nbest.iter().map(|&p| scored[p].1.iter().map(|w| w.0).collect()).collect();
+            let words: Vec<Vec<&str>> = nbest.iter().map(|&p| scored[p].1.iter().map(|w| w.0.as_str()).collect()).collect();
             let broken = broken_curated_counts(&words, |w| capped.is_curated(w));
             let picked = match colloq_on {
                 Some(co) => {
@@ -992,7 +1007,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             }
             if want_scores {
                 // The engine's col, the one `rerank_colloquial` fused (same words, same table); only where it ran with an `ll`.
-                let col: Option<Vec<f64>> = colloq_on.filter(|_| ll.is_some()).map(|co| nbest.iter().map(|&p| co.col(&scored[p].1.iter().map(|w| w.0).collect::<Vec<_>>())).collect());
+                let col: Option<Vec<f64>> = colloq_on.filter(|_| ll.is_some()).map(|co| nbest.iter().map(|&p| co.col(&scored[p].1.iter().map(|w| w.0.as_str()).collect::<Vec<_>>())).collect());
                 let oks: Vec<bool> = top.iter().map(|s| ok(s)).collect();
                 let ed: Vec<u32> = top.iter().zip(&oks).map(|(s, &ok)| if ok { 0 } else { levenshtein(s, truth) }).collect();
                 // With a sound bit, or a pool the recurrence weight reordered, the record lists the pool as the rerank saw it and says which n-best paths
@@ -1020,7 +1035,7 @@ fn run_lm(args: &[String], len: &Lenient) -> Result<(), String> {
             let gold = lex.segment_words(truth).map_or("-".to_string(), |ws| ws.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>().join(" "));
             writeln!(out.words, "{}\t0\t{gold}", i + 1).unwrap();
             for (r, (_, ws)) in scored.iter().enumerate() {
-                writeln!(out.words, "{}\t{}\t{}", i + 1, r + 1, ws.iter().map(|w| w.0).collect::<Vec<_>>().join(" ")).unwrap();
+                writeln!(out.words, "{}\t{}\t{}", i + 1, r + 1, ws.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ")).unwrap();
             }
         }
         if want_picks {
@@ -1285,7 +1300,7 @@ fn run_predict(args: &[String]) -> Result<(), String> {
     // The trigram table is never read here: the prediction row scores with the bigram whatever the profile (docs/spec/decoder.md §3.4 (d)).
     let lm = Lm::load_opts(Path::new(&lm_path.ok_or("--lm is required")?), true, kn, &[]).map_err(|e| e.to_string())?;
     let dir = root().join("data/lexicon");
-    let (lex, overlay) = load_with_packs(&dir, packs, &pdir, None, None, true)?;
+    let (lex, overlay) = load_with_packs(&dir, packs, &pdir, None, None, true, AssetMode::MemoryFirst)?;
     // Prediction scores use the capped lp only; demotion applies to decoding (docs/spec/decoder.md §2.4).
     let pack_rows = read_packs_detailed(&pdir, packs & PACK_OOV).map_err(|e| fmt_load_error(e, &pdir, Some(&pdir), None, None))?;
     let capped = CappedLexicon::with_packs(lex.clone(), &overlay, &pack_rows, &lm, None).ok_or("cannot build the capped lexicon")?;
@@ -1479,21 +1494,24 @@ fn abbr_segment(n: usize, has: impl Fn(usize, usize) -> bool) -> Vec<(usize, usi
 /// index's order (-lp, word length, reading, word) with a word listed once, at its best compatible reading. `readings` is
 /// `CappedLexicon::readings`; a reading with a syllable that has no Zhuyin symbol is left out, as in the index.
 /// `toned` (`--abbr-tone` with B, IOS-W0 §2): each syllable's B rewriting is followed by its tone key (`abbr_tone_key`).
-fn abbr_b_sets<'a>(readings: impl Iterator<Item = (Vec<&'a str>, Vec<(&'a str, f64)>)>, toned: bool) -> HashMap<String, Vec<&'a str>> {
-    let mut sets: HashMap<String, Vec<(f64, usize, String, &str)>> = HashMap::new();
+fn abbr_b_sets<'a, W: std::borrow::Borrow<str>>(readings: impl Iterator<Item = (Vec<&'a str>, Vec<(W, f64)>)>, toned: bool) -> HashMap<String, Vec<String>> {
+    let mut sets: HashMap<String, Vec<(f64, usize, String, String)>> = HashMap::new();
     for (key, words) in readings {
         let units: Vec<String> = key.iter().map(|s| abbr_b_unit(s, toned)).collect();
         if units.iter().any(String::is_empty) {
             continue;
         }
         let list = sets.entry(units.join("-")).or_default();
-        list.extend(words.into_iter().map(|(w, lp)| (lp, w.chars().count(), key.join("-"), w)));
+        list.extend(words.into_iter().map(|(w, lp)| {
+            let ws = w.borrow();
+            (lp, ws.chars().count(), key.join("-"), ws.to_string())
+        }));
     }
     sets.into_iter()
         .map(|(k, mut v)| {
-            v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)).then(a.3.cmp(b.3)));
+            v.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
             let mut seen = std::collections::HashSet::new();
-            (k, v.into_iter().filter(|e| seen.insert(e.3)).map(|e| e.3).collect())
+            (k, v.into_iter().filter(|e| seen.insert(e.3.clone())).map(|e| e.3).collect())
         })
         .collect()
 }
@@ -1549,8 +1567,8 @@ fn abbr_tone_a_keys(units: &[String], reading: &[String]) -> (usize, usize) {
 }
 
 /// 1-based rank of `word` in the offline set of its B units; `None` when the set does not hold it.
-fn abbr_b_rank(sets: &HashMap<String, Vec<&str>>, b_units: &[String], word: &str) -> Option<usize> {
-    sets.get(&b_units.join("-"))?.iter().position(|w| *w == word).map(|p| p + 1)
+fn abbr_b_rank(sets: &HashMap<String, Vec<String>>, b_units: &[String], word: &str) -> Option<usize> {
+    sets.get(&b_units.join("-"))?.iter().position(|w| w == word).map(|p| p + 1)
 }
 
 /// The engine `--abbr` types into: `replay::build_engine`'s (standard layout, the App's default packs, chat, English mixing and learning off)
@@ -2028,7 +2046,7 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `--pred-row-dump OUT --rows FILE [--rows FILE …] --lm FILE [--profile chat|formal] [--lexicon-bin FILE [--predidx-bin FILE]] [--lmidx-bin FILE]`: types every
+/// `--pred-row-dump OUT --rows FILE [--rows FILE …] --lm FILE [--profile chat|formal] [--lexicon-bin FILE [--predidx-bin FILE]] [--lmidx-bin FILE] [--asset-mode memory|speed]`: types every
 /// row key by key with the prediction row on and the abbreviation composer off (macOS composition-time prediction settings) and writes
 /// `row\tkey\tcand1\t…\n` after each key. Self-contained so a baseline branch can compile it unchanged.
 ///
@@ -2036,10 +2054,13 @@ fn run_abbr_time_keys(args: &[String]) -> Result<(), String> {
 /// the core part of the prediction index from that `.sjpi` (docs/spec/prediction-index-binary.md §6) instead of building them: the output is
 /// unchanged; stderr says `lexicon: source=…`, `predidx: source=mmap|text`, `capped: source=mmap|text`, `digits: source=mmap|text|none` and
 /// `lmidx: source=mmap|text`. `--lmidx-bin FILE` maps the model's word offsets and back-off weights from that `.sjli` (docs/spec/models.md §2.4)
-/// instead of the file beside the model, if any. A file that fails a check ends the run with the check's name.
+/// instead of the file beside the model, if any. A file that fails a check ends the run with the check's name. `--asset-mode` (default memory,
+/// docs/spec/c-abi.md §5.6) builds the engine in that load mode; the output is the same in both, and stderr says `asset_mode: memory|speed`.
 fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     let (mut out_file, mut files, mut lm_path, mut profile) = (None, Vec::new(), None, Profile::Chat);
-    let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    let mut tinylm = None::<PathBuf>;
+    let (mut lexicon_bin, mut predidx_bin, mut lmidx_bin, mut engauto_bin) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
+    let mut asset_mode = AssetMode::MemoryFirst;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or_else(|| "missing option value".to_string());
@@ -2057,6 +2078,10 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             "--lexicon-bin" => lexicon_bin = Some(PathBuf::from(val()?)),
             "--predidx-bin" => predidx_bin = Some(PathBuf::from(val()?)),
             "--lmidx-bin" => lmidx_bin = Some(PathBuf::from(val()?)),
+            "--engauto-bin" => engauto_bin = Some(PathBuf::from(val()?)),
+            // docs/spec/prediction.md §6.1: the small model, so the row is ordered by it as in the App with its `predictionModel` preference on (§3.3 step 8; off by default).
+            "--tinylm" => tinylm = Some(PathBuf::from(val()?)),
+            "--asset-mode" => asset_mode = cli::replay::parse_asset_mode(&val()?)?,
             _ => return Err("unknown argument".into()),
         }
     }
@@ -2064,7 +2089,7 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     if predidx_bin.is_some() && lexicon_bin.is_none() {
         return Err("--predidx-bin needs --lexicon-bin (the file is bound to the mapped lexicon)".into());
     }
-    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin), ("--lmidx-bin", &lmidx_bin)] {
+    for (flag, p) in [("--lexicon-bin", &lexicon_bin), ("--predidx-bin", &predidx_bin), ("--lmidx-bin", &lmidx_bin), ("--engauto-bin", &engauto_bin), ("--tinylm", &tinylm)] {
         if p.as_deref().is_some_and(|p| !p.is_file()) {
             return Err(format!("{flag}: file not found"));
         }
@@ -2082,9 +2107,11 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     core::engine::set_lexicon_bin(lexicon_bin.clone());
     core::engine::set_predidx_bin(predidx_bin);
     core::engine::set_lmidx_bin(lmidx_bin);
+    core::engine::set_engauto_bin(engauto_bin);
     // The engine's error names only a refused index; a refused lexicon is loaded once more on its own to name it, as shanjie-replay does.
     let lex_dir = root().join("data/lexicon");
-    let mut e = cli::replay::build_engine_packs(&root(), &lm_path, None, None, profile, false, false, cli::replay::PACKS).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
+    eprintln!("asset_mode: {}", cli::replay::asset_mode_name(asset_mode));
+    let mut e = cli::replay::build_engine_mode(&root(), &lm_path, tinylm.as_deref(), None, profile, false, false, cli::replay::PACKS, asset_mode).map_err(|err| match core::engine::load_lexicon_packs_detailed(&lex_dir, None) {
         Err(why) => format!("{err}: {}", fmt_load_error(why, &lex_dir, None, None, lexicon_bin.as_deref())),
         Ok(_) => err,
     })?;
@@ -2092,8 +2119,12 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
     eprintln!("predidx: source={}", e.predidx_source());
     eprintln!("capped: source={}", e.capped_source());
     eprintln!("digits: source={}", e.digits_source());
+    eprintln!("english_auto: source={}", e.english_auto_source());
     eprintln!("lmidx: source={}", e.lmidx_source());
     e.set_prediction(true).map_err(|_| "cannot switch the prediction row on".to_string())?;
+    let pred_tiny_async = tinylm.is_some();
+    e.set_pred_async(pred_tiny_async);
+    e.set_pred_model(pred_tiny_async);
     let mut buf = String::new();
     for (r_idx, (_, syls, ctx)) in rows.iter().enumerate() {
         e.reset(ResetMode::Discard);
@@ -2103,7 +2134,18 @@ fn run_pred_row_dump(args: &[String]) -> Result<(), String> {
             let keys = cli::replay::keys_of(syl).ok_or_else(|| format!("row {}: a token has no key", r_idx + 1))?;
             for k in keys {
                 k_idx += 1;
-                let o = e.key(k).map_err(|_| "engine error on a key".to_string())?;
+                let mut o = e.key(k).map_err(|_| "engine error on a key".to_string())?;
+                // With --tinylm the row is the background mode's (docs/spec/prediction.md §3.3 step 8 runs only there): the key's rerank job is dropped
+                // unapplied, as this dump always left it (so the items are those without --tinylm; dropped, it is no longer pending), then the row's
+                // job is taken, run and applied, and the row it brings is the key's row: the order a row gets once the rerank is done.
+                if pred_tiny_async {
+                    drop(e.take_rerank_job());
+                    if let Some(job) = e.take_pred_job() {
+                        if let Some(done) = e.apply_pred_job(job.run()).map_err(|_| "engine error on apply_pred_job".to_string())? {
+                            (o.candidates, o.selected, o.total, o.vertical) = (done.candidates, done.selected, done.total, done.vertical);
+                        }
+                    }
+                }
                 if o.selected.is_some() {
                     return Err(format!("row {}: key {} opened a candidate window", r_idx + 1, k_idx));
                 }
@@ -2271,7 +2313,7 @@ fn run_abbr(args: &[String]) -> Result<(), String> {
     // The tool's own lexicon, for cutting words and for style B's offline sets: built as `--predict` builds it (the engine's is private, and its
     // model with it, so the model file is read twice). The row and the full rank come from the engine alone.
     let lm = Lm::load(&lm_path).map_err(|e| e.to_string())?;
-    let (lex, overlay) = load_with_packs(&root().join("data/lexicon"), packs, &pdir, None, None, true)?;
+    let (lex, overlay) = load_with_packs(&root().join("data/lexicon"), packs, &pdir, None, None, true, AssetMode::MemoryFirst)?;
     let pack_rows = read_packs_detailed(&pdir, packs & PACK_OOV).map_err(|e| fmt_load_error(e, &pdir, Some(&pdir), None, None))?;
     let capped = CappedLexicon::with_packs(lex, &overlay, &pack_rows, &lm, None).ok_or("cannot build the capped lexicon")?;
     let sets = if style == Abbr::B { abbr_b_sets(capped.readings(&lm), false) } else { HashMap::new() };
@@ -2604,8 +2646,43 @@ fn run_lmidx(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `shanjie-eval engauto build --out FILE [--lexicon DIR]` (`CORE-HEAP-SLIM-1` §1.1): builds the sorted binary
+/// `english-auto.sjea` from `DIR/english.tsv` (default `data/lexicon`), verifies the written temp file before atomic rename.
+fn run_engauto(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: shanjie-eval engauto build --out FILE [--lexicon DIR]";
+    let mut it = args.iter();
+    if it.next().map(String::as_str) != Some("build") {
+        return Err(USAGE.into());
+    }
+    let (mut out, mut dir) = (None::<PathBuf>, root().join("data/lexicon"));
+    while let Some(a) = it.next() {
+        let mut val = || it.next().map(PathBuf::from).ok_or_else(|| format!("{a}: missing value"));
+        match a.as_str() {
+            "--out" => out = Some(val()?),
+            "--lexicon" => dir = val()?,
+            _ => return Err(format!("unknown argument {a}; {USAGE}")),
+        }
+    }
+    let out = out.ok_or(USAGE)?;
+    let src = dir.join("english.tsv");
+    if std::fs::canonicalize(&out).is_ok_and(|o| std::fs::canonicalize(&src).is_ok_and(|s| s == o)) {
+        return Err("--out is english.tsv; give the binary image its own path".into());
+    }
+    let image = core::english_auto::build_image(&dir)?;
+    core::lexbin::write_atomic_checked(&out, &image, |tmp| {
+        core::english_auto::open(tmp, &dir, true, AssetMode::MemoryFirst)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })?;
+    eprintln!("engauto: wrote {} ({} bytes)", out.display(), image.len());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(String::as_str) == Some("engauto") {
+        return run_engauto(&all[1..]);
+    }
     if all.first().map(String::as_str) == Some("predidx") {
         return run_predidx(&all[1..]);
     }
@@ -2858,8 +2935,8 @@ mod tests {
         assert_eq!(pack_flag("it"), Ok(PACK_IT));
         assert_eq!(pack_flag("meme"), Ok(PACK_MEME));
         assert_eq!(pack_flag("beauty"), Ok(PACK_BEAUTY));
-        assert_eq!((pack_flag("medical"), pack_flag("legal"), pack_flag("astro")), (Ok(PACK_MEDICAL), Ok(PACK_LEGAL), Ok(PACK_ASTRO)));
-        assert_eq!(pack_flag("acg,it,meme,beauty,medical,legal,astro"), Ok(255 - PACK_QUOTES));
+        assert_eq!((pack_flag("medical"), pack_flag("legal"), pack_flag("astro"), pack_flag("acgmeme")), (Ok(PACK_MEDICAL), Ok(PACK_LEGAL), Ok(PACK_ASTRO), Ok(PACK_ACGMEME)));
+        assert_eq!(pack_flag("acg,it,meme,beauty,medical,legal,astro,acgmeme"), Ok(511 - PACK_QUOTES));
         assert_eq!(pack_flag("acg,it,meme,beauty"), Ok(PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY));
         assert_eq!(pack_flag("acg,it"), Ok(PACK_ACG | PACK_IT));
         assert_eq!(pack_flag("it,quotes,acg"), Ok(PACK_ACG | PACK_QUOTES | PACK_IT));
@@ -2867,8 +2944,8 @@ mod tests {
         assert_eq!((pack_tag(0), pack_tag(PACK_QUOTES), pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT)), (String::new(), "+quotes".to_string(), "+acg+quotes+it".to_string()));
         assert_eq!(pack_tag(PACK_ACG | PACK_IT | PACK_MEME | PACK_BEAUTY), "+acg+it+meme+beauty");
         assert_eq!(pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY), "+acg+quotes+it+meme+beauty");
-        assert_eq!(pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO), "+acg+quotes+it+meme+beauty+medical+legal+astro");
-        assert_eq!((pack_tag(PACK_MEDICAL), pack_tag(PACK_LEGAL), pack_tag(PACK_ASTRO)), ("+medical".to_string(), "+legal".to_string(), "+astro".to_string()));
+        assert_eq!(pack_tag(PACK_ACG | PACK_QUOTES | PACK_IT | PACK_MEME | PACK_BEAUTY | PACK_MEDICAL | PACK_LEGAL | PACK_ASTRO | PACK_ACGMEME), "+acg+quotes+it+meme+beauty+medical+legal+astro+acgmeme");
+        assert_eq!((pack_tag(PACK_MEDICAL), pack_tag(PACK_LEGAL), pack_tag(PACK_ASTRO), pack_tag(PACK_ACGMEME)), ("+medical".to_string(), "+legal".to_string(), "+astro".to_string(), "+acgmeme".to_string()));
         let dir = std::env::temp_dir().join(format!("shanjie-packs-flag-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("acg-add.tsv"), "").unwrap();
@@ -2888,6 +2965,8 @@ mod tests {
         assert!(e.contains("--packs legal") && e.contains("legal-add.tsv") && e.contains(dir.to_str().unwrap()), "{e}");
         let e = packs_dir_checked(PACK_ASTRO, d()).unwrap_err();
         assert!(e.contains("--packs astro") && e.contains("astro-add.tsv") && e.contains(dir.to_str().unwrap()), "{e}");
+        let e = packs_dir_checked(PACK_ACGMEME, d()).unwrap_err();
+        assert!(e.contains("--packs acgmeme") && e.contains("acgmeme-add.tsv") && e.contains(dir.to_str().unwrap()), "{e}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2904,7 +2983,7 @@ mod tests {
         let (dir, pdir) = (root().join("data/lexicon"), root().join("data/packs"));
         let key = ["ㄒㄧㄢ".to_string(), "ㄓㄥ".to_string()];
         let score = |extra: Option<&Path>| {
-            let (lex, overlay) = load_with_packs(&dir, 0, &pdir, extra, None, false).unwrap();
+            let (lex, overlay) = load_with_packs(&dir, 0, &pdir, extra, None, false, AssetMode::MemoryFirst).unwrap();
             CappedLexicon::new(lex, &overlay, &lm, None).unwrap().best_lp(&key, "鮮爭")
         };
         let (with, without) = (score(Some(&file)), score(None));

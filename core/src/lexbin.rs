@@ -543,7 +543,7 @@ impl<'a> CoreView<'a> {
         Ok(())
     }
 
-    fn validate(&self) -> R<Option<crate::digits::Head>> {
+    fn validate(&self, build_fences: bool) -> R<(Option<crate::digits::Head>, Option<crate::digits::DigitFences>)> {
         use LexbinError as E;
         let b = self.b;
         let core = self.core;
@@ -661,12 +661,15 @@ impl<'a> CoreView<'a> {
         if !self.all_entries(wanted) {
             return Err(E::Manual);
         }
-        // G: the digit table (invariants 29-38, `digits::check`), and no table in a file whose `digits.tsv` is marked absent.
-        let head = crate::digits::check(b, &core.digits)?;
+        // G: the digit table (invariants 29-38, `digits::check_with_fences`), and no table in a file whose `digits.tsv` is marked absent.
+        let (head, fences) = match crate::digits::check_with_fences(b, &core.digits, build_fences)? {
+            Some((h, f)) => (Some(h), f),
+            None => (None, None),
+        };
         if head.is_some() && core.meta.src_present >> (SRC_DIGITS - REQUIRED_SOURCES) & 1 == 0 {
             return Err(E::DigitPresence);
         }
-        Ok(head)
+        Ok((head, fences))
     }
 }
 
@@ -724,7 +727,32 @@ fn decode_with_bytes(b: &[u8], bytes: CoreBytes) -> R<Core> {
     let base_pool = le32(b, BASE_POOL_AT);
     let (ents, words, by_word, colloq, overlay_bits) = (tab(SEG_ENTS), tab(SEG_WORDS), tab(SEG_BY_WORD), tab(SEG_COLLOQ), tab(SEG_OVERLAY_BITS));
     let digits: crate::digits::Secs = std::array::from_fn(|i| segs[SEG_DIGITS + i]);
-    Ok(Core { bytes, max_len, syl_ids, syl_names, key_pool, readings, ents, words, by_word, manual, variants, colloq, colloq_syls, main_ents, overlay_bits, overlay_extra, base_pool, digits, digits_head: None, meta })
+    Ok(Core {
+        bytes,
+        max_len,
+        syl_ids,
+        syl_names,
+        key_pool,
+        readings,
+        ents,
+        words,
+        by_word,
+        manual,
+        variants,
+        colloq,
+        colloq_syls,
+        main_ents,
+        overlay_bits,
+        overlay_extra,
+        base_pool,
+        digits,
+        digits_head: None,
+        digits_fences: None,
+        meta,
+        image_hash: None,
+        first_syl_off: Box::new([]),
+        by_word_fence: Box::new([]),
+    })
 }
 
 /// The core of an image: the header and the layout checked (`container`), the heap tables decoded, the large tables located. Neither the hash nor
@@ -733,11 +761,17 @@ fn decode_with_bytes(b: &[u8], bytes: CoreBytes) -> R<Core> {
 /// multiple of the sections' length, never a count read in the image.
 pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
     let mut core = {
-        let b = match &bytes {
+        let owned_buf;
+        let b: &[u8] = match &bytes {
             CoreBytes::Owned(b) => &b[..],
-            CoreBytes::Mapped(m) => &m[..],
+            CoreBytes::Cached(bf) => {
+                let mut v = vec![0u8; bf.len()];
+                bf.read_direct_exact_at(0, &mut v);
+                owned_buf = v;
+                &owned_buf[..]
+            }
         };
-        decode_with_bytes(b, CoreBytes::Owned(Box::new([])))?
+        decode_with_bytes(b, CoreBytes::Owned(crate::OwnedBytes::Heap(Box::new([]))))?
     };
     core.bytes = bytes;
     Ok(core)
@@ -747,9 +781,15 @@ pub(crate) fn decode(bytes: CoreBytes) -> R<Core> {
 /// hash only guards against damage: the structural checks run whatever it says.
 pub(crate) fn parse(bytes: CoreBytes) -> R<Core> {
     {
-        let b = match &bytes {
+        let owned_buf;
+        let b: &[u8] = match &bytes {
             CoreBytes::Owned(b) => &b[..],
-            CoreBytes::Mapped(m) => &m[..],
+            CoreBytes::Cached(bf) => {
+                let mut v = vec![0u8; bf.len()];
+                bf.read_direct_exact_at(0, &mut v);
+                owned_buf = v;
+                &owned_buf[..]
+            }
         };
         container(b)?;
         if b[HASH_AT..HASH_AT + 32] != content_hash(b) {
@@ -774,50 +814,152 @@ impl Core {
     /// memory from the text has none): invariants 1-3 and 5-38, in that order (28 with the header, in `container`). Runs in the tests on the core built from the text.
     #[cfg(test)]
     pub(crate) fn validate(&self) -> R<()> {
-        CoreView { core: self, b: self.b() }.validate().map(|_| ())
+        let img = self.image();
+        CoreView { core: self, b: &img }.validate(false).map(|_| ())
     }
 
     /// Runs `validate` against `self`'s bytes and caches the validated `digits::Head` on `self`.
     fn validate_mut(&mut self) -> R<()> {
-        self.digits_head = CoreView { core: self, b: self.b() }.validate()?;
+        let ((head, fences), dirs) = match &self.bytes {
+            CoreBytes::Owned(b) => {
+                let hf = CoreView { core: self, b }.validate(false)?;
+                let d = self.compute_lookup_dirs(b);
+                (hf, d)
+            }
+            CoreBytes::Cached(bf) => {
+                let mut v = vec![0u8; bf.len()];
+                bf.read_direct_exact_at(0, &mut v);
+                let hf = CoreView { core: self, b: &v }.validate(false)?;
+                let d = self.compute_lookup_dirs(&v);
+                (hf, d)
+            }
+        };
+        self.digits_head = head;
+        self.digits_fences = fences.map(Box::new);
+        self.first_syl_off = dirs.0;
+        self.by_word_fence = dirs.1;
         Ok(())
     }
 
-    /// Runs `validate` against an external slice `b` (used by `lexbin::open` to validate `&StagedMapped` before `seal()`),
-    /// caching the validated `digits::Head` on `self`.
-    fn validate_on(&mut self, b: &[u8]) -> R<()> {
-        self.digits_head = CoreView { core: self, b }.validate()?;
+    /// Runs `validate` against an external slice `b` (used by `lexbin::open` to validate `&TempMapped` before dropping it),
+    /// caching the validated `digits::Head`, optional `DigitFences`, and L1 lookup directories on `self`.
+    fn validate_on(&mut self, b: &[u8], build_fences: bool) -> R<()> {
+        let (head, fences) = CoreView { core: self, b }.validate(build_fences)?;
+        self.digits_head = head;
+        self.digits_fences = fences.map(Box::new);
+        self.build_lookup_dirs(b);
         Ok(())
     }
 
     /// The tables of this core, decoded to the heap (`encode` of them and this core's `meta` is its image again).
+    /// Reads directly via `read_direct_exact_at` on `CoreBytes::Cached` so `BlockCache` stays unpolluted (`SEC-3A-08`).
     pub(crate) fn to_parts(&self) -> CoreParts {
-        let words = String::from_utf8_lossy(self.b().get(self.words.off..self.words.off + self.words.n).unwrap_or(&[])).into_owned();
-        CoreParts {
-            max_len: self.max_len,
-            syl_ids: self.syl_ids.clone(),
-            syl_names: self.syl_names.clone(),
-            key_pool: (0..self.key_pool.n).map(|i| le32(self.b(), self.key_pool.off + i * 4)).collect(),
-            readings: (0..self.readings.n).map(|i| self.reading(i)).collect(),
-            ents: (0..self.ents.n).map(|p| self.ent(p)).collect(),
-            words,
-            by_word: (0..self.by_word.n).map(|i| self.by_word_at(i)).collect(),
-            manual: self.manual.clone(),
-            variants: self.variants.clone(),
-            colloq: (0..self.colloq.n).map(|i| self.colloq_reading(i)).collect(),
-            colloq_syls: self.colloq_syls.clone(),
-            main_ents: self.main_ents,
-            overlay_bits: (0..self.overlay_bits.n).map(|i| le64(self.b(), self.overlay_bits.off + i * 8)).collect(),
-            overlay_extra: self.overlay_extra.clone(),
-            base_pool: self.base_pool,
-            digits: self.digits.map(|(off, len)| self.b().get(off..).and_then(|r| r.get(..len)).unwrap_or(&[]).to_vec()),
+        match &self.bytes {
+            CoreBytes::Owned(b) => {
+                let words = String::from_utf8_lossy(b.get(self.words.off..self.words.off + self.words.n).unwrap_or(&[])).into_owned();
+                CoreParts {
+                    max_len: self.max_len,
+                    syl_ids: self.syl_ids.clone(),
+                    syl_names: self.syl_names.clone(),
+                    key_pool: (0..self.key_pool.n).map(|i| le32(b, self.key_pool.off + i * 4)).collect(),
+                    readings: (0..self.readings.n).map(|i| reading_at(b, self.readings, i)).collect(),
+                    ents: (0..self.ents.n).map(|p| {
+                        let at = self.ents.off + p * 16;
+                        Ent { off: le32(b, at), len: le32(b, at + 4), score: f64::from_bits(le64(b, at + 8)) }
+                    }).collect(),
+                    words,
+                    by_word: (0..self.by_word.n).map(|i| le32(b, self.by_word.off + i * 4)).collect(),
+                    manual: self.manual.clone(),
+                    variants: self.variants.clone(),
+                    colloq: (0..self.colloq.n).map(|i| reading_at(b, self.colloq, i)).collect(),
+                    colloq_syls: self.colloq_syls.clone(),
+                    main_ents: self.main_ents,
+                    overlay_bits: (0..self.overlay_bits.n).map(|i| le64(b, self.overlay_bits.off + i * 8)).collect(),
+                    overlay_extra: self.overlay_extra.clone(),
+                    base_pool: self.base_pool,
+                    digits: self.digits.map(|(off, len)| b.get(off..).and_then(|r| r.get(..len)).unwrap_or(&[]).to_vec()),
+                }
+            }
+            CoreBytes::Cached(bf) => {
+                let read_sec = |off: usize, n: usize, elem: usize| -> Vec<u8> {
+                    let bytes = n.checked_mul(elem).unwrap_or_else(|| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                    let mut buf = vec![0u8; bytes];
+                    bf.read_direct_exact_at(off, &mut buf);
+                    buf
+                };
+                let words_raw = read_sec(self.words.off, self.words.n, 1);
+                let words = String::from_utf8(words_raw).unwrap_or_else(|_| panic!("{}", crate::block_cache::IO_PANIC_MSG));
+                let kp_raw = read_sec(self.key_pool.off, self.key_pool.n, 4);
+                let key_pool = kp_raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let rd_raw = read_sec(self.readings.off, self.readings.n, 12);
+                let readings = rd_raw
+                    .chunks_exact(12)
+                    .map(|c| Reading {
+                        key_off: u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        key_len: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                        start: u32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                    })
+                    .collect();
+                let ent_raw = read_sec(self.ents.off, self.ents.n, 16);
+                let ents = ent_raw
+                    .chunks_exact(16)
+                    .map(|c| Ent {
+                        off: u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        len: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                        score: f64::from_bits(u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]])),
+                    })
+                    .collect();
+                let bw_raw = read_sec(self.by_word.off, self.by_word.n, 4);
+                let by_word = bw_raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let col_raw = read_sec(self.colloq.off, self.colloq.n, 12);
+                let colloq = col_raw
+                    .chunks_exact(12)
+                    .map(|c| Reading {
+                        key_off: u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        key_len: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                        start: u32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                    })
+                    .collect();
+                let ob_raw = read_sec(self.overlay_bits.off, self.overlay_bits.n, 8);
+                let overlay_bits = ob_raw
+                    .chunks_exact(8)
+                    .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+                    .collect();
+                let digits = self.digits.map(|(off, len)| read_sec(off, len, 1));
+                CoreParts {
+                    max_len: self.max_len,
+                    syl_ids: self.syl_ids.clone(),
+                    syl_names: self.syl_names.clone(),
+                    key_pool,
+                    readings,
+                    ents,
+                    words,
+                    by_word,
+                    manual: self.manual.clone(),
+                    variants: self.variants.clone(),
+                    colloq,
+                    colloq_syls: self.colloq_syls.clone(),
+                    main_ents: self.main_ents,
+                    overlay_bits,
+                    overlay_extra: self.overlay_extra.clone(),
+                    base_pool: self.base_pool,
+                    digits,
+                }
+            }
         }
     }
 
-    /// This core's image (`encode` of `to_parts` and `meta`).
+    /// This core's image (`encode` of `to_parts` and `meta`). Reads directly via `read_direct_exact_at` on `CoreBytes::Cached` (`SEC-3A-08`).
     #[cfg(test)]
-    pub(crate) fn image(&self) -> &[u8] {
-        self.b()
+    pub(crate) fn image(&self) -> std::borrow::Cow<'_, [u8]> {
+        match &self.bytes {
+            CoreBytes::Owned(b) => std::borrow::Cow::Borrowed(b),
+            CoreBytes::Cached(bf) => {
+                let mut v = vec![0u8; bf.len()];
+                bf.read_direct_exact_at(0, &mut v);
+                std::borrow::Cow::Owned(v)
+            }
+        }
     }
 }
 
@@ -852,31 +994,53 @@ fn open_source(path: &Path) -> OpenSource {
     OpenSource::File(f, meta)
 }
 
-/// The core mapped from `path` (docs/spec/lexicon-binary.md §5): mapped read-only via `StagedMapped`, checked (container, hash,
-/// decode, `validate_on`, build settings `names`/`neutral_delta`, source sizes in `data_dir`, and with `verify_hashes` their SHA-256;
-/// an optional source `digits.tsv` the header marks absent must not be there (`NotFound`; anything else is `Stale`), one it marks present
-/// must be), then sealed into `CoreBytes::Mapped` before returning so post-verification PTEs drop immediately. Any difference is an error:
-/// never the text route instead.
-pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool) -> R<Core> {
-    // SAFETY: the file must not be rewritten in place or truncated while it is mapped. The App's copy is replaced with the whole bundle, by
-    // rename, and `write_atomic` (the only writer here) renames a new file over it (docs/spec/lexicon-binary.md §6). Everything else is the
-    // operator's promise, not something this code can enforce: a file given to `--lexicon-bin` (any path), a copy a developer overwrites in
-    // place (`cp` opens the existing file with O_TRUNC), a data folder on a disk that is unplugged while the engine runs. Breaking it is a
-    // SIGBUS on the next read of a page past the new end, or bytes that change after `validate` checked them. The mapping is checked in full
-    // before `seal()`, and is unmapped with the last core that holds it.
-    let staged = unsafe { crate::mmap::StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(|e| match e {
+/// The core loaded from `path` (docs/spec/lexicon-binary.md §5), read as `mode` says (docs/spec/c-abi.md §5.6). Both modes open the file
+/// once, map it read-only and run the same checks on that mapping (`check_mapped`). Memory first: the mapping is temporary (`TempMapped`),
+/// dropped completely after the checks (zero persistent VMA), and the exact same open `File` handle is wrapped in `CoreBytes::Cached(BlockFile)`.
+/// Speed first: the checked mapping itself is sealed and kept (`StagedMapped` -> `seal()` -> `Mapped`), so the bytes read for as long as the
+/// core lives are the bytes the checks read; nothing is mapped a second time. Any difference is an error: never the text route instead.
+pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool, mode: crate::engine::AssetMode) -> R<Core> {
+    let map_err = |e| match e {
         crate::mmap::MapError::Io => LexbinError::Io,
         crate::mmap::MapError::Empty | crate::mmap::MapError::TooLarge => LexbinError::Size,
-    })?;
+    };
+    if mode == crate::engine::AssetMode::SpeedFirst {
+        // SAFETY: the file must not be truncated or rewritten in place while the mapping lives (the engine's life in this mode): a page past a
+        // new end is a SIGBUS, which is this mode's stated posture (docs/spec/models.md §2.2). The App's copy is replaced with the whole bundle,
+        // by rename, and `write_atomic` (the only writer here) renames a new file over it (docs/spec/lexicon-binary.md §6). Every read of the
+        // mapped bytes goes through checked indexing (`get`, `le32`/`le64`), so changed contents give wrong scores, never an out-of-bounds read.
+        let staged = unsafe { crate::mmap::StagedMapped::open_bounded(path, Some(MAX_FILE)) }.map_err(map_err)?;
+        crate::lap!("lexbin_map");
+        let mut core = check_mapped(&staged, data_dir, names, neutral_delta, verify_hashes, false)?;
+        core.bytes = CoreBytes::Owned(crate::OwnedBytes::Map(staged.seal()));
+        return Ok(core);
+    }
+    let (file, len) = crate::mmap::open_regular_file(path, Some(MAX_FILE)).map_err(map_err)?;
+    // SAFETY: the file must not be rewritten in place or truncated while `TempMapped` is alive. The App's copy is replaced with the whole
+    // bundle, by rename, and `write_atomic` (the only writer here) renames a new file over it (docs/spec/lexicon-binary.md §6). Everything
+    // else is the operator's promise, not something this code can enforce. `temp` is declared strictly after `file` so error-path drop
+    // unmaps before closing `file` (`SEC-3A-02`).
+    let temp = unsafe { crate::mmap::TempMapped::from_open_file(&file, len) }.map_err(map_err)?;
     crate::lap!("lexbin_map");
-    container(&staged)?;
-    if staged[HASH_AT..HASH_AT + 32] != content_hash(&staged) {
+    let mut core = check_mapped(&temp, data_dir, names, neutral_delta, verify_hashes, true)?;
+    drop(temp);
+    core.bytes = CoreBytes::Cached(crate::block_cache::BlockFile::from_open_file(std::sync::Arc::new(file), len));
+    Ok(core)
+}
+
+/// The checks of `open` on the mapped image `b`: container, hash, decode, `validate_on`, build settings `names`/`neutral_delta`, source sizes
+/// in `data_dir`, and with `verify_hashes` their SHA-256; an optional source `digits.tsv` the header marks absent must not be there
+/// (`NotFound`; anything else is `Stale`), one it marks present must be. The core returned has empty placeholder bytes and its image hash set.
+fn check_mapped(b: &[u8], data_dir: &Path, names: bool, neutral_delta: f64, verify_hashes: bool, build_fences: bool) -> R<Core> {
+    container(b)?;
+    let image_hash: [u8; 32] = b.get(HASH_AT..HASH_AT + 32).and_then(|h| h.try_into().ok()).ok_or(LexbinError::Size)?;
+    if image_hash != content_hash(b) {
         return Err(LexbinError::Hash);
     }
     crate::lap!("lexbin_hash");
-    let mut core = decode_with_bytes(&staged, CoreBytes::Owned(Box::new([])))?;
+    let mut core = decode_with_bytes(b, CoreBytes::Owned(crate::OwnedBytes::Heap(Box::new([]))))?;
     crate::lap!("lexbin_decode");
-    core.validate_on(&staged)?;
+    core.validate_on(b, build_fences)?;
     crate::lap!("lexbin_validate");
     if core.meta.names != names || core.meta.neutral_delta_bits != neutral_delta.to_bits() {
         return Err(LexbinError::Settings);
@@ -913,7 +1077,7 @@ pub(crate) fn open(path: &Path, data_dir: &Path, names: bool, neutral_delta: f64
         }
     }
     crate::lap!("lexbin_sources");
-    core.bytes = CoreBytes::Mapped(staged.seal());
+    core.image_hash = Some(image_hash);
     Ok(core)
 }
 
@@ -945,12 +1109,12 @@ pub fn build_image(data_dir: &Path) -> Result<Vec<u8>, String> {
         if i == SRC_DIGITS {
             meta.src_present |= 1 << (i - REQUIRED_SOURCES);
             if let Some(t) = std::str::from_utf8(&text).ok().and_then(crate::digits::DigitTable::parse) {
-                parts.digits = t.sections().map(<[u8]>::to_vec);
+                parts.digits = t.sections().map(|s| s.into_owned());
             }
         }
     }
     let image = encode(parts, &meta);
-    parse(CoreBytes::Owned(image.clone().into_boxed_slice())).map_err(|e| format!("the built image fails its own checks: {e}"))?;
+    parse(CoreBytes::Owned(image.clone().into_boxed_slice().into())).map_err(|e| format!("the built image fails its own checks: {e}"))?;
     Ok(image)
 }
 
@@ -985,7 +1149,7 @@ pub fn write_atomic(out: &Path, image: &[u8]) -> Result<(), String> {
 
 /// `parse` of `bytes` (a copy): `Ok` when a loader would accept the image (the build settings and source files aside).
 pub fn check_image(bytes: &[u8]) -> Result<(), LexbinError> {
-    parse(CoreBytes::Owned(bytes.into())).map(|_| ())
+    parse(CoreBytes::Owned(crate::OwnedBytes::Heap(bytes.into()))).map(|_| ())
 }
 
 #[cfg(test)]

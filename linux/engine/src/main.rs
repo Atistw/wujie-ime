@@ -30,6 +30,10 @@ mod profile;
 mod rerank;
 #[cfg(unix)]
 #[allow(dead_code)]
+#[path = "../../../windows/host/src/simplified.rs"]
+mod simplified;
+#[cfg(unix)]
+#[allow(dead_code)]
 #[path = "../../../windows/host/src/startup.rs"]
 mod startup;
 #[cfg(unix)]
@@ -72,6 +76,16 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|a| a == "--version") {
         println!("{VERSION}");
         return;
+    }
+    // Cap glibc malloc arenas from `8 * ncpus` to `2` while single-threaded, before any `fork()`
+    // or thread spawns (survives `supervisor::spawn`'s `env_clear()`, `SEC-3B-07`).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `mallopt(M_ARENA_MAX, 2)` is called once at startup while single-threaded,
+        // before any thread spawn or fork.
+        unsafe {
+            let _ = libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
     }
     // First: a silent panic hook (a panic message may hold typed text, R2; no log or tracing subscriber is ever installed),
     // then no core dump (LINUX-C2S §2.4).

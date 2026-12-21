@@ -97,6 +97,23 @@ def main() -> int:
     for name in LEXICON_KEEP:
         total += copy_if_exists(src / "lexicon" / name, out_lex / name)
 
+    # english-auto.sjea (upstream CORE-HEAP-SLIM-1): the mapped English auto table. Optional: when it is missing the core falls
+    # back to english.tsv on the heap, so a failed build only costs memory, never correctness.
+    engauto = out_lex / "english-auto.sjea"
+    if not args.skip_lexbin or not engauto.exists():
+        print("Building english-auto.sjea via shanjie-eval engauto build...")
+        cmd = [
+            "cargo", "run", "--release", "-p", "cli", "--bin", "shanjie-eval", "--",
+            "engauto", "build",
+            "--lexicon", str(src / "lexicon"),
+            "--out", str(engauto),
+        ]
+        r = subprocess.run(cmd, cwd=str(repo))
+        if r.returncode != 0:
+            print("WARNING: engauto build failed; the core falls back to english.tsv", file=sys.stderr)
+    if engauto.exists():
+        total += engauto.stat().st_size
+
     # Also build predidx-core.sjpi if bigram.sjlm exists so load_lm needs neither overlay-add.tsv nor names-add.tsv
     bigram = src / "lm" / "bigram.sjlm"
     sjpi = out_lex / "predidx-core.sjpi"

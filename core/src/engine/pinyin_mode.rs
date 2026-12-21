@@ -4,13 +4,14 @@
 //! BopoMola's `Layout` system with asynchronous TinyLM reranking (`rerank_take` / `rerank_apply`)
 //! and `dispatch_flypy`-parity Mac / Windows MS punctuation rules.
 use super::{
-    colloquial, last_chars, option_char, Engine, EngineError, JobWord, Key, KeyKind, Output, PathWord, PatternWord, RerankJob, ResetMode, Stretch,
-    MOD_CAPSLOCK, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT, MS_CTRL_PUNCT, MS_CTRL_SHIFT_PUNCT, PAGE_SIZE, SENTINEL, TOPK,
+    colloquial, last_chars, ms_ctrl_punct_of, option_char, Engine, EngineError, JobWord, Key, KeyKind, Output, PathWord, PatternWord, PunctPopup,
+    RerankJob, ResetMode, Stretch, MOD_CAPSLOCK, MOD_COMMAND, MOD_CONTROL, MOD_OPTION, MOD_SHIFT, PAGE_SIZE, SENTINEL, TOPK,
 };
 use crate::learn::{context_key, record_key};
 use crate::lm::{PatternDecodeCache, SinitLayer};
 use crate::pattern::{PatternIndex, UnitKey, MAX_PATTERN_LEN};
 use crate::pinyin::decode::{normalize, piece_byte_spans, Frontend, PrefixWordReading};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -164,6 +165,16 @@ impl PinyinState {
         self.prefix_cache = None;
     }
 
+    /// Release decode/prefix caches (freeing backing allocations) and optionally drop the
+    /// lazily-built `Frontend` when another layout is active (`SEC-3A-03`).
+    pub(super) fn trim_caches(&mut self, drop_front: bool) {
+        self.decode_cache = PatternDecodeCache::default();
+        self.prefix_cache = None;
+        if drop_front {
+            self.front = None;
+        }
+    }
+
     /// Rebuilds the displayed candidate list (`<= PINYIN_SENTENCES` sentences from `rerank_pool`,
     /// followed by non-duplicate prefix words from `prefix_words`).
     pub(super) fn rebuild_cands(&mut self) {
@@ -220,7 +231,7 @@ impl Engine {
 
     /// What a punctuation key commits before its mark: the picked text and the first sentence,
     /// or the raw letters when there is no sentence candidate.
-    fn pinyin_best_text(st: &PinyinState) -> String {
+    pub(super) fn pinyin_best_text(st: &PinyinState) -> String {
         match st.cands.first() {
             Some(Cand { text, cover: Cover::Sentence(_), .. }) => format!("{}{text}", st.picked),
             _ => Self::pinyin_raw_text(st),
@@ -232,20 +243,31 @@ impl Engine {
     /// the candidates are the page of the highlighted one.
     pub(super) fn pinyin_view(&self, handled: bool, commit: String) -> Output {
         let st = &self.pinyin;
-        let preedit = format!("{}{}", st.picked, st.letters);
-        let cursor_utf16 = utf16_len(&preedit);
-        let (active_span_utf16_start, active_span_utf16_len) = if !st.letters.is_empty() {
+        let mut preedit = format!("{}{}", st.picked, st.letters);
+        let base_utf16 = utf16_len(&preedit);
+        let (active_span_utf16_start, active_span_utf16_len) = if let Some(p) = &self.punct_popup {
+            let suf = p.preedit_suffix();
+            preedit.push_str(suf);
+            (base_utf16, utf16_len(suf))
+        } else if !st.letters.is_empty() {
             (utf16_len(&st.picked), utf16_len(&st.letters))
         } else {
-            (0, cursor_utf16)
+            (0, base_utf16)
         };
-        let (candidates, selected, first, total, vertical) = if st.cands.is_empty() {
-            (Vec::new(), None, 0, 0, 0)
-        } else {
-            let first = st.sel / PAGE_SIZE * PAGE_SIZE;
-            let end = (first + PAGE_SIZE).min(st.cands.len());
-            let list = st.cands[first..end].iter().map(|c| c.text.clone()).collect();
-            (list, Some(st.sel - first), first as u32, st.cands.len() as u32, st.cand_vertical as u32)
+        let cursor_utf16 = utf16_len(&preedit);
+        let (candidates, selected, columns, first, total, vertical) = match &self.punct_popup {
+            Some(PunctPopup::Leader { .. }) => (Vec::new(), None, 0, 0, 0, 0),
+            Some(PunctPopup::Window { cands, .. }) => Self::cands_view(cands),
+            None => {
+                if st.cands.is_empty() {
+                    (Vec::new(), None, 0, 0, 0, 0)
+                } else {
+                    let first = st.sel / PAGE_SIZE * PAGE_SIZE;
+                    let end = (first + PAGE_SIZE).min(st.cands.len());
+                    let list = st.cands[first..end].iter().map(|c| c.text.clone()).collect();
+                    (list, Some(st.sel - first), 0, first as u32, st.cands.len() as u32, st.cand_vertical as u32)
+                }
+            }
         };
         Output {
             handled,
@@ -254,7 +276,7 @@ impl Engine {
             cursor_utf16,
             candidates,
             selected,
-            columns: 0,
+            columns,
             first,
             total,
             vertical,
@@ -295,6 +317,9 @@ impl Engine {
 
     /// `dispatch` in `Layout::Pinyin` (docs/spec/pinyin.md §3).
     pub(super) fn dispatch_pinyin(&mut self, k: Key) -> Result<Output, EngineError> {
+        if self.punct_popup.is_some() {
+            return self.dispatch_punct_popup(k);
+        }
         Ok(self.with_pinyin(|e, st| {
             if st.is_empty() {
                 e.pinyin_empty_key(st, k)
@@ -321,14 +346,7 @@ impl Engine {
 
         // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> full-width punctuation; under key scheme 0 with `ctrl_punct` too.
         if (ms || self.ctrl_punct) && is_char {
-            let ms_mark = if m == MOD_CONTROL {
-                MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
-            } else if m == (MOD_CONTROL | MOD_SHIFT) {
-                MS_CTRL_SHIFT_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
-            } else {
-                None
-            };
-            if let Some(p) = ms_mark {
+            if let Some(p) = ms_ctrl_punct_of(k.ch, m) {
                 self.clear_left();
                 return (true, p.to_string());
             }
@@ -356,10 +374,15 @@ impl Engine {
             return (true, String::new());
         }
 
+        if self.is_flypy_backtick_leader_key(k, ms) {
+            self.punct_popup = Some(PunctPopup::Leader { ms });
+            return (true, String::new());
+        }
+
         if is_char {
             if let Some(p) = self.flypy_punct(k.ch, m, ms, ctrl_bs) {
                 self.clear_left();
-                return (true, p.to_string());
+                return (true, p.into_owned());
             }
         }
 
@@ -390,14 +413,7 @@ impl Engine {
 
         // Key scheme 1 rule 1m: Ctrl+<symbol> and Ctrl+Shift+<symbol> commit best sentence + full-width mark; under key scheme 0 with `ctrl_punct` too.
         if (ms || self.ctrl_punct) && is_char && !self.ascii {
-            let ms_mark = if m == MOD_CONTROL {
-                MS_CTRL_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
-            } else if m == (MOD_CONTROL | MOD_SHIFT) {
-                MS_CTRL_SHIFT_PUNCT.iter().find(|&&(c, _)| c == k.ch).map(|&(_, p)| p)
-            } else {
-                None
-            };
-            if let Some(p) = ms_mark {
+            if let Some(p) = ms_ctrl_punct_of(k.ch, m) {
                 let mut text = Self::pinyin_best_text(st);
                 text.push(p);
                 self.pinyin_learn_commit(st);
@@ -487,14 +503,18 @@ impl Engine {
         }
 
         // Remaining punctuation: `flypy_punct` (both schemes), plus `ms_punct_of` in scheme 1 so Windows IMM32
-        // never drops a claimed key (`Shift+sym`, plain `[ ] \`) while composing; plain `` ` `` is eaten (matching `Layout::Flypy`).
+        // never drops a claimed key (`Shift+sym`, plain `[ ] \`) while composing; plain `` ` `` opens the backtick leader.
+        if self.is_flypy_backtick_leader_key(k, ms) {
+            self.punct_popup = Some(PunctPopup::Leader { ms });
+            return eaten;
+        }
         if is_char && !self.ascii {
             let mark = self
                 .flypy_punct(k.ch, m, ms, ctrl_bs)
-                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true) } else { None });
+                .or_else(|| if ms { self.ms_punct_of(k.ch, m, true).map(|c| Cow::Owned(c.to_string())) } else { None });
             if let Some(p) = mark {
                 let mut text = Self::pinyin_best_text(st);
-                text.push(p);
+                text.push_str(&p);
                 self.pinyin_learn_commit(st);
                 self.pinyin_done(st);
                 return (true, text);
@@ -686,7 +706,7 @@ impl Engine {
 
     /// Commits queued pinyin learning steps into `self.learner` and persists them (inside `catch_unwind`
     /// so a persistence failure or panic never loses committed text).
-    fn pinyin_learn_commit(&mut self, st: &mut PinyinState) {
+    pub(super) fn pinyin_learn_commit(&mut self, st: &mut PinyinState) {
         let steps = std::mem::take(&mut st.pending);
         if steps.is_empty() || !self.learning || self.paused {
             return;
@@ -713,8 +733,9 @@ impl Engine {
 
     /// The composition ends (committed or dropped): clear it, invalidate any pending rerank job,
     /// clear `self.path` and left text.
-    fn pinyin_done(&mut self, st: &mut PinyinState) {
+    pub(super) fn pinyin_done(&mut self, st: &mut PinyinState) {
         st.clear();
+        self.punct_popup = None;
         self.invalidate();
         self.path.clear();
         self.clear_left();
@@ -884,8 +905,13 @@ impl Engine {
                     layer: SinitLayer::default(),
                     gap: String::new(),
                 }];
+                // PROP-3AB-RERANK-PRED: no job for a confident no-op stretch (no `RerankPending`, the row may use the model).
+                if super::stretch_is_confident_noop(&stretches[0], &model, params, colloquial.as_deref(), self.rerank_level) {
+                    return;
+                }
                 self.rerank_job = Some(RerankJob {
                     generation: self.generation,
+                    pending: crate::tinylm::RerankPending::new(&model),
                     model,
                     params,
                     colloquial,
@@ -1004,7 +1030,11 @@ impl Engine {
     pub(super) fn pinyin_reset(&mut self, mode: ResetMode) -> Output {
         self.with_pinyin(|e, st| {
             let text = match mode {
-                ResetMode::Commit => Self::pinyin_raw_text(st),
+                ResetMode::Commit => format!(
+                    "{}{}",
+                    Self::pinyin_raw_text(st),
+                    e.punct_popup.as_ref().map_or("", PunctPopup::preedit_suffix)
+                ),
                 ResetMode::Discard => String::new(),
                 ResetMode::CommitFinished => e.pinyin_finished_text(st),
             };

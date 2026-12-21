@@ -1,12 +1,14 @@
 //! Read-only file mapping primitives (docs/spec/decoder.md §3.5, docs/spec/semantic-rerank.md §2.2):
-//! - `StagedMapped` -> `seal(self) -> Mapped`: consuming typestate for persistent read-only mappings retained by
-//!   `lexicon-core.sjlx` (`lexbin.rs`) and `tinylm.sjtl` (`tinylm.rs`). The loader validates and hashes the file through
-//!   `&StagedMapped`, then calls `seal()` to close any staged descriptor/section handle and make a best-effort release of
-//!   post-verification PTEs back to the OS page cache / Standby List while retaining clean pages in kernel cache.
-//! - `open_regular_file` + `TempMapped`: load-time temporary read-only mapping over an already-opened regular `File` used
-//!   by the 7 block-cached model/index assets (`bigram.sjlm`, `bigram.sjli`, `classes.sjc`, `kn.sjkn`, `trigram*.sjt3`,
-//!   `colloquial.sjlm`, `predidx-core.sjpi`). After validation, `TempMapped` is dropped (unmapping the VMA completely) and
-//!   the exact same open `File` handle is handed to `block_cache::BlockFile`.
+//! - `StagedMapped` -> `seal(self) -> Mapped`: consuming typestate for persistent read-only mappings, used in speed first
+//!   (docs/spec/c-abi.md §5.6) by `tinylm.sjtl` (`tinylm.rs`), `lexicon-core.sjlx` (`lexbin.rs`) and the other model/index files listed below
+//!   (`trigram::StagedBytes::open_staged_mode`, `predidx::open_mode`; kept as `BlockFile::from_mapped`). The loader validates
+//!   and hashes the file through `&StagedMapped`, then calls `seal()`
+//!   to close any staged descriptor/section handle and make a best-effort release of post-verification PTEs back to the
+//!   OS page cache / Standby List while retaining clean pages in kernel cache.
+//! - `open_regular_file` + `TempMapped`: in memory first, load-time temporary read-only mapping over an already-opened regular
+//!   `File` used by the 8 block-cached model/index assets (`lexicon-core.sjlx`, `bigram.sjlm`, `bigram.sjli`, `classes.sjc`, `kn.sjkn`,
+//!   `trigram*.sjt3`, `colloquial.sjlm`, `predidx-core.sjpi`). After validation, `TempMapped` is dropped (unmapping the VMA
+//!   completely) and the exact same open `File` handle is handed to `block_cache::BlockFile`.
 //!
 //! One open, the checks on that same handle, then one mapping of exactly the length checked, so the file checked is the
 //! file mapped. R2: errors carry a kind only; `seal()` is infallible and emits no logs or paths.
@@ -14,10 +16,12 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::Path;
+#[cfg(unix)]
+use std::ptr::NonNull;
 
 /// `O_NONBLOCK`: opening a FIFO for reading must not wait for a writer (it is rejected right after, as not a regular file).
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -25,12 +29,56 @@ pub(crate) const O_NONBLOCK: i32 = 0o4000;
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub(crate) const O_NONBLOCK: i32 = 0x0004; // macOS, iOS and the BSDs
 
-// <sys/mman.h>: PROT_READ and MAP_PRIVATE have the same values on macOS, iOS, BSDs, x86_64 Linux and aarch64 Linux (the generic values;
+// <sys/mman.h>: PROT_READ, PROT_WRITE and MAP_PRIVATE have the same values on macOS, iOS, BSDs, x86_64 Linux and aarch64 Linux (the generic values;
 // this block is Unix only); `off_t` is 64 bits on all supported targets. std has no names for them and the crate has no libc dependency.
 #[cfg(unix)]
 const PROT_READ: i32 = 1;
 #[cfg(unix)]
+const PROT_WRITE: i32 = 2;
+#[cfg(unix)]
 const MAP_PRIVATE: i32 = 2;
+#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+const MAP_ANON: i32 = 0x1000;
+/// Linux `MAP_ANONYMOUS`: `0x20` on generic Linux architectures (explicitly guarded so non-generic
+/// arches such as `mips`/`mips64` = `0x0800` or `alpha` = `0x10` hit `compile_error!`).
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+    )
+))]
+const MAP_ANON: i32 = 0x20;
+#[cfg(all(
+    unix,
+    not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+            )
+        ),
+    ))
+))]
+compile_error!("verify MAP_ANON ABI constant for this Unix target");
 /// `mmap` returns this (all bits set), not null, on failure.
 #[cfg(unix)]
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
@@ -155,6 +203,8 @@ pub(crate) fn open_regular_file(path: &Path, max: Option<u64>) -> Result<(std::f
 pub(crate) struct TempMapped {
     ptr: *mut c_void,
     len: usize,
+    /// Speed first (`from_block_file` over a whole-file mapping): a view into that mapping, kept alive by this reference and not unmapped here.
+    keep: Option<std::sync::Arc<Mapped>>,
 }
 
 impl TempMapped {
@@ -176,7 +226,7 @@ impl TempMapped {
         if ptr == MAP_FAILED || ptr.is_null() {
             return Err(MapError::Io);
         }
-        Ok(TempMapped { ptr, len })
+        Ok(TempMapped { ptr, len, keep: None })
     }
 
     /// Windows `TempMapped::from_open_file`: creates a read-only section for `len` bytes, maps one view, and
@@ -209,7 +259,22 @@ impl TempMapped {
         if view.Value.is_null() {
             return Err(MapError::Io);
         }
-        Ok(TempMapped { ptr: view.Value, len })
+        Ok(TempMapped { ptr: view.Value, len, keep: None })
+    }
+
+    /// Transient load/startup-time direct read-only view over a validated `BlockFile`'s open
+    /// regular `File` descriptor (unmapped immediately on `Drop`; `!Send + !Sync`).
+    /// Mirrors `Lm::startup_view()` so one-shot startup/build sweeps read in-memory without
+    /// populating or fragmenting the global `BlockCache`.
+    /// A whole-file mapped `BlockFile` (speed first) gives a view into its own mapping, which the view keeps alive; nothing is mapped again.
+    pub(crate) fn from_block_file(bf: &crate::block_cache::BlockFile) -> Option<TempMapped> {
+        if let Some(m) = bf.mapped_arc() {
+            return Some(TempMapped { ptr: m.as_ptr() as *mut c_void, len: m.len(), keep: Some(m.clone()) });
+        }
+        // SAFETY: `bf` holds the exact validated regular immutable file opened at load time under
+        // the caller's no-in-place-mutation contract; `TempMapped` is `!Send + !Sync` and drops
+        // before the enclosing startup/build function returns.
+        unsafe { Self::from_open_file(bf.file_ref(), bf.len()) }.ok()
     }
 }
 
@@ -224,6 +289,9 @@ impl Deref for TempMapped {
 
 impl Drop for TempMapped {
     fn drop(&mut self) {
+        if self.keep.is_some() {
+            return; // a view into a `Mapped` this does not own
+        }
         // SAFETY: unmaps only the temporary mapping; never closes the caller's `File`.
         #[cfg(unix)]
         let _ = unsafe { munmap(self.ptr, self.len) };
@@ -251,16 +319,20 @@ impl Drop for OwnedSection {
 ///
 /// The caller validates headers, invariants, and any file SHA-256 through `&StagedMapped`, then consumes it via `seal(self) -> Mapped`.
 /// Rust's move semantics guarantee at compile time that no `&[u8]` derived from `StagedMapped` can outlive `seal()`, and that the long-lived
-/// `Mapped` returned afterwards retains no open file descriptor or section handle.
+/// `Mapped` returned afterwards retains no open file descriptor or section handle (on Windows it keeps the checked `File` handle, `Mapped`).
 pub(crate) struct StagedMapped {
     ptr: *mut c_void,
     len: usize,
     /// Apple/BSD: open file descriptor retained until `seal()` remaps the same inode and drops it.
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     file: std::fs::File,
-    /// Windows: section handle retained until `seal()` maps a fresh view and closes it; the `File` handle is already closed.
+    /// Windows: section handle retained until `seal()` maps a fresh view and closes it.
     #[cfg(windows)]
     section: OwnedSection,
+    /// Windows: the checked `File` handle (`FILE_SHARE_READ` only), moved into the `Mapped` that `seal()` returns, so no other process can
+    /// open the file for writing while it is mapped (MEM-MODE-SWITCH-1 §7 F2).
+    #[cfg(windows)]
+    file: std::fs::File,
 }
 
 impl StagedMapped {
@@ -305,8 +377,8 @@ impl StagedMapped {
     }
 
     /// Windows: the same contract through a file mapping: `CreateFileMappingW(PAGE_READONLY)` of the checked length (high and low
-    /// 32 bits) and `MapViewOfFile(FILE_MAP_READ)` of that many bytes. The `File` handle is closed immediately after `CreateFileMappingW`;
-    /// the section handle is wrapped in `OwnedSection` until `seal()` remaps and closes it.
+    /// 32 bits) and `MapViewOfFile(FILE_MAP_READ)` of that many bytes. The section handle is wrapped in `OwnedSection` until `seal()`
+    /// remaps and closes it; the `File` handle is kept and handed to the `Mapped`, which closes it after unmapping.
     ///
     /// # Safety
     /// As the Unix `open_bounded`.
@@ -323,14 +395,13 @@ impl StagedMapped {
             return Err(MapError::Io);
         }
         let section = OwnedSection(map);
-        drop(f);
         // SAFETY: `section.0` is the mapping object just created, of `len` bytes; the view is exactly those bytes from offset 0.
         let view = unsafe { MapViewOfFile(section.0, FILE_MAP_READ, 0, 0, len) };
         if view.Value.is_null() {
-            // `section` drops here and calls `CloseHandle`.
+            // `section` and `f` drop here and close their handles.
             return Err(MapError::Io);
         }
-        Ok(StagedMapped { ptr: view.Value, len, section })
+        Ok(StagedMapped { ptr: view.Value, len, section, file: f })
     }
 
     /// Consumes the staged mapping, closes any staged descriptor/section handle, makes a best-effort release of post-verification
@@ -387,6 +458,8 @@ impl StagedMapped {
             // SAFETY: `me` is wrapped in `ManuallyDrop`, so moving `me.section` out via `ptr::read` takes unique ownership once;
             // `section` is dropped (closing the handle) at the end of this block in both success and fallback paths.
             let section = unsafe { std::ptr::read(&me.section) };
+            // SAFETY: as `section` above: `me` is `ManuallyDrop`, so `file` is moved out exactly once, into the returned `Mapped`.
+            let file = unsafe { std::ptr::read(&me.file) };
             #[cfg(test)]
             let injected_fail = take_remap_fail_for_test();
             #[cfg(not(test))]
@@ -406,7 +479,7 @@ impl StagedMapped {
                 old_ptr
             };
             drop(section);
-            Mapped { ptr, len }
+            Mapped { ptr, len, _file: file }
         }
     }
 }
@@ -435,13 +508,17 @@ impl Drop for StagedMapped {
 
 /// A whole file mapped read-only, sealed after verification. The pages are clean file-backed pages: the system can drop them under memory
 /// pressure and read them back, and they are not part of the process's phys_footprint (docs/spec/decoder.md §3.5).
-/// Holds only `{ ptr, len }` — zero file descriptors, zero section handles, no interior mutability.
-/// If the file is truncated or rewritten in place while it is mapped, reading a page past the new end is a SIGBUS. The install
-/// paths never do that: scripts/install-ime.sh, the installer and the Homebrew cask replace the whole bundle by rename; the Windows
-/// installer stops the host before it replaces a file.
+/// Holds `{ ptr, len }` and no interior mutability; on Unix no file descriptor and no section handle. On Windows it also keeps the checked
+/// `File` handle (`FILE_SHARE_READ` only) until it is dropped, after the view is unmapped, so the file cannot be opened for writing while it
+/// is mapped (MEM-MODE-SWITCH-1 §7 F2). If the file is truncated or rewritten in place while it is mapped, reading a page past the new
+/// end is a SIGBUS on Linux; the development Macs kept serving the old pages (measured, not promised by the system). The install paths
+/// never do that (docs/spec/models.md §2.2): the macOS installer, scripts/install-ime.sh and the Homebrew cask replace the whole bundle by
+/// rename; the Windows MSI first tries to end `shanjie-host.exe`, then renames a file still in use aside; Linux packages rename a new file in.
 pub(crate) struct Mapped {
     ptr: *mut c_void,
     len: usize,
+    #[cfg(windows)]
+    _file: std::fs::File,
 }
 
 // SAFETY: this handle only reads, so sharing it between threads is a plain shared read; that the bytes stay the same is the
@@ -471,24 +548,188 @@ impl Drop for Mapped {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u32 {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+}
+
+/// Sealed marker for element types whose all-zero bit pattern is valid (`AnonBuf` elements).
+pub(crate) trait Zeroable: sealed::Sealed + Copy {
+    #[cfg(not(unix))]
+    const ZERO: Self;
+}
+
+impl Zeroable for u8 {
+    #[cfg(not(unix))]
+    const ZERO: Self = 0;
+}
+impl Zeroable for u32 {
+    #[cfg(not(unix))]
+    const ZERO: Self = 0;
+}
+impl Zeroable for f32 {
+    #[cfg(not(unix))]
+    const ZERO: Self = 0.0;
+}
+impl Zeroable for f64 {
+    #[cfg(not(unix))]
+    const ZERO: Self = 0.0;
+}
+
+/// Anonymous private RW buffer backed by `mmap(MAP_PRIVATE | MAP_ANON)` / `munmap` on Unix
+/// (and an exact-sized `Box<[T]>` on non-Unix targets).
+///
+/// Bypasses system malloc deferred-reclaim rings (notably macOS `xzone_malloc`, where
+/// `malloc_zone_pressure_relief` reclaims 0 bytes from `phys_footprint`) so dropping large
+/// reclaimable or transient startup buffers returns 100% of their pages to the OS immediately.
+#[cfg(unix)]
+pub(crate) struct AnonBuf<T: Zeroable> {
+    ptr: NonNull<T>,
+    len: usize,
+    byte_len: usize,
+}
+
+#[cfg(not(unix))]
+pub(crate) struct AnonBuf<T: Zeroable> {
+    buf: Box<[T]>,
+}
+
+impl<T: Zeroable> AnonBuf<T> {
+    /// Allocate a demand-zeroed anonymous buffer of `len` elements.
+    /// Returns `None` on byte-size overflow, `byte_len > isize::MAX`, or OS allocation failure.
+    pub(crate) fn try_new_zeroed(len: usize) -> Option<AnonBuf<T>> {
+        const {
+            assert!(std::mem::align_of::<T>() <= 4096);
+            assert!(std::mem::size_of::<T>() > 0);
+        }
+        let byte_len = len.checked_mul(std::mem::size_of::<T>())?;
+        if byte_len > isize::MAX as usize {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            if len == 0 {
+                return Some(AnonBuf { ptr: NonNull::dangling(), len: 0, byte_len: 0 });
+            }
+            // SAFETY: anonymous private mapping (`fd = -1`, `off = 0`) with `0 < byte_len <= isize::MAX`.
+            // Kernel returns page-aligned zeroed pages or `MAP_FAILED`.
+            let raw = unsafe { mmap(std::ptr::null_mut(), byte_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) };
+            if raw == MAP_FAILED || raw.is_null() {
+                return None;
+            }
+            let ptr = NonNull::new(raw.cast::<T>())?;
+            debug_assert_eq!(ptr.as_ptr() as usize % std::mem::align_of::<T>(), 0);
+            Some(AnonBuf { ptr, len, byte_len })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut v = Vec::new();
+            v.try_reserve_exact(len).ok()?;
+            v.resize(len, T::ZERO);
+            Some(AnonBuf { buf: v.into_boxed_slice() })
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        #[cfg(unix)]
+        {
+            if self.len == 0 {
+                return &[];
+            }
+            // SAFETY: `self.ptr` points to `self.len` initialized (`MAP_ANON` zeroed) elements of
+            // `Zeroable` `T`, page-aligned (`align_of::<T>() <= 4096`), `byte_len <= isize::MAX`,
+            // valid for `&self`.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        }
+        #[cfg(not(unix))]
+        {
+            &self.buf
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        #[cfg(unix)]
+        {
+            if self.len == 0 {
+                return &mut [];
+            }
+            // SAFETY: exclusive `&mut self` access to `self.len` initialized page-aligned elements
+            // of `Zeroable` `T`, `byte_len <= isize::MAX`.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        }
+        #[cfg(not(unix))]
+        {
+            &mut self.buf
+        }
+    }
+}
+
+impl<T: Zeroable> Deref for AnonBuf<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: Zeroable> DerefMut for AnonBuf<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+#[cfg(unix)]
+impl<T: Zeroable> Drop for AnonBuf<T> {
+    fn drop(&mut self) {
+        if self.byte_len > 0 {
+            // SAFETY: exact `(ptr, byte_len)` returned by `mmap`, unmapped once.
+            let _ = unsafe { munmap(self.ptr.as_ptr().cast::<c_void>(), self.byte_len) };
+        }
+    }
+}
+
+// SAFETY: `AnonBuf<T>` owns its private anonymous mapping exclusively (matching `Box<[T]>`).
+#[cfg(unix)]
+unsafe impl<T: Zeroable + Send> Send for AnonBuf<T> {}
+// SAFETY: `&AnonBuf<T>` permits shared read-only access to the owned slice (matching `Box<[T]>`).
+#[cfg(unix)]
+unsafe impl<T: Zeroable + Sync> Sync for AnonBuf<T> {}
+
 #[cfg(test)]
 pub(crate) mod test_util {
-    /// Current process resident size (`ri_resident_size`) via `proc_pid_rusage(RUSAGE_INFO_V4)`.
+    /// Shared macOS `proc_pid_rusage(RUSAGE_INFO_V4)` helper (`docs/spec/privacy.md` §4).
     /// Strictly `target_os = "macos"` (not `target_vendor = "apple"`) so iOS `cargo check --lib --tests` stays clean.
     #[cfg(target_os = "macos")]
-    pub(crate) fn macos_resident_bytes() -> u64 {
+    fn macos_rusage_info_v4() -> [u64; 64] {
         const RUSAGE_INFO_V4: i32 = 4;
         extern "C" {
             fn getpid() -> i32;
             fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
         }
         // `rusage_info_v4` is 296 bytes (16-byte uuid + 35 u64s); 64 u64s = 512 bytes with 8-byte alignment.
-        // `ri_resident_size` sits at byte offset 64 (`buf[8]`).
         let mut buf = [0u64; 64];
         // SAFETY: `buf` is 8-byte aligned and larger than `sizeof(rusage_info_v4)`.
         let rc = unsafe { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, buf.as_mut_ptr()) };
         assert_eq!(rc, 0, "proc_pid_rusage(RUSAGE_INFO_V4) failed");
-        buf[8]
+        buf
+    }
+
+    /// Current process resident size (`ri_resident_size`, byte offset 64 = `buf[8]`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_resident_bytes() -> u64 {
+        macos_rusage_info_v4()[8]
+    }
+
+    /// Current process physical footprint (`ri_phys_footprint`, byte offset 72 = `buf[9]`, verified against `<sys/resource.h>`).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn macos_phys_footprint_bytes() -> u64 {
+        macos_rusage_info_v4()[9]
     }
 
     /// Exact resident bytes (`Rss:`) for the VMA(s) overlapping `[ptr, ptr + len)` from `/proc/self/smaps`.
@@ -581,8 +822,13 @@ mod tests {
 
     #[test]
     fn mapped_layout_holds_no_fd_or_handle() {
+        // Windows keeps the checked `File` handle on purpose (MEM-MODE-SWITCH-1 §7 F2); Unix holds no descriptor.
+        #[cfg(not(windows))]
         assert_eq!(std::mem::size_of::<Mapped>(), 2 * std::mem::size_of::<usize>());
-        assert_eq!(std::mem::size_of::<TempMapped>(), 2 * std::mem::size_of::<usize>());
+        #[cfg(windows)]
+        assert_eq!(std::mem::size_of::<Mapped>(), 2 * std::mem::size_of::<usize>() + std::mem::size_of::<std::fs::File>());
+        // `TempMapped`: the view and, over a speed-first `BlockFile`, an `Arc` of the `Mapped` it borrows (one pointer; no descriptor of its own).
+        assert_eq!(std::mem::size_of::<TempMapped>(), 3 * std::mem::size_of::<usize>());
     }
 
     #[test]
@@ -978,6 +1224,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn assert_sealed_cold(label: &str, bytes: &[u8]) {
         assert!(!bytes.is_empty(), "{label}: empty mapping");
         #[cfg(target_os = "macos")]
@@ -1281,7 +1528,7 @@ mod tests {
         assert_eq!(lm.classes_is_block_cached(), Some(true), "synth classes.sjc must be block-cached");
         assert_eq!(lm.kn_is_block_cached(), Some(true), "synth kn.sjkn must be block-cached");
         assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Chat), Some(true), "synth trigram-chat.sjt3 must be block-cached");
-        assert_sealed_cold("synth tinylm.sjtl (after load_paired)", tl.raw_bytes());
+        assert!(tl.is_file_backed(), "synth tinylm.sjtl must be file-backed (0-VMA BlockFile)");
 
         // 7: deferred trigram.sjt3 via Lm::ensure_tri(Formal)
         assert!(lm.tri_deferred_pending(crate::lm::Profile::Formal));
@@ -1294,7 +1541,7 @@ mod tests {
         let colloq_tbl = crate::colloquial::ColloquialTable::load(&colloq_path).unwrap();
         assert!(colloq_tbl.is_mapped());
 
-        // 9-10 (lexicon + predidx): lexicon-core.sjlx (persistent Mapped) & predidx-core.sjpi (block-cached)
+        // 9-10 (lexicon + predidx): lexicon-core.sjlx & predidx-core.sjpi (both block-cached)
         let lex_dir = dir.join("lex");
         std::fs::create_dir_all(&lex_dir).unwrap();
         write_synth_lexicon_dir(&lex_dir, &lm);
@@ -1305,9 +1552,10 @@ mod tests {
             true,
             crate::tone3::neutral_delta(),
             true,
+            crate::engine::AssetMode::MemoryFirst,
         )
         .unwrap();
-        assert_sealed_cold("synth lexicon-core.sjlx", core.image());
+        assert!(core.is_block_cached(), "synth lexicon-core.sjlx must be block-cached");
 
         let base = Arc::new(crate::Lexicon::over(Arc::new(core)));
         let capped = crate::predidx::open(
@@ -1325,8 +1573,9 @@ mod tests {
         );
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_linux_zero_vmas_for(
-            "synth 7 block-cached assets",
+            "synth 9 0-VMA assets",
             &[
+                "lexicon-core.sjlx",
                 "bigram.sjlm",
                 "bigram.sjli",
                 "classes.sjc",
@@ -1335,6 +1584,7 @@ mod tests {
                 "trigram.sjt3",
                 "colloquial.sjlm",
                 "predidx-core.sjpi",
+                "tinylm.sjtl",
             ],
         );
 
@@ -1398,7 +1648,7 @@ mod tests {
         assert_eq!(lm.classes_is_block_cached(), Some(true), "real classes.sjc must be block-cached");
         assert_eq!(lm.kn_is_block_cached(), Some(true), "real kn.sjkn must be block-cached");
         assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Chat), Some(true), "real trigram-chat.sjt3 must be block-cached");
-        assert_sealed_cold("real tinylm.sjtl (after load_paired)", tl.raw_bytes());
+        assert!(tl.is_file_backed(), "real tinylm.sjtl must be file-backed (0-VMA BlockFile)");
 
         lm.ensure_tri(crate::lm::Profile::Formal).unwrap();
         assert_eq!(lm.tri_is_block_cached(crate::lm::Profile::Formal), Some(true), "real trigram.sjt3 (deferred ensure_tri) must be block-cached");
@@ -1420,8 +1670,8 @@ mod tests {
         crate::lexbin::write_atomic(&dir.join(crate::engine::PREDIDX_BIN_FILE), &sjpi).unwrap();
         drop((sjlx, sjpi));
 
-        let core = crate::lexbin::open(&dir.join(crate::engine::LEXICON_BIN_FILE), &dir, true, crate::tone3::neutral_delta(), true).unwrap();
-        assert_sealed_cold("real lexicon-core.sjlx", core.image());
+        let core = crate::lexbin::open(&dir.join(crate::engine::LEXICON_BIN_FILE), &dir, true, crate::tone3::neutral_delta(), true, crate::engine::AssetMode::MemoryFirst).unwrap();
+        assert!(core.is_block_cached(), "real lexicon-core.sjlx must be block-cached");
 
         let base = Arc::new(crate::Lexicon::over(Arc::new(core)));
         let demote_text = std::fs::read_to_string(dir.join("demote.tsv")).unwrap();
@@ -1435,8 +1685,9 @@ mod tests {
         );
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_linux_zero_vmas_for(
-            "real 7 block-cached assets",
+            "real 9 0-VMA assets",
             &[
+                "lexicon-core.sjlx",
                 "bigram.sjlm",
                 "bigram.sjli",
                 "classes.sjc",
@@ -1445,6 +1696,7 @@ mod tests {
                 "trigram.sjt3",
                 "colloquial.sjlm",
                 "predidx-core.sjpi",
+                "tinylm.sjtl",
             ],
         );
 
@@ -1462,7 +1714,7 @@ mod tests {
     }
 
     /// FD hygiene test (`RLIMIT_NOFILE = 256` guard):
-    /// - Steady-state FD delta for full `Engine::new_with_packs` + `load_lm` + `load_tinylm` + `load_colloquial` is `<= 8`.
+    /// - Steady-state FD delta for full `Engine::new_with_packs` + `load_lm` + `load_tinylm` + `load_colloquial` is `<= 9` (`tinylm.sjtl` is a `BlockFile` too).
     /// - 100 consecutive `Engine::new_shared` pack switches add `0` FDs.
     #[cfg(unix)]
     #[test]
@@ -1531,8 +1783,8 @@ mod tests {
         let fds_loaded = unix_open_fd_count();
         let delta = fds_loaded.saturating_sub(fds_baseline);
         assert!(
-            delta <= 8,
-            "steady-state FD delta for full engine load must be <= 8 (got {delta}: baseline={fds_baseline}, loaded={fds_loaded})"
+            delta <= 9,
+            "steady-state FD delta for full engine load must be <= 9 (got {delta}: baseline={fds_baseline}, loaded={fds_loaded})"
         );
 
         let shared = eng.share().expect("engine with LM loaded must produce Shared");
@@ -1560,5 +1812,77 @@ mod tests {
             "dropping engine and Shared must release all opened FDs"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn anon_buf_zero_init_overflow_and_macos_phys_footprint_reclaim() {
+        // 1. Zero-length buffers never call `mmap` and safely deref to empty slices.
+        let mut z8 = AnonBuf::<u8>::try_new_zeroed(0).expect("zero-len u8");
+        assert!(z8.is_empty());
+        assert!(z8.as_mut_slice().is_empty());
+        let z64 = AnonBuf::<f64>::try_new_zeroed(0).expect("zero-len f64");
+        assert!(z64.is_empty());
+
+        // 2. Overflow / `> isize::MAX` byte lengths return `None`.
+        assert!(AnonBuf::<u32>::try_new_zeroed(usize::MAX).is_none());
+        assert!(AnonBuf::<u8>::try_new_zeroed((isize::MAX as usize) + 1).is_none());
+
+        // 3. Non-zero buffers are zero-initialized and writable/readable across all Zeroable types.
+        let mut b8 = AnonBuf::<u8>::try_new_zeroed(8192).expect("8 KiB u8");
+        assert!(b8.iter().all(|&x| x == 0));
+        b8[0] = 0xAB;
+        b8[8191] = 0xCD;
+        assert_eq!((b8[0], b8[8191]), (0xAB, 0xCD));
+
+        let mut b32 = AnonBuf::<u32>::try_new_zeroed(2048).expect("8 KiB u32");
+        assert!(b32.iter().all(|&x| x == 0));
+        b32[1024] = 0xDEAD_BEEF;
+        assert_eq!(b32[1024], 0xDEAD_BEEF);
+
+        let mut bf32 = AnonBuf::<f32>::try_new_zeroed(1024).expect("4 KiB f32");
+        assert!(bf32.iter().all(|&x| x.to_bits() == 0));
+        bf32[512] = 3.25;
+        assert_eq!(bf32[512], 3.25);
+
+        let mut bf64 = AnonBuf::<f64>::try_new_zeroed(1024).expect("8 KiB f64");
+        assert!(bf64.iter().all(|&x| x.to_bits() == 0));
+        bf64[512] = -7.5;
+        assert_eq!(bf64[512], -7.5);
+
+        // 4. On macOS, touching 16 MiB in `AnonBuf<u8>` and dropping it immediately reclaims >= 12 MiB
+        //    from `ri_phys_footprint` (run in an isolated child process so parallel tests cannot interfere).
+        #[cfg(target_os = "macos")]
+        {
+            const CHILD_ENV: &str = "SHANJIE_ANONBUF_FOOTPRINT_CHILD";
+            if std::env::var_os(CHILD_ENV).is_some() {
+                const SIZE: usize = 16 * 1024 * 1024;
+                const MIN_RECLAIM: u64 = 12 * 1024 * 1024;
+                let mut big = AnonBuf::<u8>::try_new_zeroed(SIZE).expect("16 MiB AnonBuf");
+                for off in (0..SIZE).step_by(4096) {
+                    big[off] = (off >> 12) as u8 ^ 0x5A;
+                }
+                std::hint::black_box(&big[..]);
+                let before = test_util::macos_phys_footprint_bytes();
+                drop(big);
+                let after = test_util::macos_phys_footprint_bytes();
+                let reclaimed = before.saturating_sub(after);
+                assert!(
+                    reclaimed >= MIN_RECLAIM,
+                    "AnonBuf drop must immediately reclaim >= 12 MiB phys_footprint (before={before}, after={after}, reclaimed={reclaimed})"
+                );
+                return;
+            }
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mmap::tests::anon_buf_zero_init_overflow_and_macos_phys_footprint_reclaim", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "macOS AnonBuf phys_footprint child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

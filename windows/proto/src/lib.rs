@@ -63,7 +63,24 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// answers a PROTO 12 `Hello` with `Refuse { 1 }`, and vice versa.
 /// 13 (PACK-ASTRO): widens `LOADED_PACKS_MAX_MASK` from `0x7F` (7 packs) to `0xFF` (8 packs; `ClientConfig` stays 23 fields / 38 bytes).
 /// A PROTO 12 host answers a PROTO 13 `Hello` with `Refuse { 1 }`, and vice versa.
-pub const PROTO: u16 = 13;
+/// 14 (#338 Pinyin/Shuangpin punctuation layout): extends `ClientConfig.punct_layout` domain from `{0, 1}` to `{0, 1, 3}`
+/// (`3` = 拼音／雙拼; `2` remains rejected on Windows wire; `ClientConfig` stays 23 fields / 38 bytes). A PROTO 13 host
+/// answers a PROTO 14 `Hello` with `Refuse { 1 }`, and vice versa.
+/// 15 (WIN-PARITY-1): appends `ctrl_punct: bool` (offset 38) and `space_behavior: u8` (`0..=2`, offset 39) to the tail
+/// of `ClientConfig` (25 fields / 40 body bytes, preserving offsets 9, 26, 29 and `candidate_size` at 37). A PROTO 14 host
+/// answers a PROTO 15 `Hello` with `Refuse { 1 }`, and vice versa.
+/// 16 (WIN-PARITY-2): appends `simplified_output: bool` (offset 40) to the tail of `ClientConfig` (26 fields / 41 body bytes,
+/// preserving offsets 9, 26, 29, 37, 38, 39) and adds `MenuAction::ToggleSimplifiedOutput = 13` (`MenuAction::MAX = 13`).
+/// A PROTO 15 host answers a PROTO 16 `Hello` with `Refuse { 1 }`, and vice versa.
+/// 17 (MEME9-S3): widens `ClientConfig.loaded_packs_mask` from 1 byte `u8` to 4 bytes `u32` LE at body offset 29 and widens
+/// `LOADED_PACKS_MAX_MASK` to `0x1FF` (9 packs); every later field moves by 3 (`app_chat_state` 33, `update_avail` 34..40,
+/// `candidate_size` 40, `ctrl_punct` 41, `space_behavior` 42, `simplified_output` 43; 26 fields / 44 body bytes).
+/// A PROTO 16 host answers a PROTO 17 `Hello` with `Refuse { 1 }`, and vice versa.
+/// 18 (WIN-S1-FW-CAPSHIFT-1): appends `full_width: bool` (1 byte, strict `0 | 1`) immediately after `pred_pending` in `Out`
+/// (fixed header 56 -> 57 bytes) and adds `T_SET_FULL_WIDTH (0x0E / 14)` (`ClientMsg::SetFullWidth { ctx: u64, on: bool }`,
+/// exact 9-byte body, answered by `ServerMsg::Out(Out)`). A PROTO 17 host answers a PROTO 18 `Hello` with `Refuse { 1 }`,
+/// and vice versa.
+pub const PROTO: u16 = 18;
 /// The most candidates one `Out` may carry (expanded grid up to 5 x 9 = 45; fits well inside `MAX_LEN`).
 pub const CAND_MAX: usize = 45;
 /// The longest candidate text of an `Out`, in UTF-16 units.
@@ -100,6 +117,8 @@ pub const T_PAGE: u16 = 11;
 pub const T_MENU_ACTION: u16 = 12;
 /// The app of one `ctx` of this connection (`app_id` single-line, at most `APP_ID_MAX_UTF16`; empty: forget it). No answer.
 pub const T_SET_APP: u16 = 13;
+/// Switches per-context full-width state (`ctx: u64`, `on: bool`, exact 9-byte body; answered by `ServerMsg::Out`).
+pub const T_SET_FULL_WIDTH: u16 = 14;
 
 // Host to client.
 pub const T_WELCOME: u16 = 0x81;
@@ -123,8 +142,8 @@ pub const REFUSE_CLIENT: u32 = 3;
 pub const LEARNING_STATUS_UNAVAILABLE: u8 = 1 << 0;
 pub const LEARNING_STATUS_CANNOT_SAVE: u8 = 1 << 1;
 
-/// `ClientConfig.loaded_packs_mask` valid bitmask (`0..=0xFF`, up to 8 word packs).
-pub const LOADED_PACKS_MAX_MASK: u8 = 0xFF;
+/// `ClientConfig.loaded_packs_mask` valid bitmask (`0..=0x1FF`, up to 9 word packs).
+pub const LOADED_PACKS_MAX_MASK: u32 = 0x1FF;
 
 /// Per-connection `ClientConfig.app_chat_state` values (WIN-W12 S3).
 pub const APP_CHAT_HIDDEN: u8 = 0;
@@ -149,10 +168,11 @@ pub enum MenuAction {
     OpenUpdatePage = 10,
     SetLayoutFlypy = 11,
     SetLayoutPinyin = 12,
+    ToggleSimplifiedOutput = 13,
 }
 
 impl MenuAction {
-    pub const MAX: u8 = 12;
+    pub const MAX: u8 = 13;
 
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -169,16 +189,24 @@ impl MenuAction {
             10 => Some(Self::OpenUpdatePage),
             11 => Some(Self::SetLayoutFlypy),
             12 => Some(Self::SetLayoutPinyin),
+            13 => Some(Self::ToggleSimplifiedOutput),
             _ => None,
         }
     }
 }
 
-/// Identifies a build. Compared, never a reason to refuse: FNV-1a of `SHANJIE_BUILD_ID` when the build sets it, else of the crate version.
-pub const BUILD_HASH: u64 = fnv1a(match option_env!("SHANJIE_BUILD_ID") {
-    Some(s) => s.as_bytes(),
-    None => env!("CARGO_PKG_VERSION").as_bytes(),
-});
+/// Computes the FNV-1a build hash from an optional `SHANJIE_BUILD_ID` and a fallback
+/// version string (`APP_VERSION_STR`). Empty `SHANJIE_BUILD_ID` falls back to `version`.
+pub const fn build_hash_for(build_id: Option<&str>, version: &str) -> u64 {
+    match build_id {
+        Some(s) if !s.is_empty() => fnv1a(s.as_bytes()),
+        _ => fnv1a(version.as_bytes()),
+    }
+}
+
+/// Identifies a build. Compared, never a reason to refuse: FNV-1a of `SHANJIE_BUILD_ID` when the
+/// build sets a non-empty value, else of `APP_VERSION_STR` (parsed from `SHANJIE_VERSION`).
+pub const BUILD_HASH: u64 = build_hash_for(option_env!("SHANJIE_BUILD_ID"), APP_VERSION_STR);
 
 const fn fnv1a(b: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -206,7 +234,7 @@ pub struct ClientConfig {
     pub key_scheme: u8,
     /// 0 Standard / 1 ETen / 2 Flypy / 3 Pinyin.
     pub layout: u8,
-    /// 0 Apple / 1 McBopomofo.
+    /// 0 Apple / 1 McBopomofo / 3 Pinyin-Shuangpin (`2` is Linux-only Chewing).
     pub punct_layout: u8,
     /// Effective 27-bit half-width punctuation mask (`0` when `HalfPunct == 0`; high 5 bits must be 0).
     pub half_punct_mask: u32,
@@ -230,14 +258,20 @@ pub struct ClientConfig {
     pub demote_sensitive: bool,
     /// Whether semantic reranking is enabled (`Rerank`).
     pub rerank: bool,
-    /// 8-bit mask of word packs actually loaded in the live engine (`0..=0xFF`).
-    pub loaded_packs_mask: u8,
+    /// Mask of word packs actually loaded in the live engine (`0..=0x1FF`, 9 packs; 4 bytes LE on the wire since PROTO 17).
+    pub loaded_packs_mask: u32,
     /// Per-connection chat/formal toggle state overlaid by the host (`0` hidden, `1` formal, `2` chat).
     pub app_chat_state: u8,
     /// Validated newer version `(major, minor, patch)` from `Update` subkey, or `(0, 0, 0)` when none.
     pub update_avail: (u16, u16, u16),
     /// Candidate window / prediction bar / hint bar size preset (`0` standard 100%, `1` large 115%, `2` extra-large 130%).
     pub candidate_size: u8,
+    /// Whether Mac `KeyScheme == 0` enables the 11 MS Zhuyin Ctrl full-width punctuation shortcuts.
+    pub ctrl_punct: bool,
+    /// Zhuyin plain Space behavior (`0` open candidates / `1` commit at end + space / `2` insert space unit).
+    pub space_behavior: u8,
+    /// Whether committed output is converted to Simplified Chinese via bundled OpenCC tables (default false).
+    pub simplified_output: bool,
 }
 
 impl ClientConfig {
@@ -289,9 +323,11 @@ pub enum ClientMsg {
     MenuAction { action: u8 },
     /// The app `ctx` belongs to (LINUX-C4+C5): information for choosing chat or formal, never authority. No answer.
     SetApp { ctx: u64, app_id: Vec<u16> },
+    /// Switches per-context full-width state (`WIN-S1-FW-CAPSHIFT-1`, PROTO 18). Zero learning I/O; answered by `ServerMsg::Out`.
+    SetFullWidth { ctx: u64, on: bool },
 }
 
-/// The answer to a `Key` (or `Pick` / `SetAscii` / `Page`).
+/// The answer to a `Key` (or `Pick` / `SetAscii` / `Page` / `SetFullWidth`).
 #[derive(Clone, PartialEq)]
 pub struct Out {
     pub config_gen: u64,
@@ -301,6 +337,7 @@ pub struct Out {
     pub handled: bool,
     pub pending: bool,
     pub pred_pending: bool,
+    pub full_width: bool,
     pub commit: Vec<u16>,
     pub preedit: Vec<u16>,
     pub cursor_utf16: u32,
@@ -406,12 +443,15 @@ impl Enc {
         self.u8(c.learning_status_flags);
         self.flag(c.demote_sensitive);
         self.flag(c.rerank);
-        self.u8(c.loaded_packs_mask);
+        self.u32(c.loaded_packs_mask);
         self.u8(c.app_chat_state);
         self.u16(c.update_avail.0);
         self.u16(c.update_avail.1);
         self.u16(c.update_avail.2);
         self.u8(c.candidate_size);
+        self.flag(c.ctrl_punct);
+        self.u8(c.space_behavior);
+        self.flag(c.simplified_output);
     }
     /// `None` when the message would be longer than `MAX_LEN`.
     fn finish(mut self) -> Option<Vec<u8>> {
@@ -439,6 +479,7 @@ pub fn encode_client(seq: u64, m: &ClientMsg) -> Option<Vec<u8>> {
         ClientMsg::Page { .. } => T_PAGE,
         ClientMsg::MenuAction { .. } => T_MENU_ACTION,
         ClientMsg::SetApp { .. } => T_SET_APP,
+        ClientMsg::SetFullWidth { .. } => T_SET_FULL_WIDTH,
     };
     let mut e = Enc::new(PROTO, ty, seq);
     match m {
@@ -483,6 +524,10 @@ pub fn encode_client(seq: u64, m: &ClientMsg) -> Option<Vec<u8>> {
             e.u64(*ctx);
             e.text(app_id);
         }
+        ClientMsg::SetFullWidth { ctx, on } => {
+            e.u64(*ctx);
+            e.flag(*on);
+        }
     }
     e.finish()
 }
@@ -495,6 +540,7 @@ fn enc_out(e: &mut Enc, o: &Out) {
     e.flag(o.handled);
     e.flag(o.pending);
     e.flag(o.pred_pending);
+    e.flag(o.full_width);
     e.u32(o.cursor_utf16);
     e.u32(o.candidate_selected as u32);
     e.u32(o.candidate_first);
@@ -620,7 +666,7 @@ impl<'a> Dec<'a> {
         let config_gen = self.u64()?;
         let key_scheme = self.u8().filter(|&v| matches!(v, 0 | 1 | 3))?;
         let layout = self.u8().filter(|&v| v <= 3)?;
-        let punct_layout = self.u8().filter(|&v| v <= 1)?;
+        let punct_layout = self.u8().filter(|&v| matches!(v, 0 | 1 | 3))?;
         let half_punct_mask = self.u32().filter(|&v| v <= settings::HALF_PUNCT_ALL_MASK)?;
         let english = self.flag()?;
         let shift_toggle = self.flag()?;
@@ -636,10 +682,13 @@ impl<'a> Dec<'a> {
         let learning_status_flags = self.u8().filter(|&v| v <= 3)?;
         let demote_sensitive = self.flag()?;
         let rerank = self.flag()?;
-        let loaded_packs_mask = self.u8().filter(|&v| v <= LOADED_PACKS_MAX_MASK)?;
+        let loaded_packs_mask = self.u32().filter(|&v| v <= LOADED_PACKS_MAX_MASK)?;
         let app_chat_state = self.u8().filter(|&v| v <= APP_CHAT_CHAT)?;
         let update_avail = (self.u16()?, self.u16()?, self.u16()?);
         let candidate_size = self.u8().filter(|&v| v <= settings::CANDIDATE_SIZE_MAX)?;
+        let ctrl_punct = self.flag()?;
+        let space_behavior = self.u8().filter(|&v| v <= settings::SPACE_BEHAVIOR_MAX)?;
+        let simplified_output = self.flag()?;
         Some(ClientConfig {
             config_gen,
             key_scheme,
@@ -664,6 +713,9 @@ impl<'a> Dec<'a> {
             app_chat_state,
             update_avail,
             candidate_size,
+            ctrl_punct,
+            space_behavior,
+            simplified_output,
         })
     }
     fn out(&mut self) -> Option<Out> {
@@ -675,6 +727,7 @@ impl<'a> Dec<'a> {
             handled: self.flag()?,
             pending: self.flag()?,
             pred_pending: self.flag()?,
+            full_width: self.flag()?,
             cursor_utf16: self.u32()?,
             candidate_selected: self.u32()? as i32,
             candidate_first: self.u32()?,
@@ -778,6 +831,7 @@ pub fn decode_client(frame: &[u8]) -> Option<(u64, ClientMsg)> {
             }
             ClientMsg::SetApp { ctx, app_id }
         }
+        T_SET_FULL_WIDTH => ClientMsg::SetFullWidth { ctx: d.u64()?, on: d.flag()? },
         _ => return None,
     };
     d.end((h.seq, m))
@@ -983,6 +1037,9 @@ mod tests {
             app_chat_state: APP_CHAT_CHAT,
             update_avail: (1, 2, 3),
             candidate_size: 1,
+            ctrl_punct: true,
+            space_behavior: 1,
+            simplified_output: true,
         }
     }
 
@@ -995,6 +1052,7 @@ mod tests {
             handled: true,
             pending: true,
             pred_pending: false,
+            full_width: false,
             commit: w("你好"),
             preedit: w("ㄋㄧ"),
             cursor_utf16: 2,
@@ -1044,8 +1102,11 @@ mod tests {
             ClientMsg::MenuAction { action: MenuAction::SetLayoutStandard as u8 },
             ClientMsg::MenuAction { action: MenuAction::ToggleThisAppChat as u8 },
             ClientMsg::MenuAction { action: MenuAction::OpenUpdatePage as u8 },
+            ClientMsg::MenuAction { action: MenuAction::ToggleSimplifiedOutput as u8 },
             ClientMsg::SetApp { ctx: 9, app_id: w("org.telegram.desktop") },
             ClientMsg::SetApp { ctx: u64::MAX, app_id: vec![] },
+            ClientMsg::SetFullWidth { ctx: 9, on: true },
+            ClientMsg::SetFullWidth { ctx: 9, on: false },
         ]
     }
 
@@ -1158,16 +1219,16 @@ mod tests {
     }
 
     #[test]
-    fn proto_13_version_and_refuse_and_pushed() {
-        assert!(PROTO == 13);
+    fn proto_18_version_and_refuse_and_pushed() {
+        assert!(PROTO == 18);
         // Frozen Refuse layout: header + u32.
         let f = encode_server(7, &ServerMsg::Refuse { reason: REFUSE_PROTO }).unwrap();
-        let mut want = vec![20, 0, 0, 0, 13, 0, 0x82, 0];
+        let mut want = vec![20, 0, 0, 0, 18, 0, 0x82, 0];
         want.extend_from_slice(&7u64.to_le_bytes());
         want.extend_from_slice(&1u32.to_le_bytes());
         assert!(f == want);
-        // Earlier PROTO Hello gets VersionMismatch (Refuse { 1 }), and PROTO 13 client reads older Refuse { 1 }.
-        for old_proto in [4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 12u16] {
+        // Earlier (4..=17) and later (19) PROTO Hello gets VersionMismatch (Refuse { 1 }), and a PROTO 18 client reads their Refuse { 1 }.
+        for old_proto in (4u16..=17u16).chain([19u16]) {
             let mut hello = encode_client(9, &ClientMsg::Hello { build_hash: 1, pid: 2, tid: 3, app_id: vec![] }).unwrap();
             set_proto(&mut hello, old_proto);
             assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(9)));
@@ -1184,6 +1245,57 @@ mod tests {
             f[..4].copy_from_slice(&n.to_le_bytes());
             assert!(header(&f).is_some() && decode_server(&f).is_none());
             assert!(decode_client(&f).is_none());
+        }
+    }
+
+    /// WIN-S1-FW-CAPSHIFT-1 (SEC-06): `T_SET_FULL_WIDTH` exact 9-byte body with strict `0 | 1` flag,
+    /// and `Out.full_width` strict `0 | 1` flag immediately after `pred_pending` (body offset 14).
+    #[test]
+    fn proto_18_set_full_width_and_out_full_width_strict_validation() {
+        assert_eq!(T_SET_FULL_WIDTH, 14);
+        for on in [false, true] {
+            let m = ClientMsg::SetFullWidth { ctx: 0x0102_0304_0506_0708, on };
+            let f = encode_client(11, &m).unwrap();
+            assert_eq!(f.len(), HEADER_LEN + 9, "T_SET_FULL_WIDTH body is exactly 9 bytes");
+            assert_eq!(header(&f).unwrap().ty, T_SET_FULL_WIDTH);
+            assert_eq!(f[HEADER_LEN + 8], u8::from(on));
+            assert!(decode_client(&f) == Some((11, m)));
+
+            // Truncated (0..9 bytes) rejected.
+            for cut in HEADER_LEN..f.len() {
+                let mut g = f[..cut].to_vec();
+                let n = g.len() as u32;
+                g[..4].copy_from_slice(&n.to_le_bytes());
+                assert!(decode_client(&g).is_none(), "truncated T_SET_FULL_WIDTH ({cut}) refused");
+            }
+            // Trailing byte rejected.
+            let mut long = f.clone();
+            long.push(0);
+            let n = long.len() as u32;
+            long[..4].copy_from_slice(&n.to_le_bytes());
+            assert!(decode_client(&long).is_none(), "trailing byte on T_SET_FULL_WIDTH refused");
+            // Flag values 2..=255 rejected.
+            for bad_flag in 2u8..=255u8 {
+                let mut bad = f.clone();
+                bad[HEADER_LEN + 8] = bad_flag;
+                assert!(decode_client(&bad).is_none(), "T_SET_FULL_WIDTH flag={bad_flag} refused");
+            }
+        }
+
+        // Out.full_width round-trip for both false and true, and flag 2..=255 rejected (offset 14 after config_gen[8] + 6 flags).
+        for fw in [false, true] {
+            let mut o = out();
+            o.full_width = fw;
+            let f = encode_server(12, &ServerMsg::Out(o.clone())).unwrap();
+            assert_eq!(f[HEADER_LEN + 14], u8::from(fw), "Out.full_width sits at body offset 14");
+            assert!(decode_server(&f) == Some((12, ServerMsg::Out(o))));
+            if fw {
+                for bad_flag in 2u8..=255u8 {
+                    let mut bad = f.clone();
+                    bad[HEADER_LEN + 14] = bad_flag;
+                    assert!(decode_server(&bad).is_none(), "Out.full_width flag={bad_flag} refused");
+                }
+            }
         }
     }
 
@@ -1260,25 +1372,51 @@ mod tests {
         let mut pinyin_cfg = base;
         pinyin_cfg.layout = 3;
         assert!(decode_server(&encode_server(1, &ServerMsg::Config(pinyin_cfg)).unwrap()).is_some());
+        for pl in [0u8, 1, 3] {
+            let mut pl_cfg = base;
+            pl_cfg.punct_layout = pl;
+            let frame = encode_server(1, &ServerMsg::Config(pl_cfg)).unwrap();
+            assert!(decode_server(&frame) == Some((1, ServerMsg::Config(pl_cfg))));
+        }
         for sz in 0u8..=settings::CANDIDATE_SIZE_MAX {
             let mut sz_cfg = base;
             sz_cfg.candidate_size = sz;
             let frame = encode_server(1, &ServerMsg::Config(sz_cfg)).unwrap();
-            assert_eq!(frame.len(), HEADER_LEN + 38, "ClientConfig body length in PROTO 13 is 38 bytes");
-            assert_eq!(frame[HEADER_LEN + 37], sz, "candidate_size sits at trailing body offset 37");
+            assert_eq!(frame.len(), HEADER_LEN + 44, "ClientConfig body length in PROTO 17 is 44 bytes");
+            assert_eq!(frame[HEADER_LEN + 40], sz, "candidate_size sits at body offset 40");
             assert!(decode_server(&frame) == Some((1, ServerMsg::Config(sz_cfg))));
         }
-        // PROTO 13 widens loaded_packs_mask to 8 bits (0x00..=0xFF).
-        for mask in [0x00u8, 0x1F, 0x20, 0x40, 0x7F, 0x80, 0xFF] {
+        for cp in [false, true] {
+            for sb in 0u8..=settings::SPACE_BEHAVIOR_MAX {
+                for so in [false, true] {
+                    let mut c = base;
+                    c.ctrl_punct = cp;
+                    c.space_behavior = sb;
+                    c.simplified_output = so;
+                    let frame = encode_server(1, &ServerMsg::Config(c)).unwrap();
+                    assert_eq!(frame.len(), HEADER_LEN + 44, "ClientConfig body length in PROTO 17 is 44 bytes");
+                    assert_eq!(frame[HEADER_LEN + 41], u8::from(cp), "ctrl_punct sits at body offset 41");
+                    assert_eq!(frame[HEADER_LEN + 42], sb, "space_behavior sits at body offset 42");
+                    assert_eq!(frame[HEADER_LEN + 43], u8::from(so), "simplified_output sits at body offset 43");
+                    assert!(decode_server(&frame) == Some((1, ServerMsg::Config(c))));
+                }
+            }
+        }
+        // PROTO 17 widens loaded_packs_mask to a u32 holding 9 pack bits (0x000..=0x1FF).
+        for mask in [0x00u32, 0x1F, 0x20, 0x40, 0x7F, 0x80, 0xFF, 0x100, 0x1FF] {
             let mut m_cfg = base;
             m_cfg.loaded_packs_mask = mask;
             let frame = encode_server(1, &ServerMsg::Config(m_cfg)).unwrap();
             assert!(decode_server(&frame) == Some((1, ServerMsg::Config(m_cfg))));
+            let fw = encode_server(1, &ServerMsg::Welcome { build_hash: 1, config: m_cfg }).unwrap();
+            assert!(decode_server(&fw) == Some((1, ServerMsg::Welcome { build_hash: 1, config: m_cfg })));
         }
-        let bad: [fn(&mut ClientConfig); 13] = [
+        let bad: [fn(&mut ClientConfig); 21] = [
             |c| c.key_scheme = 2,
             |c| c.layout = 4,
             |c| c.punct_layout = 2,
+            |c| c.punct_layout = 4,
+            |c| c.punct_layout = 0xFF,
             |c| c.half_punct_mask = 0x0800_0000,
             |c| c.shift_side = 3,
             |c| c.profile_mode = 3,
@@ -1289,6 +1427,12 @@ mod tests {
             |c| c.app_chat_state = 0xFF,
             |c| c.candidate_size = 3,
             |c| c.candidate_size = 0xFF,
+            |c| c.space_behavior = 3,
+            |c| c.space_behavior = 0xFF,
+            |c| c.loaded_packs_mask = 0x200,
+            |c| c.loaded_packs_mask = 0x3FF,
+            |c| c.loaded_packs_mask = 0x8000_0000,
+            |c| c.loaded_packs_mask = u32::MAX,
         ];
         for (i, mutate) in bad.iter().enumerate() {
             let mut c = base;
@@ -1298,8 +1442,8 @@ mod tests {
             let fw = encode_server(1, &ServerMsg::Welcome { build_hash: 1, config: c }).unwrap();
             assert!(decode_server(&fw).is_none(), "bad Welcome ClientConfig {i}");
         }
-        // Invalid bool bytes in ClientConfig (english, shift_toggle, cjk_spacing, prediction, browser_first_syllable, abbreviation, candidate_vertical, diag_log, demote_sensitive, rerank).
-        for offset in [15usize, 16, 18, 19, 20, 21, 22, 24, 27, 28] {
+        // Invalid bool bytes in ClientConfig (english, shift_toggle, cjk_spacing, prediction, browser_first_syllable, abbreviation, candidate_vertical, diag_log, demote_sensitive, rerank, ctrl_punct, simplified_output).
+        for offset in [15usize, 16, 18, 19, 20, 21, 22, 24, 27, 28, 41, 43] {
             let mut f = encode_server(1, &ServerMsg::Config(base)).unwrap();
             f[HEADER_LEN + offset] = 2;
             assert!(decode_server(&f).is_none(), "invalid bool at body offset {offset} in ClientConfig");
@@ -1480,16 +1624,69 @@ mod tests {
     }
 
     #[test]
-    fn proto_13_accepts_all_8_pack_bits_and_refuses_proto_12_hello() {
-        assert_eq!(PROTO, 13);
-        assert_eq!(LOADED_PACKS_MAX_MASK, 0xFF);
-        let mut cfg = cfg();
-        cfg.loaded_packs_mask = 0xFF;
-        let wire = encode_server(9, &ServerMsg::Config(cfg)).unwrap();
-        assert!(decode_server(&wire) == Some((9, ServerMsg::Config(cfg))));
-        let mut old_hello = encode_client(1, &ClientMsg::Hello { build_hash: BUILD_HASH, pid: 1, tid: 2, app_id: w("a.exe") }).unwrap();
-        old_hello[4..6].copy_from_slice(&12u16.to_le_bytes());
-        assert!(matches!(HostSession::default().accept(&old_hello), Accept::VersionMismatch(1)));
+    fn proto_18_accepts_all_9_pack_bits_and_refuses_proto_17_hello() {
+        assert_eq!(PROTO, 18);
+        assert_eq!(LOADED_PACKS_MAX_MASK, 0x1FF);
+        for mask in [0x100u32, 0x1FF] {
+            let mut cfg = cfg();
+            cfg.loaded_packs_mask = mask;
+            let wire = encode_server(9, &ServerMsg::Config(cfg)).unwrap();
+            assert!(decode_server(&wire) == Some((9, ServerMsg::Config(cfg))));
+        }
+        for p in [17u16, 19] {
+            let mut hello = encode_client(1, &ClientMsg::Hello { build_hash: BUILD_HASH, pid: 1, tid: 2, app_id: w("a.exe") }).unwrap();
+            hello[4..6].copy_from_slice(&p.to_le_bytes());
+            assert!(matches!(HostSession::default().accept(&hello), Accept::VersionMismatch(1)), "PROTO {p} Hello is refused");
+        }
+    }
+
+    /// MEME9-S3: PROTO 17 `ClientConfig` byte layout. `loaded_packs_mask` is a u32 LE at 29..33, every later field moved
+    /// by 3, the body is exactly 44 bytes, and 41 / 43 / 45-byte bodies are refused for both `Config` and `Welcome`.
+    #[test]
+    fn proto_17_client_config_offsets_and_exact_length() {
+        let mut c = cfg();
+        c.config_gen = 0x0102_0304_0506_0708;
+        c.learning_status_flags = 3;
+        c.loaded_packs_mask = 0x1A5;
+        c.app_chat_state = APP_CHAT_CHAT;
+        c.update_avail = (0x0A0B, 0x0C0D, 0x0E0F);
+        c.candidate_size = 2;
+        c.ctrl_punct = true;
+        c.space_behavior = 2;
+        c.simplified_output = true;
+        let f = encode_server(1, &ServerMsg::Config(c)).unwrap();
+        assert_eq!(f.len(), HEADER_LEN + 44);
+        let b = &f[HEADER_LEN..];
+        assert_eq!(&b[0..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(b[26], 3, "learning_status_flags stays at 26");
+        assert_eq!(&b[29..33], &0x1A5u32.to_le_bytes(), "loaded_packs_mask u32 LE at 29..33");
+        assert_eq!(b[33], APP_CHAT_CHAT, "app_chat_state at 33");
+        assert_eq!(&b[34..40], &[0x0B, 0x0A, 0x0D, 0x0C, 0x0F, 0x0E], "update_avail at 34..40");
+        assert_eq!(b[40], 2, "candidate_size at 40");
+        assert_eq!(b[41], 1, "ctrl_punct at 41");
+        assert_eq!(b[42], 2, "space_behavior at 42");
+        assert_eq!(b[43], 1, "simplified_output at 43");
+        assert!(decode_server(&f) == Some((1, ServerMsg::Config(c))));
+        let welcome = encode_server(1, &ServerMsg::Welcome { build_hash: 5, config: c }).unwrap();
+        let wb_start = welcome.len() - 44;
+        assert_eq!(&welcome[wb_start..], b, "Welcome carries the same 44-byte ClientConfig after build_hash");
+        for frame in [f.clone(), welcome.clone()] {
+            for len in [41usize, 43, 45] {
+                let cut = frame.len() - 44 + len;
+                let mut g = frame[..cut.min(frame.len())].to_vec();
+                g.resize(cut, 0);
+                let n = g.len() as u32;
+                g[..4].copy_from_slice(&n.to_le_bytes());
+                assert!(decode_server(&g).is_none(), "a {len}-byte ClientConfig body is refused");
+            }
+        }
+        // A high byte of the u32 mask set on the wire is refused (no silent truncation to the low byte).
+        for (i, v) in [(30usize, 0x02u8), (31, 0x01), (32, 0x80)] {
+            let mut g = f.clone();
+            g[HEADER_LEN + 29..HEADER_LEN + 33].copy_from_slice(&0u32.to_le_bytes());
+            g[HEADER_LEN + i] = v;
+            assert!(decode_server(&g).is_none(), "mask byte {i} = {v:#x} is refused");
+        }
     }
 
     struct Rng(u64);
@@ -1520,6 +1717,35 @@ mod tests {
         if f.len() >= 4 {
             let _ = frame_len(f[..4].try_into().unwrap());
         }
+    }
+
+    #[test]
+    fn build_hash_for_distinguishes_versions_and_handles_empty_build_id() {
+        let zero = fnv1a(b"0.0.0");
+        let h_121 = build_hash_for(None, "1.2.1");
+        let h_122 = build_hash_for(None, "1.2.2");
+        assert_ne!(h_121, h_122);
+        assert_ne!(h_121, zero);
+        assert_ne!(h_122, zero);
+
+        // Empty SHANJIE_BUILD_ID falls back to version instead of hashing "".
+        assert_eq!(build_hash_for(Some(""), "1.2.1"), h_121);
+        assert_eq!(build_hash_for(Some(""), "1.2.2"), h_122);
+        assert_ne!(build_hash_for(Some(""), "1.2.2"), fnv1a(b""));
+
+        // Non-empty SHANJIE_BUILD_ID overrides version and distinguishes commit SHAs.
+        let h_sha1 = build_hash_for(Some("v1.3.0-aaaa1111"), "1.3.0");
+        let h_sha2 = build_hash_for(Some("v1.3.0-bbbb2222"), "1.3.0");
+        assert_ne!(h_sha1, build_hash_for(None, "1.3.0"));
+        assert_ne!(h_sha1, h_sha2);
+    }
+
+    #[test]
+    fn build_hash_observed_matches_compiled_env() {
+        // Printed for external multi-build env-var verification (non-tautological check across
+        // distinct SHANJIE_VERSION / SHANJIE_BUILD_ID invocations).
+        println!("BUILD_HASH_OBSERVED version={APP_VERSION_STR} hash={BUILD_HASH:#018x}");
+        assert_eq!(BUILD_HASH, build_hash_for(option_env!("SHANJIE_BUILD_ID"), APP_VERSION_STR));
     }
 
     #[test]

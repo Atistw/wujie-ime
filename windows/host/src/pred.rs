@@ -7,6 +7,7 @@
 use crate::guard;
 use crate::rerank::{Owner, Slots};
 use crate::startup::{exit, EXIT_POISONED, EXIT_PRED};
+use crate::timing;
 use shanjie_core::ffi::{self as core_ffi, ShanjiePredJob};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
@@ -85,6 +86,11 @@ pub fn is_idle() -> bool {
     lock().is_idle()
 }
 
+/// Whether no prediction job is queued, running, or waiting to be applied (`SEC-3B-04`).
+pub fn is_quiet() -> bool {
+    lock().is_quiet()
+}
+
 /// Lazy one-time spawn of the background prediction thread (called on initial install when `Prediction` is on,
 /// or on hot-reload when `Prediction` transitions `0 -> 1`).
 pub fn ensure_pred_thread() {
@@ -117,8 +123,10 @@ fn pred_thread() -> ! {
         };
         #[cfg(test)]
         let _running = crate::engine::probe::PredRunning::enter();
+        let t0 = timing::now_us();
         // SAFETY: a live `PredJob` that only this thread holds while running.
         let _ = unsafe { core_ffi::shanjie_pred_run(job.0) };
+        timing::record(timing::EV_PRED_RUN, t0, timing::now_us());
         #[cfg(test)]
         drop(_running);
         let mut s = lock();

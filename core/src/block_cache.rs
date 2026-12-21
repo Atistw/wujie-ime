@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub(crate) const BLOCK_SHIFT: usize = 12;
 pub(crate) const BLOCK_SIZE: usize = 1 << BLOCK_SHIFT;
-pub(crate) const SHARDS: usize = 16;
+pub(crate) const SHARDS: usize = 32;
 
 #[cfg(not(target_os = "ios"))]
 pub(crate) const SLOTS_PER_SHARD: usize = 64;
@@ -83,7 +83,7 @@ struct Shard {
     ref_hi: u64,
     hand: u8,
     used: u8,
-    data: Option<Box<[u8]>>,
+    data: Option<crate::mmap::AnonBuf<u8>>,
 }
 
 impl Shard {
@@ -184,11 +184,19 @@ impl Shard {
         }
     }
 
-    fn insert_or_evict(&mut self, key: (u64, u64), h: u64, buf: &[u8; BLOCK_SIZE], valid: u16) -> usize {
+    fn insert_or_evict(&mut self, key: (u64, u64), h: u64, buf: &[u8; BLOCK_SIZE], valid: u16) -> Option<usize> {
         // Re-probe in case another thread populated this exact block while we performed disk I/O.
         if let Some(slot) = self.ht_find(key, h) {
             self.touch(slot);
-            return slot;
+            return Some(slot);
+        }
+
+        // Allocate the shard's backing buffer BEFORE mutating `used`, `hand`, or `ht` so an OOM /
+        // `mmap` failure leaves the shard untouched and lets the caller serve directly from `buf`
+        // while keeping future misses free to retry allocation.
+        if self.data.is_none() {
+            let mem = crate::mmap::AnonBuf::try_new_zeroed(SLOTS_PER_SHARD * BLOCK_SIZE)?;
+            self.data = Some(mem);
         }
 
         let slot = if (self.used as usize) < SLOTS_PER_SHARD {
@@ -218,7 +226,7 @@ impl Shard {
             victim
         };
 
-        let slab = self.data.get_or_insert_with(|| vec![0u8; SLOTS_PER_SHARD * BLOCK_SIZE].into_boxed_slice());
+        let slab = self.data.as_mut().expect("shard slab allocated above");
         let off = slot * BLOCK_SIZE;
         slab[off..off + BLOCK_SIZE].copy_from_slice(buf);
         self.keys[slot] = key;
@@ -229,7 +237,7 @@ impl Shard {
         self.ref_lo &= !bit;
         self.ref_hi &= !bit;
         self.ht_insert(slot, h);
-        slot
+        Some(slot)
     }
 }
 
@@ -353,11 +361,22 @@ fn read_exact_pos(file: &File, offset: u64, dst: &mut [u8]) -> Result<(), BlockE
     read_exact_loop(offset, dst, |buf, off| file.seek_read(buf, off))
 }
 
-/// Handle to an immutable regular file read on demand through the global fixed-capacity 4 KiB `BlockCache`.
-/// Keeps the exact open `File` descriptor/handle validated at load time (anti-TOCTOU).
+/// Where a `BlockFile`'s bytes come from (SPEEDFIRST-FULLMAP §1.1, docs/spec/c-abi.md §5.6).
+#[derive(Clone)]
+enum Src {
+    /// Memory first: the exact open `File` validated at load time, read on demand through the global `BlockCache`.
+    File(Arc<File>),
+    /// Speed first: the whole file mapped read-only for the handle's life (validated on the staged mapping, then sealed). Reads copy
+    /// straight out of the mapping: no `BlockCache` slot, no lock, no hit or miss counted.
+    Map(Arc<crate::mmap::Mapped>),
+}
+
+/// Handle to an immutable regular file: read on demand through the global fixed-capacity 4 KiB `BlockCache` (memory first), or
+/// straight out of a whole-file read-only mapping (speed first). Keeps the exact open `File` descriptor/handle validated at load time
+/// (anti-TOCTOU), or the mapping made from it.
 #[derive(Clone)]
 pub(crate) struct BlockFile {
-    file: Arc<File>,
+    src: Src,
     len: usize,
     file_id: u64,
     file_hash: u64,
@@ -367,16 +386,59 @@ impl BlockFile {
     pub(crate) fn from_open_file(file: Arc<File>, len: usize) -> BlockFile {
         let file_id = alloc_file_id();
         BlockFile {
-            file,
+            src: Src::File(file),
             len,
             file_id,
             file_hash: splitmix64(file_id),
         }
     }
 
+    /// Speed first (SPEEDFIRST-FULLMAP §1.1): a handle over a sealed whole-file mapping. Every read API returns what it returns for the
+    /// same bytes behind `from_open_file`, with the same bounds checks and the same `IO_PANIC_MSG`, without touching `BlockCache`.
+    pub(crate) fn from_mapped(map: crate::mmap::Mapped) -> BlockFile {
+        let file_id = alloc_file_id();
+        BlockFile {
+            len: map.len(),
+            src: Src::Map(Arc::new(map)),
+            file_id,
+            file_hash: splitmix64(file_id),
+        }
+    }
+
+    /// The whole file when it is mapped (speed first), for one-shot startup sweeps that borrow a slice instead of mapping the file again.
+    #[inline]
+    pub(crate) fn mapped_slice(&self) -> Option<&[u8]> {
+        match &self.src {
+            Src::Map(m) => Some(m),
+            Src::File(_) => None,
+        }
+    }
+
+    /// The whole-file mapping itself (speed first), for a startup view that keeps it alive (`TempMapped::from_block_file`).
+    #[inline]
+    pub(crate) fn mapped_arc(&self) -> Option<&Arc<crate::mmap::Mapped>> {
+        match &self.src {
+            Src::Map(m) => Some(m),
+            Src::File(_) => None,
+        }
+    }
+
+    /// Whether the bytes are a whole-file mapping (speed first) rather than read through `BlockCache`.
+    #[cfg(test)]
+    pub(crate) fn is_mapped(&self) -> bool {
+        matches!(self.src, Src::Map(_))
+    }
+
+    /// The open file of a memory-first handle. Callers check `mapped_slice()` first: a mapped handle has no file to give (it fails closed).
     #[inline]
     pub(crate) fn file_ref(&self) -> &File {
-        &self.file
+        match &self.src {
+            Src::File(f) => f,
+            Src::Map(_) => {
+                debug_assert!(false, "file_ref on a mapped BlockFile");
+                panic!("{IO_PANIC_MSG}")
+            }
+        }
     }
 
     #[inline]
@@ -394,7 +456,13 @@ impl BlockFile {
         if dst.is_empty() {
             return Ok(());
         }
-        read_exact_pos(&self.file, off as u64, dst)
+        match &self.src {
+            Src::File(f) => read_exact_pos(f, off as u64, dst),
+            Src::Map(m) => {
+                dst.copy_from_slice(&m[off..end]);
+                Ok(())
+            }
+        }
     }
 
     #[inline]
@@ -413,6 +481,13 @@ impl BlockFile {
             return Err(BlockError::Io);
         }
         let expected = (file_len - block_off).min(BLOCK_SIZE as u64) as usize;
+        let file = match &self.src {
+            Src::File(f) => f,
+            Src::Map(m) => {
+                let start = block_off as usize;
+                return Ok(f(&m[start..start + expected]));
+            }
+        };
         let key = (self.file_id, block_idx);
         let h = hash_key_with_file_hash(self.file_hash, block_idx);
         let cache = global_cache();
@@ -433,7 +508,7 @@ impl BlockFile {
             }
         }
 
-        self.with_block_miss(block_off, expected, key, h, cache, shard_mutex, f)
+        self.with_block_miss(file, block_off, expected, key, h, cache, shard_mutex, f)
     }
 
     #[cold]
@@ -441,6 +516,7 @@ impl BlockFile {
     #[allow(clippy::too_many_arguments)]
     fn with_block_miss<R>(
         &self,
+        file: &File,
         block_off: u64,
         expected: usize,
         key: (u64, u64),
@@ -453,17 +529,23 @@ impl BlockFile {
         _cache.misses.fetch_add(1, AtomicOrdering::Relaxed);
 
         let mut buf = [0u8; BLOCK_SIZE];
-        read_exact_pos(&self.file, block_off, &mut buf[..expected])?;
+        read_exact_pos(file, block_off, &mut buf[..expected])?;
 
         let mut g = lock_shard(shard_mutex);
-        let slot = g.insert_or_evict(key, h, &buf, expected as u16);
-        let valid = g.valid_len[slot] as usize;
-        if valid != expected {
-            return Err(BlockError::Io);
+        if let Some(slot) = g.insert_or_evict(key, h, &buf, expected as u16) {
+            let valid = g.valid_len[slot] as usize;
+            if valid != expected {
+                return Err(BlockError::Io);
+            }
+            let slab = g.data.as_deref().ok_or(BlockError::Io)?;
+            let start = slot * BLOCK_SIZE;
+            Ok(f(&slab[start..start + valid]))
+        } else {
+            // Shard allocation failed (e.g. ENOMEM): serve the already-read block directly without
+            // panicking or poisoning cache state; subsequent misses will retry shard allocation.
+            drop(g);
+            Ok(f(&buf[..expected]))
         }
-        let slab = g.data.as_deref().ok_or(BlockError::Io)?;
-        let start = slot * BLOCK_SIZE;
-        Ok(f(&slab[start..start + valid]))
     }
 
     /// Reads `dst.len()` bytes starting at `off`, failing closed on overflow, out-of-bounds (including
@@ -784,15 +866,1181 @@ impl BlockFile {
     /// heap-allocated 64 KiB buffer, computing SHA-256 without touching `BlockCache`.
     pub(crate) fn stream_sha256_hex(&self) -> Result<String, BlockError> {
         let mut hasher = crate::eval::Sha256::new();
+        if let Src::Map(m) = &self.src {
+            hasher.update(m);
+            return Ok(hasher.finish_hex());
+        }
         let mut buf = vec![0u8; 65_536];
         let mut off = 0usize;
         while off < self.len {
             let take = (self.len - off).min(buf.len());
-            read_exact_pos(&self.file, off as u64, &mut buf[..take])?;
+            self.try_read_direct_exact_at(off, &mut buf[..take])?;
             hasher.update(&buf[..take]);
             off += take;
         }
         Ok(hasher.finish_hex())
+    }
+}
+
+/// Copies of whole 4 KiB blocks kept by one scan or one job (PERKEY-LOOKUP-1 §1.2), so a scan that reads many small values from a few
+/// blocks asks the shared cache once per block instead of once per value. Filled only through `try_read_exact_at` (a copy-out; no block
+/// borrowed outside this module, `with_block` stays private), any block in any slot (a handful of slots, searched in turn: a few sequential
+/// runs read side by side never evict each other), the slot filled longest ago replaced first, dropped with its owner: the bytes are the
+/// cache's bytes, so a read here returns exactly what `BlockFile::read_exact_at` returns, and fails closed the same way.
+pub(crate) struct LocalBlocks {
+    /// (file id, block index) of each slot; `u64::MAX` file id: empty.
+    tags: Vec<(u64, u64)>,
+    data: Vec<u8>,
+    /// The slot the next miss fills.
+    next: usize,
+    /// The slot of the last hit or fill, tried first.
+    last: usize,
+}
+
+impl LocalBlocks {
+    /// `slots` blocks of 4 KiB each, allocated together on the first fill.
+    pub(crate) fn new(slots: usize) -> LocalBlocks {
+        assert!(slots > 0);
+        LocalBlocks { tags: vec![(u64::MAX, 0); slots], data: Vec::new(), next: 0, last: 0 }
+    }
+
+    /// `BlockFile::read_exact_at` through the copies: same bounds, same panic.
+    pub(crate) fn read_exact_at(&mut self, f: &BlockFile, off: usize, dst: &mut [u8]) {
+        let end = off.checked_add(dst.len()).unwrap_or_else(|| panic!("{IO_PANIC_MSG}"));
+        if end > f.len {
+            panic!("{IO_PANIC_MSG}");
+        }
+        // Speed first: the mapping is already the whole file; a local copy of a block would only add a copy.
+        if let Some(m) = f.mapped_slice() {
+            dst.copy_from_slice(&m[off..end]);
+            return;
+        }
+        let mut pos = off;
+        let mut written = 0usize;
+        while written < dst.len() {
+            let blk = (pos >> BLOCK_SHIFT) as u64;
+            let in_blk = pos & (BLOCK_SIZE - 1);
+            let take = (BLOCK_SIZE - in_blk).min(dst.len() - written);
+            let s = self.slot(f, blk);
+            dst[written..written + take].copy_from_slice(&self.data[s * BLOCK_SIZE + in_blk..s * BLOCK_SIZE + in_blk + take]);
+            pos += take;
+            written += take;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_array<const N: usize>(&mut self, f: &BlockFile, off: usize) -> [u8; N] {
+        let mut b = [0u8; N];
+        self.read_exact_at(f, off, &mut b);
+        b
+    }
+
+    #[inline]
+    pub(crate) fn read_u32_le(&mut self, f: &BlockFile, off: usize) -> u32 {
+        u32::from_le_bytes(self.read_array::<4>(f, off))
+    }
+
+    /// The slot holding block `blk` of `f`, filled from the shared cache on a miss (one cache lookup).
+    #[inline]
+    fn slot(&mut self, f: &BlockFile, blk: u64) -> usize {
+        let tag = (f.file_id, blk);
+        if self.tags[self.last] == tag {
+            return self.last;
+        }
+        if let Some(s) = self.tags.iter().position(|&t| t == tag) {
+            self.last = s;
+            return s;
+        }
+        let n = self.tags.len();
+        if self.data.is_empty() {
+            self.data = vec![0u8; n * BLOCK_SIZE];
+        }
+        let s = self.next;
+        self.next = (s + 1) % n;
+        self.tags[s] = (u64::MAX, 0);
+        let block_off = blk as usize * BLOCK_SIZE;
+        let valid = (f.len - block_off).min(BLOCK_SIZE);
+        if f.try_read_exact_at(block_off, &mut self.data[s * BLOCK_SIZE..s * BLOCK_SIZE + valid]).is_err() {
+            panic!("{IO_PANIC_MSG}");
+        }
+        self.tags[s] = tag;
+        self.last = s;
+        s
+    }
+}
+
+/// Helper for computing the sub-range of fixed-width fence entries strictly inside `(sub_lo, sub_hi)`.
+/// Returns `None` when the entire `[sub_lo, sub_hi)` fits in a single record-start page (`p_lo == p_hi`),
+/// or `Some((g_lo, g_end))` where every fence `g` in `g_lo..g_end` satisfies `sub_lo < page_start_idx[g] < sub_hi`.
+#[inline]
+fn fixed_fence_window(
+    base_off: usize,
+    elem_size: usize,
+    first_page: u64,
+    fence_len: usize,
+    sub_lo: usize,
+    sub_hi: usize,
+) -> Option<(usize, usize)> {
+    debug_assert!(sub_lo < sub_hi);
+    let lo_byte = base_off + sub_lo * elem_size;
+    let last_start = base_off + (sub_hi - 1) * elem_size;
+    let p_lo = (lo_byte as u64) >> BLOCK_SHIFT;
+    let p_hi = (last_start as u64) >> BLOCK_SHIFT;
+    if p_lo == p_hi || fence_len == 0 {
+        return None;
+    }
+    let g_lo = (p_lo.saturating_sub(first_page) as usize).saturating_add(1);
+    let g_end = (p_hi.saturating_sub(first_page) as usize)
+        .saturating_add(1)
+        .min(fence_len);
+    (g_lo < g_end).then_some((g_lo, g_end))
+}
+
+/// Every-4-KiB-page fence index over sorted little-endian `u32` records (4 B, or wider records keyed by leading `u32` such as 12 B `SEC_C`).
+/// Invariants: arbitrary `base_off` and `elem_size` (no alignment assumption); `page_start_idx[g]` is the first record `i` with
+/// `base_off + i * elem_size >= ((first_page + g) << 12)`; `g == 0` is always index `0`.
+pub(crate) struct FenceU32 {
+    base_off: usize,
+    count: usize,
+    elem_size: usize,
+    first_page: u64,
+    page_start_idx: Box<[u32]>,
+    page_start_key: Box<[u32]>,
+}
+
+pub(crate) struct FenceU32Builder {
+    base_off: usize,
+    elem_size: usize,
+    first_page: u64,
+    page_start_idx: Vec<u32>,
+    page_start_key: Vec<u32>,
+    valid: bool,
+}
+
+impl FenceU32Builder {
+    pub(crate) fn new(base_off: usize, elem_size: usize) -> Self {
+        Self {
+            base_off,
+            elem_size,
+            first_page: (base_off as u64) >> BLOCK_SHIFT,
+            page_start_idx: Vec::new(),
+            page_start_key: Vec::new(),
+            valid: elem_size >= 4 && elem_size <= BLOCK_SIZE,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, i: usize, key: u32) {
+        if !self.valid {
+            return;
+        }
+        let Some(off) = i.checked_mul(self.elem_size).and_then(|d| self.base_off.checked_add(d)) else {
+            self.valid = false;
+            return;
+        };
+        let page = (off as u64) >> BLOCK_SHIFT;
+        let g = (page - self.first_page) as usize;
+        if g >= self.page_start_idx.len() {
+            if g != self.page_start_idx.len() {
+                self.valid = false;
+                return;
+            }
+            let Ok(idx) = u32::try_from(i) else {
+                self.valid = false;
+                return;
+            };
+            self.page_start_idx.push(idx);
+            self.page_start_key.push(key);
+        }
+    }
+
+    pub(crate) fn finish(self, count: usize) -> Option<FenceU32> {
+        if !self.valid {
+            return None;
+        }
+        let bytes = count.checked_mul(self.elem_size)?;
+        self.base_off.checked_add(bytes)?;
+        Some(FenceU32 {
+            base_off: self.base_off,
+            count,
+            elem_size: self.elem_size,
+            first_page: self.first_page,
+            page_start_idx: self.page_start_idx.into_boxed_slice(),
+            page_start_key: self.page_start_key.into_boxed_slice(),
+        })
+    }
+}
+
+impl FenceU32 {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.page_start_idx.len() * 4 + self.page_start_key.len() * 4
+    }
+
+    /// Searches `[0, count)` on a `BlockFile` with 4-byte `u32` elements.
+    #[inline]
+    pub(crate) fn search(&self, bf: &BlockFile, target: u32) -> Result<usize, usize> {
+        self.search_subrange(bf, 0, self.count, target)
+    }
+
+    /// Searches `[sub_lo, sub_hi)` returning `Ok(rel)` / `Err(rel)` relative to `sub_lo`.
+    /// Equivalent to `bf.binary_search_u32_le(base_off + sub_lo * 4, sub_hi - sub_lo, target)`.
+    #[inline]
+    pub(crate) fn search_subrange(&self, bf: &BlockFile, sub_lo: usize, sub_hi: usize, target: u32) -> Result<usize, usize> {
+        debug_assert_eq!(self.elem_size, 4);
+        if sub_lo > sub_hi || sub_hi > self.count {
+            panic!("{IO_PANIC_MSG}");
+        }
+        bf.check_table_range(self.base_off, self.count, 4);
+        if sub_lo == sub_hi {
+            return Err(0);
+        }
+        let Some((g_lo, g_end)) = fixed_fence_window(self.base_off, 4, self.first_page, self.page_start_idx.len(), sub_lo, sub_hi) else {
+            return bf.binary_search_u32_le(self.base_off + sub_lo * 4, sub_hi - sub_lo, target);
+        };
+        debug_assert!(self.page_start_idx[g_lo] as usize > sub_lo && (self.page_start_idx[g_end - 1] as usize) < sub_hi);
+        let rel = self.page_start_key[g_lo..g_end].partition_point(|&k| k < target);
+        let g = g_lo + rel;
+        if g < g_end && self.page_start_key[g] == target {
+            return Ok(self.page_start_idx[g] as usize - sub_lo);
+        }
+        let lo = if rel == 0 { sub_lo } else { self.page_start_idx[g - 1] as usize + 1 }.max(sub_lo);
+        let hi = if g == g_end { sub_hi } else { self.page_start_idx[g] as usize }.min(sub_hi);
+        if lo >= hi {
+            return Err(lo - sub_lo);
+        }
+        match bf.binary_search_u32_le(self.base_off + lo * 4, hi - lo, target) {
+            Ok(i) => Ok(lo - sub_lo + i),
+            Err(i) => Err(lo - sub_lo + i),
+        }
+    }
+
+    /// Narrows a search over `[0, count)` for wider records (e.g. 12 B `SEC_C`) keyed by leading `u32`.
+    /// Returns `Ok(idx)` on an exact fence hit (0 locks), or `Err((lo, hi))` covering at most one record-start page.
+    #[inline]
+    pub(crate) fn narrow(&self, target: u32) -> Result<usize, (usize, usize)> {
+        if self.count == 0 {
+            return Err((0, 0));
+        }
+        let Some((g_lo, g_end)) = fixed_fence_window(self.base_off, self.elem_size, self.first_page, self.page_start_idx.len(), 0, self.count) else {
+            return Err((0, self.count));
+        };
+        let rel = self.page_start_key[g_lo..g_end].partition_point(|&k| k < target);
+        let g = g_lo + rel;
+        if g < g_end && self.page_start_key[g] == target {
+            return Ok(self.page_start_idx[g] as usize);
+        }
+        let lo = if rel == 0 { 0 } else { self.page_start_idx[g - 1] as usize + 1 };
+        let hi = if g == g_end { self.count } else { self.page_start_idx[g] as usize };
+        Err((lo, hi))
+    }
+}
+
+/// Every-4-KiB-page fence index over sorted little-endian `u64` records (8 B).
+pub(crate) struct FenceU64 {
+    base_off: usize,
+    count: usize,
+    first_page: u64,
+    page_start_idx: Box<[u32]>,
+    page_start_key: Box<[u64]>,
+}
+
+pub(crate) struct FenceU64Builder {
+    base_off: usize,
+    first_page: u64,
+    page_start_idx: Vec<u32>,
+    page_start_key: Vec<u64>,
+    valid: bool,
+}
+
+impl FenceU64Builder {
+    pub(crate) fn new(base_off: usize) -> Self {
+        Self {
+            base_off,
+            first_page: (base_off as u64) >> BLOCK_SHIFT,
+            page_start_idx: Vec::new(),
+            page_start_key: Vec::new(),
+            valid: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, i: usize, key: u64) {
+        if !self.valid {
+            return;
+        }
+        let Some(off) = i.checked_mul(8).and_then(|d| self.base_off.checked_add(d)) else {
+            self.valid = false;
+            return;
+        };
+        let page = (off as u64) >> BLOCK_SHIFT;
+        let g = (page - self.first_page) as usize;
+        if g >= self.page_start_idx.len() {
+            if g != self.page_start_idx.len() {
+                self.valid = false;
+                return;
+            }
+            let Ok(idx) = u32::try_from(i) else {
+                self.valid = false;
+                return;
+            };
+            self.page_start_idx.push(idx);
+            self.page_start_key.push(key);
+        }
+    }
+
+    pub(crate) fn finish(self, count: usize) -> Option<FenceU64> {
+        if !self.valid {
+            return None;
+        }
+        let bytes = count.checked_mul(8)?;
+        self.base_off.checked_add(bytes)?;
+        Some(FenceU64 {
+            base_off: self.base_off,
+            count,
+            first_page: self.first_page,
+            page_start_idx: self.page_start_idx.into_boxed_slice(),
+            page_start_key: self.page_start_key.into_boxed_slice(),
+        })
+    }
+}
+
+impl FenceU64 {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.page_start_idx.len() * 4 + self.page_start_key.len() * 8
+    }
+
+    #[inline]
+    pub(crate) fn search(&self, bf: &BlockFile, target: u64) -> Result<usize, usize> {
+        self.search_subrange(bf, 0, self.count, target)
+    }
+
+    #[inline]
+    pub(crate) fn search_subrange(&self, bf: &BlockFile, sub_lo: usize, sub_hi: usize, target: u64) -> Result<usize, usize> {
+        if sub_lo > sub_hi || sub_hi > self.count {
+            panic!("{IO_PANIC_MSG}");
+        }
+        bf.check_table_range(self.base_off, self.count, 8);
+        if sub_lo == sub_hi {
+            return Err(0);
+        }
+        let Some((g_lo, g_end)) = fixed_fence_window(self.base_off, 8, self.first_page, self.page_start_idx.len(), sub_lo, sub_hi) else {
+            return bf.binary_search_u64_le(self.base_off + sub_lo * 8, sub_hi - sub_lo, target);
+        };
+        debug_assert!(self.page_start_idx[g_lo] as usize > sub_lo && (self.page_start_idx[g_end - 1] as usize) < sub_hi);
+        let rel = self.page_start_key[g_lo..g_end].partition_point(|&k| k < target);
+        let g = g_lo + rel;
+        if g < g_end && self.page_start_key[g] == target {
+            return Ok(self.page_start_idx[g] as usize - sub_lo);
+        }
+        let lo = if rel == 0 { sub_lo } else { self.page_start_idx[g - 1] as usize + 1 }.max(sub_lo);
+        let hi = if g == g_end { sub_hi } else { self.page_start_idx[g] as usize }.min(sub_hi);
+        if lo >= hi {
+            return Err(lo - sub_lo);
+        }
+        match bf.binary_search_u64_le(self.base_off + lo * 8, hi - lo, target) {
+            Ok(i) => Ok(lo - sub_lo + i),
+            Err(i) => Err(lo - sub_lo + i),
+        }
+    }
+}
+
+/// Every-4-KiB-page fence index over sorted little-endian 24-bit unsigned integers (3 B, frequently straddling 4 KiB pages).
+pub(crate) struct FenceU24 {
+    base_off: usize,
+    count: usize,
+    first_page: u64,
+    page_start_idx: Box<[u32]>,
+    page_start_key: Box<[u32]>,
+}
+
+pub(crate) struct FenceU24Builder {
+    base_off: usize,
+    first_page: u64,
+    page_start_idx: Vec<u32>,
+    page_start_key: Vec<u32>,
+    valid: bool,
+}
+
+impl FenceU24Builder {
+    pub(crate) fn new(base_off: usize) -> Self {
+        Self {
+            base_off,
+            first_page: (base_off as u64) >> BLOCK_SHIFT,
+            page_start_idx: Vec::new(),
+            page_start_key: Vec::new(),
+            valid: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, i: usize, key: u32) {
+        if !self.valid {
+            return;
+        }
+        let Some(off) = i.checked_mul(3).and_then(|d| self.base_off.checked_add(d)) else {
+            self.valid = false;
+            return;
+        };
+        let page = (off as u64) >> BLOCK_SHIFT;
+        let g = (page - self.first_page) as usize;
+        if g >= self.page_start_idx.len() {
+            if g != self.page_start_idx.len() {
+                self.valid = false;
+                return;
+            }
+            let Ok(idx) = u32::try_from(i) else {
+                self.valid = false;
+                return;
+            };
+            self.page_start_idx.push(idx);
+            self.page_start_key.push(key & 0x00FF_FFFF);
+        }
+    }
+
+    pub(crate) fn finish(self, count: usize) -> Option<FenceU24> {
+        if !self.valid {
+            return None;
+        }
+        let bytes = count.checked_mul(3)?;
+        self.base_off.checked_add(bytes)?;
+        Some(FenceU24 {
+            base_off: self.base_off,
+            count,
+            first_page: self.first_page,
+            page_start_idx: self.page_start_idx.into_boxed_slice(),
+            page_start_key: self.page_start_key.into_boxed_slice(),
+        })
+    }
+}
+
+impl FenceU24 {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.page_start_idx.len() * 4 + self.page_start_key.len() * 4
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn search(&self, bf: &BlockFile, target: u32) -> Result<usize, usize> {
+        self.search_subrange(bf, 0, self.count, target)
+    }
+
+    #[inline]
+    pub(crate) fn search_subrange(&self, bf: &BlockFile, sub_lo: usize, sub_hi: usize, target: u32) -> Result<usize, usize> {
+        if sub_lo > sub_hi || sub_hi > self.count {
+            panic!("{IO_PANIC_MSG}");
+        }
+        bf.check_table_range(self.base_off, self.count, 3);
+        if sub_lo == sub_hi {
+            return Err(0);
+        }
+        let Some((g_lo, g_end)) = fixed_fence_window(self.base_off, 3, self.first_page, self.page_start_idx.len(), sub_lo, sub_hi) else {
+            return bf.binary_search_u24_le(self.base_off + sub_lo * 3, sub_hi - sub_lo, target);
+        };
+        debug_assert!(self.page_start_idx[g_lo] as usize > sub_lo && (self.page_start_idx[g_end - 1] as usize) < sub_hi);
+        let rel = self.page_start_key[g_lo..g_end].partition_point(|&k| k < target);
+        let g = g_lo + rel;
+        if g < g_end && self.page_start_key[g] == target {
+            return Ok(self.page_start_idx[g] as usize - sub_lo);
+        }
+        let lo = if rel == 0 { sub_lo } else { self.page_start_idx[g - 1] as usize + 1 }.max(sub_lo);
+        let hi = if g == g_end { sub_hi } else { self.page_start_idx[g] as usize }.min(sub_hi);
+        if lo >= hi {
+            return Err(lo - sub_lo);
+        }
+        match bf.binary_search_u24_le(self.base_off + lo * 3, hi - lo, target) {
+            Ok(i) => Ok(lo - sub_lo + i),
+            Err(i) => Err(lo - sub_lo + i),
+        }
+    }
+}
+
+/// Every-4-KiB-page fence index over packed little-endian `u32` entries (`low24 | (high8 << 24)`), sorted by `low24`.
+pub(crate) struct FenceU32Low24 {
+    base_off: usize,
+    count: usize,
+    first_page: u64,
+    page_start_idx: Box<[u32]>,
+    page_start_key: Box<[u32]>,
+    page_start_hi8: Box<[u8]>,
+}
+
+pub(crate) struct FenceU32Low24Builder {
+    base_off: usize,
+    first_page: u64,
+    page_start_idx: Vec<u32>,
+    page_start_key: Vec<u32>,
+    page_start_hi8: Vec<u8>,
+    valid: bool,
+}
+
+impl FenceU32Low24Builder {
+    pub(crate) fn new(base_off: usize) -> Self {
+        Self {
+            base_off,
+            first_page: (base_off as u64) >> BLOCK_SHIFT,
+            page_start_idx: Vec::new(),
+            page_start_key: Vec::new(),
+            page_start_hi8: Vec::new(),
+            valid: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, i: usize, packed: u32) {
+        if !self.valid {
+            return;
+        }
+        let Some(off) = i.checked_mul(4).and_then(|d| self.base_off.checked_add(d)) else {
+            self.valid = false;
+            return;
+        };
+        let page = (off as u64) >> BLOCK_SHIFT;
+        let g = (page - self.first_page) as usize;
+        if g >= self.page_start_idx.len() {
+            if g != self.page_start_idx.len() {
+                self.valid = false;
+                return;
+            }
+            let Ok(idx) = u32::try_from(i) else {
+                self.valid = false;
+                return;
+            };
+            self.page_start_idx.push(idx);
+            self.page_start_key.push(packed & 0x00FF_FFFF);
+            self.page_start_hi8.push((packed >> 24) as u8);
+        }
+    }
+
+    pub(crate) fn finish(self, count: usize) -> Option<FenceU32Low24> {
+        if !self.valid {
+            return None;
+        }
+        let bytes = count.checked_mul(4)?;
+        self.base_off.checked_add(bytes)?;
+        Some(FenceU32Low24 {
+            base_off: self.base_off,
+            count,
+            first_page: self.first_page,
+            page_start_idx: self.page_start_idx.into_boxed_slice(),
+            page_start_key: self.page_start_key.into_boxed_slice(),
+            page_start_hi8: self.page_start_hi8.into_boxed_slice(),
+        })
+    }
+}
+
+impl FenceU32Low24 {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.page_start_idx.len() * 4 + self.page_start_key.len() * 4 + self.page_start_hi8.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn search(&self, bf: &BlockFile, target: u32) -> Result<(usize, u8), usize> {
+        self.search_subrange(bf, 0, self.count, target)
+    }
+
+    #[inline]
+    pub(crate) fn search_subrange(&self, bf: &BlockFile, sub_lo: usize, sub_hi: usize, target: u32) -> Result<(usize, u8), usize> {
+        if sub_lo > sub_hi || sub_hi > self.count {
+            panic!("{IO_PANIC_MSG}");
+        }
+        bf.check_table_range(self.base_off, self.count, 4);
+        if sub_lo == sub_hi {
+            return Err(0);
+        }
+        let Some((g_lo, g_end)) = fixed_fence_window(self.base_off, 4, self.first_page, self.page_start_idx.len(), sub_lo, sub_hi) else {
+            return bf.binary_search_u32_low24_le(self.base_off + sub_lo * 4, sub_hi - sub_lo, target);
+        };
+        debug_assert!(self.page_start_idx[g_lo] as usize > sub_lo && (self.page_start_idx[g_end - 1] as usize) < sub_hi);
+        let rel = self.page_start_key[g_lo..g_end].partition_point(|&k| k < target);
+        let g = g_lo + rel;
+        if g < g_end && self.page_start_key[g] == target {
+            return Ok((self.page_start_idx[g] as usize - sub_lo, self.page_start_hi8[g]));
+        }
+        let lo = if rel == 0 { sub_lo } else { self.page_start_idx[g - 1] as usize + 1 }.max(sub_lo);
+        let hi = if g == g_end { sub_hi } else { self.page_start_idx[g] as usize }.min(sub_hi);
+        if lo >= hi {
+            return Err(lo - sub_lo);
+        }
+        match bf.binary_search_u32_low24_le(self.base_off + lo * 4, hi - lo, target) {
+            Ok((i, hi8)) => Ok((lo - sub_lo + i, hi8)),
+            Err(i) => Err(lo - sub_lo + i),
+        }
+    }
+}
+
+/// Sparse every-4-KiB-page fence index over variable-length UTF-8 byte keys (`Lm` vocab `[2, V)` and `digits` 5 string tables).
+/// Stores only pages that actually contain at least one record start, naturally handling >4 KiB records that span empty pages.
+/// `key_arena` keeps fence keys resident in RAM so the fence bisection acquires 0 `BlockCache` locks.
+pub(crate) struct FenceBytes {
+    base_off: usize,
+    elem_size: usize,
+    page_start_idx: Box<[u32]>,
+    page_idx: Box<[u32]>,
+    key_arena: Box<[u8]>,
+    key_off: Box<[u32]>,
+}
+
+pub(crate) struct FenceBytesBuilder {
+    base_off: usize,
+    elem_size: usize,
+    page_start_idx: Vec<u32>,
+    page_idx: Vec<u32>,
+    key_arena: Vec<u8>,
+    key_off: Vec<u32>,
+    valid: bool,
+}
+
+impl FenceBytesBuilder {
+    pub(crate) fn new(base_off: usize, elem_size: usize) -> Self {
+        Self {
+            base_off,
+            elem_size,
+            page_start_idx: Vec::new(),
+            page_idx: Vec::new(),
+            key_arena: Vec::new(),
+            key_off: vec![0],
+            valid: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, i: usize, start_byte: usize, key: &[u8]) {
+        if !self.valid {
+            return;
+        }
+        let Ok(page) = u32::try_from((start_byte as u64) >> BLOCK_SHIFT) else {
+            self.valid = false;
+            return;
+        };
+        if self.page_idx.last().copied() == Some(page) {
+            return;
+        }
+        let Ok(idx) = u32::try_from(i) else {
+            self.valid = false;
+            return;
+        };
+        let Some(new_end) = self.key_arena.len().checked_add(key.len()).and_then(|e| u32::try_from(e).ok()) else {
+            self.valid = false;
+            return;
+        };
+        self.page_start_idx.push(idx);
+        self.page_idx.push(page);
+        self.key_arena.extend_from_slice(key);
+        self.key_off.push(new_end);
+    }
+
+    pub(crate) fn finish(self) -> Option<FenceBytes> {
+        if !self.valid {
+            return None;
+        }
+        Some(FenceBytes {
+            base_off: self.base_off,
+            elem_size: self.elem_size,
+            page_start_idx: self.page_start_idx.into_boxed_slice(),
+            page_idx: self.page_idx.into_boxed_slice(),
+            key_arena: self.key_arena.into_boxed_slice(),
+            key_off: self.key_off.into_boxed_slice(),
+        })
+    }
+}
+
+impl FenceBytes {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.page_start_idx.len() * 4 + self.page_idx.len() * 4 + self.key_arena.len() + self.key_off.len() * 4
+    }
+
+    #[inline]
+    fn key(&self, g: usize) -> &[u8] {
+        let s = self.key_off[g] as usize;
+        let e = self.key_off[g + 1] as usize;
+        &self.key_arena[s..e]
+    }
+
+    /// Searches fence keys in `[g_lo, g_end)` for `target`, returning `Ok(idx)` on an exact hit or
+    /// `Err((lo, hi, page))` where `page` is the file 4 KiB page of `page_start_idx[g - 1]` (if any).
+    #[inline]
+    fn narrow_slice(&self, g_lo: usize, g_end: usize, clamp_lo: usize, clamp_hi: usize, target: &[u8]) -> Result<usize, (usize, usize, Option<u32>)> {
+        if g_lo >= g_end {
+            return Err((clamp_lo, clamp_hi, None));
+        }
+        let mut lo_g = g_lo;
+        let mut hi_g = g_end;
+        while lo_g < hi_g {
+            let mid = lo_g + (hi_g - lo_g) / 2;
+            match self.key(mid).cmp(target) {
+                Ordering::Less => lo_g = mid + 1,
+                Ordering::Greater => hi_g = mid,
+                Ordering::Equal => return Ok(self.page_start_idx[mid] as usize),
+            }
+        }
+        let lo = if lo_g == g_lo { clamp_lo } else { self.page_start_idx[lo_g - 1] as usize + 1 }.max(clamp_lo);
+        let hi = if lo_g == g_end { clamp_hi } else { self.page_start_idx[lo_g] as usize }.min(clamp_hi);
+        let page = if lo_g > g_lo { Some(self.page_idx[lo_g - 1]) } else { None };
+        Err((lo, hi, page))
+    }
+
+    /// Whole-table narrowing over `[full_lo, full_hi)` (e.g. `Lm::word_id` `[2, V)` or `digits` `SEC_D/W/Q/P_OUTER`).
+    /// For single-page tables (`page_start_idx.len() == 1`), skips the fence hit check so callers read the
+    /// backing page directly (consistent with `fixed_fence_window` and fail-closed on external truncation).
+    #[inline]
+    pub(crate) fn narrow(&self, full_lo: usize, full_hi: usize, target: &[u8]) -> Result<usize, (usize, usize, Option<u32>)> {
+        if full_lo >= full_hi || self.page_start_idx.is_empty() {
+            return Err((full_lo, full_hi, None));
+        }
+        if self.page_start_idx.len() == 1 {
+            return Err((full_lo, full_hi, Some(self.page_idx[0])));
+        }
+        self.narrow_slice(0, self.page_start_idx.len(), full_lo, full_hi, target)
+    }
+
+    /// Sub-range narrowing for segmented indirect string tables (`SEC_P_INNER`, Invariant 3 & 6).
+    /// Always uses record-table page boundaries (`base_off + i * elem_size`), never arena offsets.
+    /// Returns `Ok(idx)` on an exact hit (0 locks), or `Err((lo, hi))` so the caller performs unlocked bisection (SEC-BC-02).
+    #[inline]
+    pub(crate) fn narrow_subrange(&self, sub_lo: usize, sub_hi: usize, target: &[u8]) -> Result<usize, (usize, usize)> {
+        if sub_lo >= sub_hi || self.page_start_idx.is_empty() || self.elem_size == 0 {
+            return Err((sub_lo, sub_hi));
+        }
+        let lo_byte = self.base_off + sub_lo * self.elem_size;
+        let last_start = self.base_off + (sub_hi - 1) * self.elem_size;
+        let p_lo = (lo_byte as u64) >> BLOCK_SHIFT;
+        let p_hi = (last_start as u64) >> BLOCK_SHIFT;
+        if p_lo == p_hi {
+            return Err((sub_lo, sub_hi));
+        }
+        let first_page = self.page_idx[0] as u64;
+        let g_lo = (p_lo.saturating_sub(first_page) as usize).saturating_add(1);
+        let g_end = (p_hi.saturating_sub(first_page) as usize)
+            .saturating_add(1)
+            .min(self.page_start_idx.len());
+        if g_lo >= g_end {
+            return Err((sub_lo, sub_hi));
+        }
+        // Validate strict containment in case of sparse pages.
+        let mut s_lo = g_lo;
+        while s_lo < g_end && self.page_start_idx[s_lo] as usize <= sub_lo {
+            s_lo += 1;
+        }
+        let mut s_end = g_end;
+        while s_end > s_lo && self.page_start_idx[s_end - 1] as usize >= sub_hi {
+            s_end -= 1;
+        }
+        match self.narrow_slice(s_lo, s_end, sub_lo, sub_hi, target) {
+            Ok(idx) => Ok(idx),
+            Err((lo, hi, _)) => Err((lo, hi)),
+        }
+    }
+}
+
+/// Every-4-KiB-page fence index over variable-length `[u32]` code-point keys (`predidx` `Prefixes`).
+/// Keeps fence keys resident in RAM so the fence bisection acquires 0 `BlockCache` locks.
+pub(crate) struct FenceU32Slice {
+    base_off: usize,
+    count: usize,
+    elem_size: usize,
+    first_page: u64,
+    page_start_idx: Box<[u32]>,
+    key_arena: Box<[u32]>,
+    key_off: Box<[u32]>,
+}
+
+pub(crate) struct FenceU32SliceBuilder {
+    base_off: usize,
+    elem_size: usize,
+    first_page: u64,
+    page_start_idx: Vec<u32>,
+    key_arena: Vec<u32>,
+    key_off: Vec<u32>,
+    valid: bool,
+}
+
+impl FenceU32SliceBuilder {
+    pub(crate) fn new(base_off: usize, elem_size: usize) -> Self {
+        Self {
+            base_off,
+            elem_size,
+            first_page: (base_off as u64) >> BLOCK_SHIFT,
+            page_start_idx: Vec::new(),
+            key_arena: Vec::new(),
+            key_off: vec![0],
+            valid: elem_size > 0 && elem_size <= BLOCK_SIZE,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, i: usize, key: impl Iterator<Item = u32>) {
+        if !self.valid {
+            return;
+        }
+        let Some(off) = i.checked_mul(self.elem_size).and_then(|d| self.base_off.checked_add(d)) else {
+            self.valid = false;
+            return;
+        };
+        let page = (off as u64) >> BLOCK_SHIFT;
+        let g = (page - self.first_page) as usize;
+        if g >= self.page_start_idx.len() {
+            if g != self.page_start_idx.len() {
+                self.valid = false;
+                return;
+            }
+            let Ok(idx) = u32::try_from(i) else {
+                self.valid = false;
+                return;
+            };
+            self.page_start_idx.push(idx);
+            self.key_arena.extend(key);
+            let Ok(end) = u32::try_from(self.key_arena.len()) else {
+                self.valid = false;
+                return;
+            };
+            self.key_off.push(end);
+        }
+    }
+
+    pub(crate) fn finish(self, count: usize) -> Option<FenceU32Slice> {
+        if !self.valid {
+            return None;
+        }
+        let bytes = count.checked_mul(self.elem_size)?;
+        self.base_off.checked_add(bytes)?;
+        Some(FenceU32Slice {
+            base_off: self.base_off,
+            count,
+            elem_size: self.elem_size,
+            first_page: self.first_page,
+            page_start_idx: self.page_start_idx.into_boxed_slice(),
+            key_arena: self.key_arena.into_boxed_slice(),
+            key_off: self.key_off.into_boxed_slice(),
+        })
+    }
+}
+
+impl FenceU32Slice {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.page_start_idx.len() * 4 + self.key_arena.len() * 4 + self.key_off.len() * 4
+    }
+
+    #[inline]
+    fn key(&self, g: usize) -> &[u32] {
+        let s = self.key_off[g] as usize;
+        let e = self.key_off[g + 1] as usize;
+        &self.key_arena[s..e]
+    }
+
+    /// Searches fence keys over `[0, count)` in RAM (0 locks).
+    /// Returns `Ok(idx)` on exact hit or `Err((lo, hi))` covering at most one record-start page.
+    #[inline]
+    pub(crate) fn narrow(&self, target: &[u32]) -> Result<usize, (usize, usize)> {
+        if self.count == 0 {
+            return Err((0, 0));
+        }
+        let Some((g_lo, g_end)) = fixed_fence_window(self.base_off, self.elem_size, self.first_page, self.page_start_idx.len(), 0, self.count) else {
+            return Err((0, self.count));
+        };
+        let mut lo_g = g_lo;
+        let mut hi_g = g_end;
+        while lo_g < hi_g {
+            let mid = lo_g + (hi_g - lo_g) / 2;
+            match self.key(mid).cmp(target) {
+                Ordering::Less => lo_g = mid + 1,
+                Ordering::Greater => hi_g = mid,
+                Ordering::Equal => return Ok(self.page_start_idx[mid] as usize),
+            }
+        }
+        let lo = if lo_g == g_lo { 0 } else { self.page_start_idx[lo_g - 1] as usize + 1 };
+        let hi = if lo_g == g_end { self.count } else { self.page_start_idx[lo_g] as usize };
+        Err((lo, hi))
+    }
+}
+
+/// Result of in-block vocab bisection (`BlockFile::search_vocab_with_voff_block`).
+pub(crate) enum VocabSearchStep {
+    Found(usize),
+    NotFound,
+    /// `mid` crossed out of `vbuf`; caller must release the `voff` lock and compare `[start, end)` unlocked.
+    Straddle { mid: usize, start: usize, end: usize },
+}
+
+impl BlockFile {
+    /// Bisects `[lo, hi)` using a single `with_block` lock on the `voff` page containing `lo..=hi`,
+    /// comparing in-page words straight out of the unlocked stack buffer `vbuf` (SEC-BC-02: nesting <= 1).
+    /// Returns `None` if `voff[lo..=hi]` spans more than one 4 KiB block (caller handles multi-page `voff`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_vocab_with_voff_block(
+        &self,
+        voff_off: usize,
+        raw_len: usize,
+        mut lo: usize,
+        mut hi: usize,
+        vbuf: &[u8],
+        page_start: usize,
+        voff_add: usize,
+        start_prefix: usize,
+        target: &[u8],
+    ) -> Option<(VocabSearchStep, usize, usize)> {
+        if lo >= hi {
+            return Some((VocabSearchStep::NotFound, lo, hi));
+        }
+        let first_byte = voff_off.checked_add(lo.checked_mul(4)?)?;
+        let last_end = voff_off.checked_add(hi.checked_add(1)?.checked_mul(4)?)?.checked_sub(1)?;
+        let blk = (first_byte as u64) >> BLOCK_SHIFT;
+        if blk != ((last_end as u64) >> BLOCK_SHIFT) {
+            return None;
+        }
+        let page_base = (blk as usize) << BLOCK_SHIFT;
+        let res = self.with_block(blk, |vblk| {
+            let mut step = VocabSearchStep::NotFound;
+            while lo < hi {
+                // Lower midpoint avoids probing the page-tail word `hi - 1` (the only entry that can
+                // straddle past `vbuf`) while searching non-straddling entries in `[lo, hi - 1)`.
+                let mid = lo + (hi - lo - 1) / 2;
+                let off_in_blk = (voff_off + mid * 4) - page_base;
+                if off_in_blk + 8 > vblk.len() {
+                    return Err(BlockError::Io);
+                }
+                let v0 = u32::from_le_bytes([vblk[off_in_blk], vblk[off_in_blk + 1], vblk[off_in_blk + 2], vblk[off_in_blk + 3]]) as usize;
+                let v1 = u32::from_le_bytes([vblk[off_in_blk + 4], vblk[off_in_blk + 5], vblk[off_in_blk + 6], vblk[off_in_blk + 7]]) as usize;
+                let Some(s) = voff_add.checked_add(v0).and_then(|x| x.checked_add(start_prefix)) else {
+                    return Err(BlockError::Io);
+                };
+                let Some(e) = voff_add.checked_add(v1) else {
+                    return Err(BlockError::Io);
+                };
+                if s > e || e > raw_len {
+                    return Err(BlockError::Io);
+                }
+                let page_end = page_start + vbuf.len();
+                if s >= page_start && e <= page_end {
+                    match vbuf[s - page_start..e - page_start].cmp(target) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => {
+                            step = VocabSearchStep::Found(mid);
+                            break;
+                        }
+                    }
+                } else if s >= page_start && s < page_end && e > page_end {
+                    let head = &vbuf[s - page_start..];
+                    let cmp_head = head.len().min(target.len());
+                    match head[..cmp_head].cmp(&target[..cmp_head]) {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal if target.len() <= head.len() => hi = mid,
+                        Ordering::Equal => {
+                            step = VocabSearchStep::Straddle { mid, start: s, end: e };
+                            break;
+                        }
+                    }
+                } else {
+                    step = VocabSearchStep::Straddle { mid, start: s, end: e };
+                    break;
+                }
+            }
+            Ok((step, lo, hi))
+        });
+        match res {
+            Ok(Ok(v)) => Some(v),
+            _ => panic!("{IO_PANIC_MSG}"),
+        }
+    }
+
+    /// Reads the `voff` entries `lo..=hi` when they span exactly two 4 KiB blocks and bisects `[lo, hi)`
+    /// in at most 2 sequential `with_block` locks (1 for `voff_p1` including boundary, 1 for `voff_p0`),
+    /// strictly satisfying SEC-BC-02 (nesting <= 1) and zero heap allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_vocab_with_voff_two_blocks(
+        &self,
+        voff_off: usize,
+        raw_len: usize,
+        lo: usize,
+        hi: usize,
+        vbuf: &[u8],
+        page_start: usize,
+        voff_add: usize,
+        start_prefix: usize,
+        target: &[u8],
+    ) -> Option<(VocabSearchStep, usize, usize)> {
+        if lo >= hi || (voff_off & 3) != 0 {
+            return None;
+        }
+        let first_byte = voff_off.checked_add(lo.checked_mul(4)?)?;
+        let last_end = voff_off.checked_add(hi.checked_add(1)?.checked_mul(4)?)?.checked_sub(1)?;
+        let p0 = (first_byte as u64) >> BLOCK_SHIFT;
+        let p1 = (last_end as u64) >> BLOCK_SHIFT;
+        if p1 != p0 + 1 {
+            return None;
+        }
+        // `split` is the first voff index starting on block `p1`. Because `voff_off % 4 == 0`,
+        // every `voff` entry lies completely within its own block.
+        let p1_byte = (p1 as usize) << BLOCK_SHIFT;
+        let split = (p1_byte - voff_off) / 4;
+        if split <= lo || split > hi {
+            return None;
+        }
+        let page_end = page_start + vbuf.len();
+
+        // Lock #1: read `voff[split]` from `p1`. If `split < hi`, test `word(split)` first:
+        // - `>` target => fall through to `p0` on `[lo, split)` using `v_split`.
+        // - `==` target => found `split`.
+        // - `<` target => bisect `[split + 1, hi)` entirely within `p1`.
+        let r1 = self.with_block(p1, |b1| {
+            if b1.len() < 4 {
+                return Err(BlockError::Io);
+            }
+            let v_split = u32::from_le_bytes([b1[0], b1[1], b1[2], b1[3]]) as usize;
+            if split == hi {
+                return Ok((v_split, None));
+            }
+            if b1.len() < 8 {
+                return Err(BlockError::Io);
+            }
+            let v_split_next = u32::from_le_bytes([b1[4], b1[5], b1[6], b1[7]]) as usize;
+            let Some(s0) = voff_add.checked_add(v_split).and_then(|x| x.checked_add(start_prefix)) else {
+                return Err(BlockError::Io);
+            };
+            let Some(e0) = voff_add.checked_add(v_split_next) else {
+                return Err(BlockError::Io);
+            };
+            if s0 > e0 || e0 > raw_len {
+                return Err(BlockError::Io);
+            }
+            if s0 >= page_start && e0 <= page_end {
+                match vbuf[s0 - page_start..e0 - page_start].cmp(target) {
+                    Ordering::Equal => return Ok((v_split, Some((VocabSearchStep::Found(split), split, split)))),
+                    Ordering::Greater => return Ok((v_split, None)),
+                    Ordering::Less => {}
+                }
+            } else if s0 >= page_start && s0 < page_end && e0 > page_end {
+                let head = &vbuf[s0 - page_start..];
+                let cmp_head = head.len().min(target.len());
+                match head[..cmp_head].cmp(&target[..cmp_head]) {
+                    Ordering::Greater => return Ok((v_split, None)),
+                    Ordering::Equal if target.len() <= head.len() => return Ok((v_split, None)),
+                    Ordering::Less => {}
+                    Ordering::Equal => {
+                        return Ok((v_split, Some((VocabSearchStep::Straddle { mid: split, start: s0, end: e0 }, lo, hi))));
+                    }
+                }
+            } else {
+                return Ok((v_split, Some((VocabSearchStep::Straddle { mid: split, start: s0, end: e0 }, lo, hi))));
+            }
+            let (mut l, mut h) = (split + 1, hi);
+            while l < h {
+                let mid = l + (h - l - 1) / 2;
+                let off_in = (voff_off + mid * 4) - p1_byte;
+                if off_in + 8 > b1.len() {
+                    return Err(BlockError::Io);
+                }
+                let v0 = u32::from_le_bytes([b1[off_in], b1[off_in + 1], b1[off_in + 2], b1[off_in + 3]]) as usize;
+                let v1 = u32::from_le_bytes([b1[off_in + 4], b1[off_in + 5], b1[off_in + 6], b1[off_in + 7]]) as usize;
+                let Some(s) = voff_add.checked_add(v0).and_then(|x| x.checked_add(start_prefix)) else {
+                    return Err(BlockError::Io);
+                };
+                let Some(e) = voff_add.checked_add(v1) else {
+                    return Err(BlockError::Io);
+                };
+                if s > e || e > raw_len {
+                    return Err(BlockError::Io);
+                }
+                if s >= page_start && e <= page_end {
+                    match vbuf[s - page_start..e - page_start].cmp(target) {
+                        Ordering::Less => l = mid + 1,
+                        Ordering::Greater => h = mid,
+                        Ordering::Equal => return Ok((v_split, Some((VocabSearchStep::Found(mid), mid, mid)))),
+                    }
+                } else if s >= page_start && s < page_end && e > page_end {
+                    let head = &vbuf[s - page_start..];
+                    let cmp_head = head.len().min(target.len());
+                    match head[..cmp_head].cmp(&target[..cmp_head]) {
+                        Ordering::Less => l = mid + 1,
+                        Ordering::Greater => h = mid,
+                        Ordering::Equal if target.len() <= head.len() => h = mid,
+                        Ordering::Equal => {
+                            return Ok((v_split, Some((VocabSearchStep::Straddle { mid, start: s, end: e }, l, h))));
+                        }
+                    }
+                } else {
+                    return Ok((v_split, Some((VocabSearchStep::Straddle { mid, start: s, end: e }, l, h))));
+                }
+            }
+            Ok((v_split, Some((VocabSearchStep::NotFound, l, h))))
+        });
+        let (v_split, p1_done) = match r1 {
+            Ok(Ok(x)) => x,
+            _ => panic!("{IO_PANIC_MSG}"),
+        };
+        if let Some(done) = p1_done {
+            return Some(done);
+        }
+
+        // Lock #2: bisect `[lo, split)` in `p0`, using `v_split` as `voff[split]`.
+        let p0_byte = (p0 as usize) << BLOCK_SHIFT;
+        let r0 = self.with_block(p0, |b0| {
+            let (mut l, mut h) = (lo, split);
+            while l < h {
+                let mid = l + (h - l - 1) / 2;
+                let off_in = (voff_off + mid * 4) - p0_byte;
+                if off_in + 4 > b0.len() {
+                    return Err(BlockError::Io);
+                }
+                let v0 = u32::from_le_bytes([b0[off_in], b0[off_in + 1], b0[off_in + 2], b0[off_in + 3]]) as usize;
+                let v1 = if mid + 1 == split {
+                    v_split
+                } else {
+                    if off_in + 8 > b0.len() {
+                        return Err(BlockError::Io);
+                    }
+                    u32::from_le_bytes([b0[off_in + 4], b0[off_in + 5], b0[off_in + 6], b0[off_in + 7]]) as usize
+                };
+                let Some(s) = voff_add.checked_add(v0).and_then(|x| x.checked_add(start_prefix)) else {
+                    return Err(BlockError::Io);
+                };
+                let Some(e) = voff_add.checked_add(v1) else {
+                    return Err(BlockError::Io);
+                };
+                if s > e || e > raw_len {
+                    return Err(BlockError::Io);
+                }
+                if s >= page_start && e <= page_end {
+                    match vbuf[s - page_start..e - page_start].cmp(target) {
+                        Ordering::Less => l = mid + 1,
+                        Ordering::Greater => h = mid,
+                        Ordering::Equal => return Ok((VocabSearchStep::Found(mid), l, h)),
+                    }
+                } else if s >= page_start && s < page_end && e > page_end {
+                    let head = &vbuf[s - page_start..];
+                    let cmp_head = head.len().min(target.len());
+                    match head[..cmp_head].cmp(&target[..cmp_head]) {
+                        Ordering::Less => l = mid + 1,
+                        Ordering::Greater => h = mid,
+                        Ordering::Equal if target.len() <= head.len() => h = mid,
+                        Ordering::Equal => {
+                            return Ok((VocabSearchStep::Straddle { mid, start: s, end: e }, l, h));
+                        }
+                    }
+                } else {
+                    return Ok((VocabSearchStep::Straddle { mid, start: s, end: e }, l, h));
+                }
+            }
+            Ok((VocabSearchStep::NotFound, l, h))
+        });
+        match r0 {
+            Ok(Ok(x)) => Some(x),
+            _ => panic!("{IO_PANIC_MSG}"),
+        }
     }
 }
 
@@ -815,6 +2063,44 @@ mod tests {
     fn open_block_file(path: &std::path::Path) -> BlockFile {
         let (f, len) = crate::mmap::open_regular_file(path, None).unwrap();
         BlockFile::from_open_file(Arc::new(f), len)
+    }
+
+    /// PERKEY-LOOKUP-1 §3.1: reads through `LocalBlocks` are the cache's reads, byte for byte, across blocks and the tail, with as few slots
+    /// as one (every fill evicts) and more slots than blocks, two files side by side in one set of copies; out of bounds panics like the cache.
+    #[test]
+    fn local_blocks_read_what_the_cache_reads() {
+        let dir = temp_dir("local");
+        let len = BLOCK_SIZE * 3 + 137;
+        let (pa, pb) = (dir.join("a.bin"), dir.join("b.bin"));
+        let payload = |salt: usize| -> Vec<u8> { (0..len).map(|i| ((i.wrapping_mul(131 + salt)) ^ (i >> 5) ^ 0x5A) as u8).collect() };
+        std::fs::write(&pa, payload(0)).unwrap();
+        std::fs::write(&pb, payload(7)).unwrap();
+        let (fa, fb) = (open_block_file(&pa), open_block_file(&pb));
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for slots in [1usize, 2, 3, 16] {
+            let mut lb = LocalBlocks::new(slots);
+            for k in 0..4000 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let f = if k % 3 == 0 { &fb } else { &fa };
+                let n = ((x >> 33) as usize) % (2 * BLOCK_SIZE + 20);
+                let off = ((x >> 11) as usize) % (len - n + 1);
+                let (mut want, mut got) = (vec![0u8; n], vec![0u8; n]);
+                f.read_exact_at(off, &mut want);
+                lb.read_exact_at(f, off, &mut got);
+                assert_eq!(got, want, "slots {slots} off {off} len {n}");
+            }
+            assert_eq!(lb.read_u32_le(&fa, len - 4), u32::from_le_bytes(payload(0)[len - 4..].try_into().unwrap()));
+            assert_eq!(lb.read_array::<5>(&fb, BLOCK_SIZE - 2), <[u8; 5]>::try_from(&payload(7)[BLOCK_SIZE - 2..BLOCK_SIZE + 3]).unwrap());
+            for (off, n) in [(len - 3, 4usize), (len, 1), (usize::MAX - 1, 4)] {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut lb = LocalBlocks::new(slots);
+                    let mut d = vec![0u8; n];
+                    lb.read_exact_at(&fa, off, &mut d);
+                }));
+                assert!(r.is_err(), "out of bounds read off {off} len {n} must panic");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1268,7 +2554,7 @@ mod tests {
             buf[0..8].copy_from_slice(&bidx.to_le_bytes());
             let key = (file_id, bidx);
             let h = hash_key(key.0, key.1);
-            let slot = shard.insert_or_evict(key, h, &buf, BLOCK_SIZE as u16);
+            let slot = shard.insert_or_evict(key, h, &buf, BLOCK_SIZE as u16).expect("insert_or_evict slot");
             assert_eq!(shard.ht_find(key, h), Some(slot));
 
             // Periodically verify full hash-table and slot invariants:
@@ -1381,11 +2667,283 @@ mod tests {
         let cap = cap_bytes();
         assert!(res > 0 && res <= cap, "resident_bytes ({res}) must be within cap_bytes ({cap})");
         #[cfg(not(target_os = "ios"))]
-        assert_eq!(cap, 4 << 20);
+        assert_eq!(cap, 8 << 20);
         #[cfg(target_os = "ios")]
-        assert_eq!(cap, 2 << 20);
+        assert_eq!(cap, 4 << 20);
 
         drop(bf);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fence_fixed_widths_exhaustive_parity() {
+        let dir = temp_dir("fence-fixed");
+        let base_offs = [60usize, 61, 4093, 4095];
+
+        // 1. FenceU24 (3B) including exact straddle at start_byte 4094/4095 and segmented clamping.
+        for &base_off in &[60usize, 61, 4093, 4094, 4095] {
+            let n = 7000usize; // > 5 pages of 3B records
+            let mut data = vec![0xAAu8; base_off];
+            // Build strictly ascending keys inside each segment, with adjacent segments resetting lower/higher keys
+            // to prove clamping never leaks across context boundaries.
+            let mut vals = Vec::with_capacity(n);
+            let mut fb = FenceU24Builder::new(base_off);
+            let seg_bounds: &[(usize, usize)] = &[
+                (0, 1365),
+                (1365, 1365), // empty
+                (1365, 1366), // 1 element (may straddle boundary)
+                (1366, 2730),
+                (2730, 4100),
+                (4100, 7000),
+            ];
+            let mut cur = 0usize;
+            for &(s, e) in seg_bounds {
+                assert_eq!(cur, s);
+                for i in s..e {
+                    // Use non-global keys resetting per segment (except keep boundary tests clear).
+                    let rel = i - s;
+                    let key = (rel as u32) * 3 + 100;
+                    vals.push(key);
+                    data.extend_from_slice(&key.to_le_bytes()[..3]);
+                    fb.push(i, key);
+                }
+                cur = e;
+            }
+            data.extend_from_slice(&[0xBB; 16]);
+            let p = dir.join(format!("u24_{base_off}.bin"));
+            std::fs::write(&p, &data).unwrap();
+            let bf = open_block_file(&p);
+            let fence = fb.finish(n).unwrap();
+
+            // Check every segment, including empty, 1-elem, and exact sub-ranges spanning 1, 2, 5 pages.
+            for &(s, e) in seg_bounds {
+                assert_eq!(fence.search_subrange(&bf, s, e, 100), bf.binary_search_u24_le(base_off + 3 * s, e - s, 100));
+                if s < e {
+                    for probe in [0u32, 99, 100, 101, 103, ((e - s) as u32) * 3 + 97, 0x00FF_FFFF] {
+                        assert_eq!(
+                            fence.search_subrange(&bf, s, e, probe),
+                            bf.binary_search_u24_le(base_off + 3 * s, e - s, probe),
+                            "u24 seg [{s},{e}) base={base_off} probe={probe}"
+                        );
+                    }
+                }
+            }
+            // Monotonic window within [0, 7000): page boundary +/-3 elements around every page start.
+            let mut mono_data = vec![0xCCu8; base_off];
+            let mut mono_fb = FenceU24Builder::new(base_off);
+            let mono_vals: Vec<u32> = (0..n).map(|i| (i as u32) * 5 + 10).collect();
+            for (i, &v) in mono_vals.iter().enumerate() {
+                mono_data.extend_from_slice(&v.to_le_bytes()[..3]);
+                mono_fb.push(i, v);
+            }
+            mono_data.extend_from_slice(&[0xDD; 16]);
+            let pm = dir.join(format!("u24_mono_{base_off}.bin"));
+            std::fs::write(&pm, &mono_data).unwrap();
+            let bfm = open_block_file(&pm);
+            let fencem = mono_fb.finish(n).unwrap();
+            for &idx in &fencem.page_start_idx {
+                let id = idx as usize;
+                for i in id.saturating_sub(3)..=(id + 3).min(n - 1) {
+                    let v = mono_vals[i];
+                    for probe in [v - 1, v, v + 1] {
+                        assert_eq!(fencem.search(&bfm, probe), bfm.binary_search_u24_le(base_off, n, probe));
+                    }
+                }
+            }
+            // Same start page, last record straddling 4096 boundary!
+            let straddle_i = (0..n).find(|&i| {
+                let s = base_off + i * 3;
+                (s >> 12) != ((s + 2) >> 12)
+            });
+            if let Some(si) = straddle_i {
+                let sl = si.saturating_sub(2);
+                let sh = si + 1;
+                for probe in [0u32, mono_vals[sl], mono_vals[si] - 1, mono_vals[si], mono_vals[si] + 1] {
+                    assert_eq!(
+                        fencem.search_subrange(&bfm, sl, sh, probe),
+                        bfm.binary_search_u24_le(base_off + 3 * sl, sh - sl, probe),
+                        "u24 straddle tail base={base_off} sl={sl} sh={sh} probe={probe}"
+                    );
+                }
+            }
+            // Adjacent-context clamping isolation: put a HUGE key just before sub_lo and TINY key just after sub_hi.
+            let sub_lo = 1000usize;
+            let sub_hi = 6000usize;
+            let mut iso_data = vec![0u8; base_off];
+            let mut iso_fb = FenceU24Builder::new(base_off);
+            for i in 0..n {
+                let v = if i < sub_lo {
+                    0x00FF_0000 + i as u32
+                } else if i < sub_hi {
+                    100 + ((i - sub_lo) as u32) * 2
+                } else {
+                    1 + (i - sub_hi) as u32
+                };
+                iso_data.extend_from_slice(&v.to_le_bytes()[..3]);
+                iso_fb.push(i, v);
+            }
+            iso_data.extend_from_slice(&[0u8; 16]);
+            let pi = dir.join(format!("u24_iso_{base_off}.bin"));
+            std::fs::write(&pi, &iso_data).unwrap();
+            let bfi = open_block_file(&pi);
+            let fencei = iso_fb.finish(n).unwrap();
+            for probe in [1u32, 99, 100, 101, 5000, 10_098, 10_099, 0x00FF_0001, 0x00FF_FFFF] {
+                assert_eq!(
+                    fencei.search_subrange(&bfi, sub_lo, sub_hi, probe),
+                    bfi.binary_search_u24_le(base_off + 3 * sub_lo, sub_hi - sub_lo, probe),
+                    "u24 iso clamp base={base_off} probe={probe}"
+                );
+            }
+        }
+
+        // 2. FenceU32 (4B), FenceU32Low24 (4B), FenceU64 (8B) across unaligned base_offs.
+        for &base_off in &base_offs {
+            // u32
+            let n32 = 5500usize;
+            let mut d32 = vec![0x11u8; base_off];
+            let mut fb32 = FenceU32Builder::new(base_off, 4);
+            let vals32: Vec<u32> = (0..n32).map(|i| (i as u32) * 7 + 50).collect();
+            for (i, &v) in vals32.iter().enumerate() {
+                d32.extend_from_slice(&v.to_le_bytes());
+                fb32.push(i, v);
+            }
+            d32.extend_from_slice(&[0x22; 16]);
+            let p32 = dir.join(format!("u32_{base_off}.bin"));
+            std::fs::write(&p32, &d32).unwrap();
+            let bf32 = open_block_file(&p32);
+            let f32 = fb32.finish(n32).unwrap();
+            for &idx in &f32.page_start_idx {
+                let id = idx as usize;
+                for i in id.saturating_sub(3)..=(id + 3).min(n32 - 1) {
+                    let v = vals32[i];
+                    for probe in [v - 1, v, v + 1] {
+                        assert_eq!(f32.search(&bf32, probe), bf32.binary_search_u32_le(base_off, n32, probe));
+                    }
+                }
+            }
+            assert_eq!(f32.search_subrange(&bf32, 100, 100, 99), Err(0));
+            assert_eq!(f32.search_subrange(&bf32, 50, 5000, vals32[2500]), Ok(2450));
+
+            // u32_low24
+            let mut dl = vec![0x33u8; base_off];
+            let mut fbl = FenceU32Low24Builder::new(base_off);
+            let pairs: Vec<(u32, u8)> = (0..n32).map(|i| ((i as u32) * 5 + 20, ((i * 29) % 255 + 1) as u8)).collect();
+            for (i, &(k, hi)) in pairs.iter().enumerate() {
+                let packed = k | ((hi as u32) << 24);
+                dl.extend_from_slice(&packed.to_le_bytes());
+                fbl.push(i, packed);
+            }
+            dl.extend_from_slice(&[0x44; 16]);
+            let pl = dir.join(format!("u32low24_{base_off}.bin"));
+            std::fs::write(&pl, &dl).unwrap();
+            let bfl = open_block_file(&pl);
+            let fl = fbl.finish(n32).unwrap();
+            for &idx in &fl.page_start_idx {
+                let id = idx as usize;
+                for i in id.saturating_sub(3)..=(id + 3).min(n32 - 1) {
+                    let k = pairs[i].0;
+                    for probe in [k - 1, k, k + 1] {
+                        assert_eq!(fl.search(&bfl, probe), bfl.binary_search_u32_low24_le(base_off, n32, probe));
+                    }
+                }
+            }
+            assert_eq!(fl.search(&bfl, 0x0100_0000), Err(n32));
+
+            // u64
+            let n64 = 3000usize;
+            let mut d64 = vec![0x55u8; base_off];
+            let mut fb64 = FenceU64Builder::new(base_off);
+            let vals64: Vec<u64> = (0..n64).map(|i| (1u64 << 40) + (i as u64) * 11).collect();
+            for (i, &v) in vals64.iter().enumerate() {
+                d64.extend_from_slice(&v.to_le_bytes());
+                fb64.push(i, v);
+            }
+            d64.extend_from_slice(&[0x66; 16]);
+            let p64 = dir.join(format!("u64_{base_off}.bin"));
+            std::fs::write(&p64, &d64).unwrap();
+            let bf64 = open_block_file(&p64);
+            let f64_idx = fb64.finish(n64).unwrap();
+            for &idx in &f64_idx.page_start_idx {
+                let id = idx as usize;
+                for i in id.saturating_sub(3)..=(id + 3).min(n64 - 1) {
+                    let v = vals64[i];
+                    for probe in [v - 1, v, v + 1] {
+                        assert_eq!(f64_idx.search(&bf64, probe), bf64.binary_search_u64_le(base_off, n64, probe));
+                    }
+                }
+            }
+
+            // 12B SEC_C narrowing via FenceU32::narrow
+            let nc = 1800usize;
+            let mut fbc = FenceU32Builder::new(base_off, 12);
+            let mut vc = Vec::with_capacity(nc);
+            for i in 0..nc {
+                let k = (i as u32) * 3 + 0x4E00;
+                vc.push(k);
+                fbc.push(i, k);
+            }
+            let fc = fbc.finish(nc).unwrap();
+            for (i, &k) in vc.iter().enumerate() {
+                match fc.narrow(k) {
+                    Ok(hit) => assert_eq!(hit, i),
+                    Err((lo, hi)) => assert!(lo <= i && i < hi && ((base_off + lo * 12) >> 12) == ((base_off + (hi - 1) * 12) >> 12)),
+                }
+            }
+
+            // 24B SEC_D narrowing via FenceBytes::narrow
+            let nd = 900usize;
+            let mut fbd = FenceBytesBuilder::new(base_off, 24);
+            let keys_d: Vec<String> = (0..nd).map(|i| format!("d{i:05}")).collect();
+            for (i, k) in keys_d.iter().enumerate() {
+                fbd.push(i, base_off + i * 24, k.as_bytes());
+            }
+            let fd = fbd.finish().unwrap();
+            for (i, k) in keys_d.iter().enumerate() {
+                match fd.narrow(0, nd, k.as_bytes()) {
+                    Ok(hit) => assert_eq!(hit, i),
+                    Err((lo, hi, _)) => assert!(lo <= i && i < hi),
+                }
+            }
+        }
+
+        // 3. FenceBytes sparse page list (>4 KiB word crossing empty pages) & FenceU32Slice.
+        let mut fbs = FenceBytesBuilder::new(0, 0);
+        let super_long = vec![b'm'; 9000];
+        let entries: Vec<(usize, Vec<u8>)> = vec![
+            (100, b"aaa".to_vec()),
+            (200, b"bbb".to_vec()),
+            (300, super_long.clone()),
+            (9400, b"zzz".to_vec()),
+        ];
+        for (i, (off, k)) in entries.iter().enumerate() {
+            fbs.push(i, *off, k);
+        }
+        let fs = fbs.finish().unwrap();
+        assert_eq!(fs.page_start_idx.as_ref(), &[0, 3]); // pages 0 and 2 (page 1 is empty!)
+        assert_eq!(fs.page_idx.as_ref(), &[0, 2]);
+        assert_eq!(fs.narrow(0, entries.len(), b"aaa"), Ok(0));
+        assert_eq!(fs.narrow(0, entries.len(), b"bbb"), Err((1, 3, Some(0))));
+        assert_eq!(fs.narrow(0, entries.len(), &super_long), Err((1, 3, Some(0))));
+        assert_eq!(fs.narrow(0, entries.len(), b"zzz"), Ok(3));
+        assert_eq!(fs.narrow(0, entries.len(), b"zzzz"), Err((4, 4, Some(2))));
+
+        // FenceU32Slice (16B records)
+        let nk = 1200usize;
+        let mut fbp = FenceU32SliceBuilder::new(4092, 16);
+        let pkeys: Vec<Vec<u32>> = (0..nk).map(|i| vec![0x3105 + (i / 10) as u32, 0x3120 + (i % 10) as u32]).collect();
+        for (i, k) in pkeys.iter().enumerate() {
+            fbp.push(i, k.iter().copied());
+        }
+        let fp = fbp.finish(nk).unwrap();
+        for (i, k) in pkeys.iter().enumerate() {
+            match fp.narrow(k) {
+                Ok(hit) => assert_eq!(hit, i),
+                Err((lo, hi)) => assert!(lo <= i && i < hi),
+            }
+        }
+        assert_eq!(fp.narrow(&[0u32]), Err((0, fp.page_start_idx[1] as usize)));
+        assert_eq!(fp.narrow(&[0x9999u32]), Err((fp.page_start_idx[fp.page_start_idx.len() - 1] as usize + 1, nk)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

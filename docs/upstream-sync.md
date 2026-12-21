@@ -1,28 +1,47 @@
 # 上游同步（BopoMola）
 
 本倉庫衍生自上游 [Nanako0129/BopoMola](https://github.com/Nanako0129/BopoMola)（remote `upstream`），
-嘸蝦米（Liu）核心、嘸界品牌與三平台外殼都是本倉庫的修改。**不要整包 merge 上游**：
-上游的變更可能衝擊 Liu 組字、重排權重與品牌改寫，整包合併後無法分辨壞掉的是哪一邊。
+嘸蝦米（Liu）核心、嘸界品牌與三平台外殼都是本倉庫的修改。
+
+**做法：以上游的發版標籤（例如 `v1.3.1`）整包合併到同步分支，保留下面「嘸界清單」裡的檔案，再開 PR。**
+不逐筆摘取：上游的記憶體與效能改善是一串互相依賴的提交（例如 RSS-3B1、MEM-MODE-SWITCH-1、PERKEY-LOOKUP-1），
+單挑幾筆裝不起來；上游一週可以多出三百多筆，逐筆分流的成本比整併高。
+要分辨壞掉的是哪一邊時，合併前的 main 雜湊記在下面的紀錄，用 `git bisect` 在同步分支上找。
 
 ## 節奏
 
-- 每月一次（或上游出現標為 security／fix 的重大版本時），由一人負責盤點。
-- 盤點範圍：`git log --oneline main..upstream/main` 中動到 `core/`、`windows/`、`macos/`、`linux/`、`data/` 的提交；
-  只動上游文件或網站的提交可略過，但要記一筆「已看」。
+- 每月一次，或上游發了標為 security／fix 的版本時。
+- 合併點用上游的發版標籤，不用 `upstream/main` 的最新提交（標籤是上游發版前測過的點）。
+- 開 `git config rerere.enabled true`：同一批衝突解過一次，下次自動套用。
 
-## 分流（每筆都要有結論，不留「待評估」超過一個月）
+## 嘸界清單（合併時一律保留本倉庫版本）
 
-| 結論 | 適用 | 動作 |
-|---|---|---|
-| 採 | 上游的 bug 修正、安全修正，或不與 Liu 相衝的引擎改進 | 摘取該提交的 diff，人工套用到本倉庫，跑 `policy.json` 的測試後開 PR |
-| 擱置 | 依賴上游未採的基礎建設，或與 Liu 權重／碼表流程衝突 | 記下提交雜湊與理由，下個月再看 |
-| 不採 | 與嘸界定位衝突（例如注音優先的預設行為） | 記下提交雜湊與理由，不再重看，除非上游行為改變 |
+| 路徑 | 理由 |
+|---|---|
+| `README.md`、`README.en.md` | 嘸界自己的說明 |
+| `windows-update.txt`、`appcast.xml`、`site/`、`docs/releases/` | 上游的更新源、網站與發版說明，對嘸界無作用 |
+| `.github/workflows/` | 上游發版流程用他們的簽章密鑰，嘸界跑不了 |
+| `macos/`、`scripts/build-app.sh` 等 macOS 打包腳本 | 見下方擱置：上游把設定頁改成獨立程序，嘸蝦米設定要在 Mac 上重寫 |
+
+品牌字串（「善解」→「嘸界」）：合併後用 `git diff main -- windows/ android/ | grep '^+.*善解'` 查上游新加的使用者可見字串，一併改名。
+
+## 衝突的處理原則
+
+- 嘸蝦米相關的程式（`core/src/liu*.rs`、方案 3 的分支、`windows/tip` 的前文備援 `commit_tail`）以本倉庫的語意為準，接到上游的新流程上。
+- 前文備援：上游新增的每個「按鍵直通」路徑都要呼叫 `forget_tail_for_passthrough`，「情境不可用／換文件」路徑要呼叫 `clear_commit_tail`。
+- 常駐程式 `windows/host/src/engine.rs`：本倉庫把設定函式改成 `EngineBox` 方法（嘸蝦米引擎掛在 `EngineBox.liu`），上游仍用裸指標函式；合併時保留 `EngineBox` 版本，把上游的新設定項接進去。
 
 ## 記錄
 
-在 `docs/upstream-sync.md` 檔尾的盤點紀錄追加一節：盤點日期、上游 HEAD 雜湊、本倉庫 main 雜湊、
-採／擱置／不採各幾筆。不需要逐筆流水帳，只記擱置與不採的雜湊與一句理由。
+在本檔尾的盤點紀錄追加一節：日期、上游標籤與雜湊、合併前 main 雜湊、兩邊提交數、擱置與不採的項目各一句理由。
 
 ## 盤點紀錄
 
-（尚未盤點。首次盤點時記下當時 `git rev-list --count main..upstream/main` 與 `upstream/main..main` 的數字作為基準。）
+### 2026-12-21：v1.3.1（首次）
+
+- 上游標籤 `v1.3.1`（`6e62cfa0`）；合併前 main `8dc0e85a`。分叉點 `e73be37f`（2026-12-14）。
+- 基準：`main..v1.3.1` 364 筆、`v1.3.1..main` 75 筆（`main..upstream/main` 374 筆，多出的是 v1.3.1 之後的網站與文件）。
+- 採：核心記憶體與效能（SJEA AutoTable、BlockCache、`trim_memory`、TinyLM int8、asset mode）、核心修正、詞庫、Windows TIP 修正（Ctrl+A 全選、Caps Lock、全形）、常駐程式（打字中延後釋放記憶體、OpenCC 簡體輸出）。
+- 擱置：macOS 全部（上游 SETTINGS-PROC-1 把設定頁移到獨立程序，嘸蝦米設定 UI 要在 Mac 上重寫並編譯，這台 Windows 驗不了）。
+- 不採：上游網站、發版說明、更新源、發版 workflow（見嘸界清單）。
+- 新資料檔 `english-auto.sjea`：已加進 `windows/wujie-setup` 與 `android/scripts/pack_android_data.py`；缺檔時核心退回讀 `english.tsv`，只是多吃記憶體。

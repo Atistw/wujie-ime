@@ -187,6 +187,16 @@ pub fn record_liu_table_missing() {
     lock().push_other(format!("t={ms} event=liu_table_missing"));
 }
 
+fn format_opencc_load_failed(ms: u64) -> String {
+    format!("t={ms} event=opencc_load ok=0")
+}
+
+/// Records an OpenCC table load failure (static ASCII + timestamp only, never paths or filenames, R2-safe).
+pub fn record_opencc_load_failed() {
+    let ms = uptime_ms();
+    lock().push_other(format_opencc_load_failed(ms));
+}
+
 /// Records a host-observed `T_SET_ASCII` toggle event (never records `interrupted` or typed text).
 pub fn record_ascii(tag: &str) {
     let clean = sanitize_basename(tag);
@@ -312,5 +322,19 @@ mod tests {
         let (_, empty3, text3) = s.export();
         assert!(!empty3 && proto::diag_text_ok(&text3));
         assert_eq!(String::from_utf16_lossy(&text3), "shanjie-host diag\nprio pc=0x20 mem=err eco=e87\n");
+    }
+
+    #[test]
+    fn opencc_load_failed_passes_diag_text_ok_and_respects_enabled() {
+        let mut s = DiagState::new();
+        s.push_other(format_opencc_load_failed(42));
+        let (_, empty0, text0) = s.export();
+        assert!(!empty0 && proto::diag_text_ok(&text0));
+        assert_eq!(String::from_utf16_lossy(&text0), "shanjie-host diag\nt=42 event=opencc_load ok=0\n");
+
+        s.set_enabled(false);
+        s.push_other(format_opencc_load_failed(99));
+        let (_, empty1, text1) = s.export();
+        assert!(empty1 && text1.is_empty());
     }
 }

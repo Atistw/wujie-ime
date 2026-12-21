@@ -8,8 +8,8 @@
 use crate::engine::{self, Answer, LearnAuth};
 use crate::profile::{AppIdentity, ClientPolicy};
 use crate::rerank::Owner;
-use bopomola_engine::{chat_apps, config, socket};
-use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, ServerMsg};
+use bopomola_engine::{chat_apps, config, keys, socket};
+use shanjie_win_proto::{self as proto, Accept, ClientMsg, HostSession, PollResult, ServerMsg};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -51,6 +51,74 @@ fn policy(identity: Option<AppIdentity>) -> ClientPolicy {
     ClientPolicy { allow_left_context: false, is_app_container: false, identity: identity.unwrap_or_default() }
 }
 
+/// Clears per-connection `full_width` when `out_gen` advances past `fw_cfg_gen`, and returns
+/// whether the live configuration allows full-width (`key_scheme ∈ {1, 2} && layout <= 1`).
+fn sync_full_width_gen(full_width: &mut HashSet<u64>, fw_cfg_gen: &mut u64, out_gen: u64) -> bool {
+    if out_gen != 0 && out_gen != *fw_cfg_gen {
+        full_width.clear();
+        *fw_cfg_gen = out_gen;
+    }
+    engine::full_width_allowed()
+}
+
+/// Stamps authoritative `Out.full_width` for `ctx` on any `Out`-bearing reply (`SEC-06`).
+fn stamp_out_full_width(full_width: &mut HashSet<u64>, fw_cfg_gen: &mut u64, ctx: u64, out: &mut proto::Out) {
+    let allowed = sync_full_width_gen(full_width, fw_cfg_gen, out.config_gen);
+    if !allowed {
+        full_width.remove(&ctx);
+    }
+    out.full_width = allowed && full_width.contains(&ctx);
+}
+
+/// Updates per-connection `full_width` after `engine::key_with_full_width` returns `(a, fw)`
+/// and returns the authoritative post-key full-width flag for `ctx`.
+/// Every `KeyScheme` or `Layout` hot-reload bumps `config_gen` atomically inside `SHARED`, and the core
+/// only flips `fw` when the live engine runs `KeyScheme ∈ {1, 2} && Layout <= 1`.
+/// Keying strictly on `config_gen` (without out-of-band `ibus::SCHEME2`) eliminates any post-`SHARED`
+/// reload race: if a hot-reload advanced `Out.config_gen` after the pre-key check, clears `full_width`,
+/// realigns `fw_cfg_gen`, and computes `post_fw = fw != fw_in` relative to the post-clear `false`
+/// baseline so server and client agree across all `(fw_in, toggled)` combinations.
+#[allow(clippy::too_many_arguments)]
+fn apply_post_key_full_width(
+    full_width: &mut HashSet<u64>,
+    fw_cfg_gen: &mut u64,
+    ctx: u64,
+    fw_in: bool,
+    fw: bool,
+    fw_ok: bool,
+    out_config_gen: Option<u64>,
+    post_fw_allowed: impl FnOnce() -> bool,
+) -> bool {
+    let mut post_fw_ok = fw_ok;
+    let mut post_fw = fw;
+    if let Some(out_gen) = out_config_gen {
+        if out_gen != 0 && out_gen != *fw_cfg_gen {
+            full_width.clear();
+            *fw_cfg_gen = out_gen;
+            post_fw_ok = post_fw_allowed();
+            post_fw = fw != fw_in;
+        }
+    }
+    if post_fw_ok && post_fw {
+        if full_width.len() >= APPS_MAX && !full_width.contains(&ctx) {
+            full_width.clear();
+        }
+        full_width.insert(ctx);
+        true
+    } else {
+        full_width.remove(&ctx);
+        false
+    }
+}
+
+/// One key into the core. `Busy` (another holder of `SHARED`, such as the idle trim) is answered before the key reaches the core:
+/// retry it as IBus does, instead of letting the client pass the key to the app.
+fn key_retrying_busy(owner: Owner, key: proto::Key, policy: ClientPolicy, auth: LearnAuth, full_width: bool) -> (Answer, bool) {
+    keys::retry_busy(crate::ibus::KEY_BUSY_BUDGET, crate::ibus::KEY_BUSY_BACKOFF, |a| matches!(a, Answer::Busy), || {
+        engine::key_with_full_width(owner, key, policy, &[], auth, full_width)
+    })
+}
+
 fn reply(a: Answer) -> ServerMsg {
     match a {
         Answer::Out(o) => ServerMsg::Out(o),
@@ -85,7 +153,8 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
         let _ = send(&mut s, seq, &ServerMsg::NotReady);
         return;
     }
-    if !send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: engine::client_config() }) {
+    let welcome_cfg = engine::client_config();
+    if !send(&mut s, seq, &ServerMsg::Welcome { build_hash: proto::BUILD_HASH, config: welcome_cfg }) {
         return;
     }
     // The same uid is the whole authority (§2.1 item 7): learning may be read. Writing is the flag of the message itself: Key,
@@ -94,6 +163,8 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
     let full = LearnAuth { write: true, read: true };
     let mut apps: HashMap<u64, AppIdentity> = HashMap::new();
     let mut full_width: HashSet<u64> = HashSet::new();
+    let mut fw_cfg_gen = welcome_cfg.config_gen;
+    let mut composing_ctx: Option<u64> = None;
     loop {
         // No deadline between frames (a connection may idle), but a frame once begun must be in within a second.
         let Ok(f) = socket::read_frame(&mut s, None, None) else { return };
@@ -103,36 +174,136 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 left_context.fill(0);
                 std::hint::black_box(&left_context);
                 drop(left_context);
+                let composing_before = composing_ctx == Some(ctx);
                 let k = proto::Key { modifiers: crate::startup::sanitize_modifiers(key.modifiers), ..key };
                 let auth = LearnAuth { write: allow_learning, read: true };
-                let (a, fw) = engine::key_with_full_width(Owner { conn, ctx }, k, policy(apps.get(&ctx).copied()), &[], auth, full_width.contains(&ctx));
-                if fw {
-                    if full_width.len() >= APPS_MAX && !full_width.contains(&ctx) {
-                        full_width.clear();
+                let cfg = engine::client_config();
+                let (core_key, commit_only) = keys::shift_enter_prepare(
+                    k,
+                    composing_before,
+                    cfg.layout,
+                    crate::ibus::shift_enter_commit_only(),
+                );
+                let fw_ok = matches!(cfg.key_scheme, 1 | 2) && cfg.layout <= 1;
+                if cfg.config_gen != fw_cfg_gen || !fw_ok {
+                    full_width.clear();
+                    fw_cfg_gen = cfg.config_gen;
+                }
+                let fw_in = fw_ok && full_width.contains(&ctx);
+                crate::ibus::spawn_idle_trim_thread();
+                let (mut a, fw) = key_retrying_busy(Owner { conn, ctx }, core_key, policy(apps.get(&ctx).copied()), auth, fw_in);
+                let out_cfg_gen = match &mut a {
+                    Answer::Out(o) => {
+                        keys::shift_enter_apply(o, commit_only);
+                        keys::update_composing_ctx(&mut composing_ctx, ctx, o, true, false);
+                        Some(o.config_gen)
                     }
-                    full_width.insert(ctx);
-                } else {
-                    full_width.remove(&ctx);
+                    Answer::NotReady => {
+                        composing_ctx = None;
+                        None
+                    }
+                    Answer::Busy => None,
+                };
+                let eff = apply_post_key_full_width(
+                    &mut full_width,
+                    &mut fw_cfg_gen,
+                    ctx,
+                    fw_in,
+                    fw,
+                    fw_ok,
+                    out_cfg_gen,
+                    engine::full_width_allowed,
+                );
+                if let Answer::Out(ref mut o) = a {
+                    o.full_width = eff;
                 }
                 (seq, reply(a))
             }
             Accept::Msg(seq, ClientMsg::Pick { ctx, index, allow_learning }) => {
-                (seq, reply(engine::pick_with_auth(Owner { conn, ctx }, index, LearnAuth { write: allow_learning, read: true })))
+                let mut a = engine::pick_with_auth(Owner { conn, ctx }, index, LearnAuth { write: allow_learning, read: true });
+                match &mut a {
+                    Answer::Out(o) => {
+                        keys::update_composing_ctx(&mut composing_ctx, ctx, o, false, true);
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, o);
+                    }
+                    Answer::NotReady => composing_ctx = None,
+                    Answer::Busy => {}
+                }
+                (seq, reply(a))
             }
-            Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => (seq, reply(engine::page_with_auth(Owner { conn, ctx }, delta, full))),
+            Accept::Msg(seq, ClientMsg::Page { ctx, delta }) => {
+                let mut a = engine::page_with_auth(Owner { conn, ctx }, delta, full);
+                match &mut a {
+                    Answer::Out(o) => {
+                        keys::update_composing_ctx(&mut composing_ctx, ctx, o, false, true);
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, o);
+                    }
+                    Answer::NotReady => composing_ctx = None,
+                    Answer::Busy => {}
+                }
+                (seq, reply(a))
+            }
             Accept::Msg(seq, ClientMsg::SetAscii { ctx, on, allow_learning }) => {
-                (seq, reply(engine::set_ascii_with_auth(Owner { conn, ctx }, on, LearnAuth { write: allow_learning, read: true })))
+                let mut a = engine::set_ascii_with_auth(Owner { conn, ctx }, on, LearnAuth { write: allow_learning, read: true });
+                match &mut a {
+                    Answer::Out(o) => {
+                        keys::update_composing_ctx(&mut composing_ctx, ctx, o, false, false);
+                        if !o.took_over && !o.core_error {
+                            crate::diag::record_ascii(if on { "ascii_on" } else { "ascii_off" });
+                        }
+                        stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, o);
+                    }
+                    Answer::NotReady => composing_ctx = None,
+                    Answer::Busy => {}
+                }
+                (seq, reply(a))
             }
-            Accept::Msg(seq, ClientMsg::Poll { ctx, snap }) => (seq, ServerMsg::Polled(engine::poll(Owner { conn, ctx }, snap))),
+            Accept::Msg(seq, ClientMsg::SetFullWidth { ctx, on }) => {
+                let mut a = engine::set_full_width(Owner { conn, ctx }, on);
+                match &mut a {
+                    Answer::Out(o) => {
+                        let allowed = sync_full_width_gen(&mut full_width, &mut fw_cfg_gen, o.config_gen);
+                        let eff = allowed && !o.core_error && o.full_width;
+                        if eff {
+                            if full_width.len() >= APPS_MAX && !full_width.contains(&ctx) {
+                                full_width.clear();
+                            }
+                            full_width.insert(ctx);
+                        } else {
+                            full_width.remove(&ctx);
+                        }
+                        o.full_width = eff;
+                    }
+                    Answer::NotReady => composing_ctx = None,
+                    Answer::Busy => {}
+                }
+                (seq, reply(a))
+            }
+            Accept::Msg(seq, ClientMsg::Poll { ctx, snap }) => {
+                let mut p = engine::poll(Owner { conn, ctx }, snap);
+                if let PollResult::Snapshot { ref mut out, .. } = p.what {
+                    keys::update_composing_ctx(&mut composing_ctx, ctx, out, false, false);
+                    stamp_out_full_width(&mut full_width, &mut fw_cfg_gen, ctx, out);
+                }
+                (seq, ServerMsg::Polled(p))
+            }
             Accept::Msg(seq, ClientMsg::GetConfig) => (seq, ServerMsg::Config(engine::client_config())),
+            Accept::Msg(seq, ClientMsg::GetDiag) => {
+                let (clear_gen, empty, text) = crate::diag::export();
+                (seq, ServerMsg::Diag { clear_gen, empty, text })
+            }
             Accept::Msg(seq, ClientMsg::ClearLearning) => (seq, ServerMsg::Cleared { ok: engine::clear_learning() }),
             Accept::Msg(_, ClientMsg::Release { ctx }) => {
                 engine::release(Owner { conn, ctx });
+                if composing_ctx == Some(ctx) {
+                    composing_ctx = None;
+                }
                 continue;
             }
             Accept::Msg(_, ClientMsg::Reset { .. }) => {
                 engine::drop_connection(conn);
                 full_width.clear();
+                composing_ctx = None;
                 continue;
             }
             Accept::Msg(_, ClientMsg::SetApp { ctx, app_id }) => {
@@ -146,7 +317,7 @@ fn serve(mut s: UnixStream, conn: u64, accepted: Instant) {
                 }
                 continue;
             }
-            // MenuAction, GetDiag, a second Hello, anything malformed: dropped without an answer (§2.1 item 6).
+            // MenuAction, a second Hello, anything malformed: dropped without an answer (§2.1 item 6).
             _ => return,
         };
         if !send(&mut s, seq, &m) {
@@ -223,8 +394,8 @@ pub fn run() -> i32 {
             std::thread::sleep(Duration::from_millis(ms.min(60_000)));
         }
         // The settings file decides the key habit the engine is built with (LINUX-C8: Linux defaults to KeyScheme 2).
-        let (s, stamp) = config::load();
-        crate::ibus::load_and_install(s, stamp, None);
+        let (s, extras, stamp) = config::load();
+        crate::ibus::load_and_install(s, extras, stamp, None);
     });
     loop {
         std::thread::sleep(socket::STALE_CHECK);
@@ -242,5 +413,53 @@ pub fn run() -> i32 {
             bound.unlink_if_ours();
             return 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key that arrives while another thread holds `SHARED` briefly (as the idle trim does) is retried, not answered `Busy`.
+    #[test]
+    fn a_key_waits_out_a_short_hold_of_the_engine_lock() {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _held = engine::probe::hold();
+            held_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        });
+        held_rx.recv().unwrap();
+        let key = proto::Key { kind: 1, ch: u32::from('s'), modifiers: 0 };
+        let auth = LearnAuth { write: false, read: true };
+        let started = Instant::now();
+        let (a, _) = key_retrying_busy(Owner { conn: 1, ctx: 1 }, key, policy(None), auth, false);
+        holder.join().unwrap();
+        assert!(!matches!(a, Answer::Busy), "the key was retried past the hold");
+        assert!(started.elapsed() >= Duration::from_millis(20), "it waited for the hold to end");
+    }
+
+    #[test]
+    fn apply_post_key_full_width_respects_scheme_gate_gen_reload_and_cap() {
+        let mut fw = HashSet::new();
+        let mut gen = 1u64;
+        // Disallowed (e.g. key_scheme == 0 or layout >= 2) forces false and never inserts.
+        assert!(!apply_post_key_full_width(&mut fw, &mut gen, 7, false, true, false, Some(1), || false));
+        assert!(fw.is_empty());
+        // Allowed toggle false -> true inserts and returns true.
+        assert!(apply_post_key_full_width(&mut fw, &mut gen, 7, false, true, true, Some(1), || true));
+        assert!(fw.contains(&7));
+        // Config reload bumping gen clears prior set; if still disallowed, returns false.
+        assert!(!apply_post_key_full_width(&mut fw, &mut gen, 7, true, true, true, Some(2), || false));
+        assert_eq!(gen, 2);
+        assert!(fw.is_empty());
+        // Cap enforcement at APPS_MAX.
+        for i in 1u64..=(APPS_MAX as u64) {
+            assert!(apply_post_key_full_width(&mut fw, &mut gen, i, false, true, true, Some(2), || true));
+        }
+        assert_eq!(fw.len(), APPS_MAX);
+        assert!(apply_post_key_full_width(&mut fw, &mut gen, 99_999, false, true, true, Some(2), || true));
+        assert_eq!(fw.len(), 1);
+        assert!(fw.contains(&99_999));
     }
 }
