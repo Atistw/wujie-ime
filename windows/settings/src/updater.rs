@@ -7,7 +7,7 @@
 //! - Feed URL and Ed25519 public key are compile-time constants (overridable ONLY at compile time when the non-shipping
 //!   `update-test` feature is enabled, which also exports `SjMarkUpdateTest` forbidden by `check-msi.ps1`).
 //! - NEVER downloads or executes any installer; NEVER stores a URL in HKCU; opens only the hardcoded release-tag URL
-//!   template `https://github.com/Nanako0129/BopoMola/releases/tag/v{M}.{m}.{p}` upon explicit user click.
+//!   template `https://github.com/Atistw/wujie-ime/releases/tag/v{M}.{m}.{p}` upon explicit user click.
 //! - WinHTTP enforces TLS 1.2+1.3 (Win10 22H2 `ERROR_INVALID_PARAMETER` fallback to TLS 1.2 only), SSL revocation,
 //!   zero redirects, zero cookies, high autologon level, bounded timeouts, HTTP 200 only, 16 KiB hard body cap, and
 //!   ZERO `SECURITY_FLAG_IGNORE_*`.
@@ -15,12 +15,12 @@
 use crate::ed25519;
 use shanjie_win_proto::winres::parse_version;
 
-/// Production signed manifest URL (compile-time constant; never read from HKCU or runtime env).
-pub const PROD_FEED_URL: &str = "https://raw.githubusercontent.com/Nanako0129/BopoMola/main/windows-update.txt";
-/// Production Ed25519 public key (shared with macOS `SUPublicEDKey`; domain-separated via `format=shanjie-windows-update-v1`).
-pub const PROD_PUBKEY_B64: &str = "cM3S7qQf78Hi2yH5gwD+nZm5T/6Vw05tD9ZWET3Rcew=";
+/// Production signed manifest URL: 嘸界 GitHub 的 `update-feed` 分支（compile-time constant; never read from HKCU or runtime env）.
+pub const PROD_FEED_URL: &str = "https://raw.githubusercontent.com/Atistw/wujie-ime/update-feed/windows-update.txt";
+/// Production Ed25519 public key: 嘸界自己的金鑰（私鑰在本機認證管理員，`tools/wujie_update_feed.py`）；不再用上游善解的金鑰。
+pub const PROD_PUBKEY_B64: &str = "SqXO0F1ugFAq8dea8venB7S+0OVOtjRFYNZm7wHsYn4=";
 /// Hardcoded official release download URL prefix.
-pub const DOWNLOAD_URL_PREFIX: &str = "https://github.com/Nanako0129/BopoMola/releases/tag/v";
+pub const DOWNLOAD_URL_PREFIX: &str = "https://github.com/Atistw/wujie-ime/releases/tag/v";
 /// Hard upper bound on `windows-update.txt` response size (bytes).
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 /// Required domain-separation first line of `windows-update.txt` (W9-ED-05).
@@ -972,13 +972,16 @@ mod tests {
     }
 
     #[test]
-    fn prod_pubkey_matches_build_app_sh_and_release_yml() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let build_app = std::fs::read_to_string(root.join("scripts/build-app.sh")).expect("read build-app.sh");
-        let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml")).expect("read release.yml");
-        assert!(build_app.contains(PROD_PUBKEY_B64), "PROD_PUBKEY_B64 must match scripts/build-app.sh");
-        assert!(release_yml.contains(PROD_PUBKEY_B64), "PROD_PUBKEY_B64 must match .github/workflows/release.yml");
+    fn prod_feed_is_wujie_not_upstream() {
+        // 嘸界的 Windows 版自己簽清單（tools/wujie_update_feed.py）：絕不能退回上游善解的金鑰、清單或下載頁，
+        // 否則已安裝的嘸界會每天提示「有新版」並把使用者帶去裝上游產品。
+        const UPSTREAM_PUBKEY: &str = "cM3S7qQf78Hi2yH5gwD+nZm5T/6Vw05tD9ZWET3Rcew=";
+        assert_ne!(PROD_PUBKEY_B64, UPSTREAM_PUBKEY, "PROD_PUBKEY_B64 must be the Wujie key, not upstream's");
         assert!(decode_base64_exact::<32>(PROD_PUBKEY_B64).is_some(), "PROD_PUBKEY_B64 must be canonical 32-byte Base64");
+        for url in [PROD_FEED_URL, DOWNLOAD_URL_PREFIX] {
+            assert!(url.contains("/Atistw/wujie-ime/"), "{url} must point at Atistw/wujie-ime");
+            assert!(!url.contains("Nanako0129") && !url.contains("BopoMola"), "{url} must not point at upstream");
+        }
     }
 
     #[test]
@@ -1224,7 +1227,7 @@ mod tests {
         let p = parse_https_url(PROD_FEED_URL).expect("prod URL valid");
         assert_eq!(p.host, "raw.githubusercontent.com");
         assert_eq!(p.port, 443);
-        assert_eq!(p.path, "/Nanako0129/BopoMola/main/windows-update.txt");
+        assert_eq!(p.path, "/Atistw/wujie-ime/update-feed/windows-update.txt");
 
         let p2 = parse_https_url("https://127.0.0.1:8443/windows-update.txt").expect("localhost port valid");
         assert_eq!(p2.host, "127.0.0.1");
@@ -1247,7 +1250,7 @@ mod tests {
             assert!(parse_https_url(bad).is_none(), "expected URL rejection for {bad:?}");
         }
 
-        assert_eq!(download_url_for((1, 2, 3)), "https://github.com/Nanako0129/BopoMola/releases/tag/v1.2.3");
+        assert_eq!(download_url_for((1, 2, 3)), "https://github.com/Atistw/wujie-ime/releases/tag/v1.2.3");
         assert!(is_newer((1, 2, 4), (1, 2, 3)));
         assert!(!is_newer((1, 2, 3), (1, 2, 3)));
         assert!(!is_newer((1, 2, 2), (1, 2, 3)));
@@ -1334,7 +1337,7 @@ mod tests {
         }
         assert_eq!(
             download_url_for(ver),
-            "https://github.com/Nanako0129/BopoMola/releases/tag/v1.0.0"
+            "https://github.com/Atistw/wujie-ime/releases/tag/v1.0.0"
         );
 
         // `publish` only runs on a tag push and the dry run never reaches it, so this is where a Windows asset missing from the
@@ -1439,7 +1442,7 @@ mod tests {
         assert_eq!(manifest.sha256_arm64, None);
         assert_eq!(
             download_url_for(manifest.version),
-            "https://github.com/Nanako0129/BopoMola/releases/tag/v1.0.0"
+            "https://github.com/Atistw/wujie-ime/releases/tag/v1.0.0"
         );
 
         // Malformed `.sha256` sidecars MUST fail closed.
